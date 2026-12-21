@@ -459,6 +459,12 @@ function orderIdRd(rd) {
   return findByWords(w0, w1, w2, (id) => (Game.market.getOrderById(id) ? id : undefined)) ?? hex8(w0) + hex8(w1) + hex8(w2);
 }
 
+function sameIds(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 const idWordsCache = new Map();
 function parseHexIdRaw(id) {
   if (typeof id !== "string" || id.length === 0 || id.length > 24) return [0, 0, 0];
@@ -693,6 +699,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   let rulesRev = 1;
   let pcEmptyRev = 1;
   let pcWasAny = false;
+  // OwnOrder's id lists as of this frame; null until a bot first fetches the channel.
+  let ownOrder = null;
+  let ownOrderRev = 1;
   let lastCtrlStructs;
   // The wire carries expiry ticks; official APIs report epoch ms, so convert with the observed tick rate.
   let msPerTick = 3000;
@@ -2979,6 +2988,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return true;
   }
 
+  // Each kind in the order official Game.* enumerates it.
+  function readOwnOrder() {
+    return [
+      Object.values(Game.creeps || {}).map((c) => c.id),
+      Object.keys(Game.structures || {}),
+      Object.keys(Game.constructionSites || {}),
+    ];
+  }
+
   function encodeChannel(chId) {
     chanWriter.reset();
     if (chId === 1) {
@@ -3226,18 +3244,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         chanWriter.str(String(val));
       }
     } else if (chId === 13) {
-      // Each kind in the order official Game.* enumerates it.
-      const creeps = Object.values(Game.creeps || {});
-      const structIds = Object.keys(Game.structures || {});
-      const siteIds = Object.keys(Game.constructionSites || {});
-      chanWriter.u32(creeps.length + structIds.length + siteIds.length);
-      const put = (id) => {
-        const [w0, w1, w2] = parseHexId(id);
-        chanWriter.objIdWords(w0, w1, w2);
-      };
-      for (let i = 0; i < creeps.length; i++) put(creeps[i].id);
-      for (let i = 0; i < structIds.length; i++) put(structIds[i]);
-      for (let i = 0; i < siteIds.length; i++) put(siteIds[i]);
+      if (ownOrder === null) ownOrder = readOwnOrder();
+      chanWriter.u32(ownOrder[0].length + ownOrder[1].length + ownOrder[2].length);
+      for (const ids of ownOrder) {
+        for (let i = 0; i < ids.length; i++) {
+          const [w0, w1, w2] = parseHexId(ids[i]);
+          chanWriter.objIdWords(w0, w1, w2);
+        }
+      }
     } else {
       chanWriter.u32(0);
     }
@@ -3866,7 +3880,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     writer.u64(1);           // 10 TerminalNetwork
     writer.u64(rulesRev);    // 11 Rules
     writer.u64(segmentsRev); // 12 Segments
-    writer.u64(now + 1);     // 13 OwnOrder
+    // Bumps when any id list differs in content or order, so a cached revision never serves a stale order.
+    if (ownOrder === null) ownOrderRev++;
+    else {
+      const cur = readOwnOrder();
+      if (!sameIds(cur[0], ownOrder[0]) || !sameIds(cur[1], ownOrder[1]) || !sameIds(cur[2], ownOrder[2])) ownOrderRev++;
+      ownOrder = cur;
+    }
+    writer.u64(ownOrderRev); // 13 OwnOrder
 
     // Loaded segment IDs (payloads fetched lazily via channel 12)
     writer.u32(segKeys.length);

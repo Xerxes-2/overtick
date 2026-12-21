@@ -332,11 +332,28 @@ fn mixed_native_wasm_and_js_bots_coexist_in_one_world() {
     }
 }
 
-#[test]
-fn tri_target_same_wasm_runs_on_native_wasmtime_and_official_js_bridge() {
+const BRIDGE_MAIN: &str = "const { createBridge } = require('bridge');\nconst loop = createBridge(require('bot'));\nmodule.exports.loop = loop;\n";
+
+/// colony-bot's wasm behind overtick-bridge-js, with `main_src` as the bundle's entry module.
+fn bridge_bot(main_src: &str, config: V8SandboxConfig) -> V8BotInstance {
     use base64::Engine as _;
     use overtick_runtime_v8::JsModule;
 
+    let bridge_src = include_str!("../../overtick-bridge-js/bridge.js");
+    let mut bundle = BTreeMap::new();
+    bundle.insert("main".to_owned(), JsModule::Text(main_src.to_owned()));
+    bundle.insert("bridge".to_owned(), JsModule::Text(bridge_src.to_owned()));
+    bundle.insert(
+        "bot".to_owned(),
+        JsModule::Binary {
+            binary: base64::engine::general_purpose::STANDARD.encode(colony_wasm_bytes()),
+        },
+    );
+    V8BotInstance::new_bundle(&bundle, config).unwrap()
+}
+
+#[test]
+fn tri_target_same_wasm_runs_on_native_wasmtime_and_official_js_bridge() {
     let u_wasm = UserId(21);
     let u_js_bridge = UserId(22);
     let r_wasm: RoomName = "W0N0".parse().unwrap();
@@ -351,16 +368,7 @@ fn tri_target_same_wasm_runs_on_native_wasmtime_and_official_js_bridge() {
     let wasm_mod = wasm_engine.compile(wasm_bytes).unwrap();
     let wasm_bot = wasm_mod.instantiate(SandboxConfig::default()).unwrap();
 
-    let bridge_src = include_str!("../../overtick-bridge-js/bridge.js");
-    let main_src = "const { createBridge } = require('bridge');\nconst loop = createBridge(require('bot'));\nmodule.exports.loop = loop;\n";
-    let mut bundle = BTreeMap::new();
-    bundle.insert("main".to_owned(), JsModule::Text(main_src.to_owned()));
-    bundle.insert("bridge".to_owned(), JsModule::Text(bridge_src.to_owned()));
-    bundle.insert(
-        "bot".to_owned(),
-        JsModule::Binary { binary: base64::engine::general_purpose::STANDARD.encode(wasm_bytes) },
-    );
-    let js_bridge_bot = V8BotInstance::new_bundle(&bundle, V8SandboxConfig::default()).unwrap();
+    let js_bridge_bot = bridge_bot(BRIDGE_MAIN, V8SandboxConfig::default());
 
     let mut runner = SimRunner::new(world);
     runner.seat_bot(u_wasm, "wasmtime_bot", Box::new(wasm_bot));
@@ -387,6 +395,89 @@ fn tri_target_same_wasm_runs_on_native_wasmtime_and_official_js_bridge() {
             _ => panic!("expected controller"),
         }
     }
+}
+
+/// Logs each frame bridge.js hands the guest and the `OwnOrder` payload it serves that tick, as
+/// a bot ignoring the revision would see it (fetched after the tick: the guest's input buffer is reused).
+const BRIDGE_CAPTURE_MAIN: &str = r"
+const Instance = WebAssembly.Instance;
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+WebAssembly.Instance = function (module, imports) {
+  const ex = new Instance(module, imports).exports;
+  const overtick_tick = (ptr, len) => {
+    console.log('frame ' + hex(new Uint8Array(ex.memory.buffer, ptr, len)));
+    const rc = ex.overtick_tick(ptr, len);
+    const out = ex.overtick_alloc(4096);
+    const n = imports.overtick.fetch_channel(13, out, 4096);
+    console.log('own_order ' + hex(new Uint8Array(ex.memory.buffer, out, n)));
+    return rc;
+  };
+  return { exports: { ...ex, overtick_tick } };
+};
+const { createBridge } = require('bridge');
+module.exports.loop = createBridge(require('bot'));
+";
+
+#[test]
+fn bridge_js_own_order_revision_moves_only_with_the_order() {
+    use overtick_sdk::wire::{
+        ChannelId,
+        frame::{decode_own_order, decode_tick_frame},
+    };
+
+    let (mut world, user) = runtime_parity_world(100);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
+    let mut bot = bridge_bot(BRIDGE_CAPTURE_MAIN, config);
+    let creep = |id, name| {
+        Creep::new(
+            ObjId::from_u64(id),
+            name,
+            user,
+            Pos::new(20, 20).unwrap(),
+            &[BodyPartType::Move],
+        )
+    };
+    let mut ticks = Vec::new();
+    for step in 0..7 {
+        let creeps = &mut world.rooms.get_mut(&home).unwrap().creeps;
+        match step {
+            3 => creeps.push(creep(703, "born")),
+            // A death and a birth in one tick: the count is unchanged.
+            5 => {
+                creeps.retain(|c| c.id != ObjId::from_u64(702));
+                creeps.push(creep(704, "heir"));
+            }
+            _ => {}
+        }
+        let logs = bot.run_tick(&world, user).unwrap().output.logs;
+        let bytes = |tag: &str| -> Vec<u8> {
+            let hex = logs.iter().find_map(|l| l.strip_prefix(tag)).expect(tag);
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let (frame, _) = decode_tick_frame(&bytes("frame "), &mut Vec::new()).unwrap();
+        let order = decode_own_order(&bytes("own_order ")).unwrap();
+        ticks.push((frame.header.channel_revs[ChannelId::OwnOrder.index()], order));
+        world.time += 1;
+    }
+
+    let mut changed = Vec::new();
+    for (step, pair) in ticks.windows(2).enumerate() {
+        let ((prev_rev, prev), (rev, order)) = (&pair[0], &pair[1]);
+        assert_eq!(
+            rev != prev_rev,
+            order != prev,
+            "step {}: revision {prev_rev} -> {rev}, order {prev:?} -> {order:?}",
+            step + 1
+        );
+        if order != prev {
+            changed.push(step + 1);
+        }
+    }
+    assert_eq!(changed, [3, 5]);
 }
 
 #[test]
