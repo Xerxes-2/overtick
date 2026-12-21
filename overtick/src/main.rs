@@ -230,7 +230,7 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
 }
 
 fn generate_serve_world(cfg: &ServeArgs, terminal_nodes: bool) -> World {
-    if cfg.sector || cfg.sectors.is_some() {
+    let mut w = if cfg.sector || cfg.sectors.is_some() {
         let mut sc = match cfg.sectors {
             Some((sx, sy)) => SectorConfig::multi_sector(sx, sy, SectorConfig::default().seed),
             None => SectorConfig::default(),
@@ -238,11 +238,16 @@ fn generate_serve_world(cfg: &ServeArgs, terminal_nodes: bool) -> World {
         sc.enable_terminal_nodes = terminal_nodes;
         sc.enable_highway_lairs = cfg.season12;
         sc.enable_portals = !cfg.season12;
-        return generate_sector_world(sc);
-    }
-    let mut w = build_colony_world(cfg.rooms, UserId(1));
-    if terminal_nodes {
-        w.enable_terminal_nodes();
+        generate_sector_world(sc)
+    } else {
+        let mut w = build_colony_world(cfg.rooms, UserId(1));
+        if terminal_nodes {
+            w.enable_terminal_nodes();
+        }
+        w
+    };
+    if cfg.season12 {
+        w.enable_season12();
     }
     w
 }

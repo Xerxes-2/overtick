@@ -149,7 +149,7 @@ impl Scene {
     fn rust_intents(&self) -> RoomIntentTable {
         let mut table = RoomIntentTable::default();
         let mut moves = NpcMoves { time: TIME, mem: self.room.npc_move.clone() };
-        gather_npc_intents(&self.room, &mut moves, &mut table);
+        gather_npc_intents(&self.room, &mut moves, &mut table, false);
         table
     }
 
@@ -270,7 +270,7 @@ fn defender_walk_swaps_with_idle_creep_ahead() {
 fn walk_and_swap_stamp_last_move() {
     let mut s = corridor_scene(None);
     let mut table = RoomIntentTable::default();
-    super::run_npc_pretick(&mut s.room, TIME, &mut table);
+    super::run_npc_pretick(&mut s.room, TIME, &mut table, false);
     let last_move = |id| s.room.npc_move.get(&ObjId::from_u64(id)).and_then(|m| m.last_move);
     assert_eq!(last_move(10), Some(TIME));
     assert_eq!(last_move(11), Some(TIME));

@@ -176,6 +176,7 @@ pub(crate) fn step_world(
                 room_status: room_status_snapshot.clone(),
                 is_novice,
                 is_protected_area,
+                season12: world.season12_enabled,
             };
             work.push((name, room, room_intents, limits));
         }
@@ -819,6 +820,7 @@ struct RoomWorldLimits {
     room_status: BTreeMap<RoomName, RoomStatusInfo>,
     is_novice: bool,
     is_protected_area: bool,
+    season12: bool,
 }
 
 pub fn process_room_with_network(
@@ -892,7 +894,7 @@ fn process_room_with_context(
     pretick_nukes(room, time, &mut table);
     // Run NPC pretick before deploying a newly due core so newly created stronghold towers
     // do not fire on the exact deployment tick (matching official `stronghold.js:390-393`).
-    run_npc_pretick(room, time, &mut table);
+    run_npc_pretick(room, time, &mut table, limits.season12);
     exec.core_just_deployed = crate::stronghold::maybe_deploy_core(room, &mut exec.id_gen, time);
     let mut extra_ctx = IntentValidationCtx::default();
     for (user, intent) in extra_intents {

@@ -153,6 +153,9 @@ pub struct World {
     /// Season 12 commodity trader scores per user (`Season12Mod`).
     #[serde(default)]
     pub season12_scores: BTreeMap<UserId, u64>,
+    /// Season 12 rules on (stronghold targeting); off = classic `@screeps/engine` 4.4 behavior.
+    #[serde(default)]
+    pub season12_enabled: bool,
     /// Official `rooms.invaderGoal`: harvested energy that triggers the next raid.
     #[serde(default)]
     pub invader_goal: BTreeMap<RoomName, u32>,
@@ -179,6 +182,7 @@ impl World {
             terminal_network: None,
             room_status: BTreeMap::new(),
             season12_scores: BTreeMap::new(),
+            season12_enabled: false,
             invader_goal: BTreeMap::new(),
             next_global_seq: 1,
         }
@@ -206,6 +210,10 @@ impl World {
     pub fn enable_terminal_nodes(&mut self) {
         self.terminal_nodes_enabled = true;
         crate::processor::terminal_nodes::rebuild_terminal_network(self);
+    }
+
+    pub fn enable_season12(&mut self) {
+        self.season12_enabled = true;
     }
 
     #[must_use]

@@ -1245,6 +1245,7 @@ pub(crate) fn run_stronghold_ai(
     room: &RoomState,
     moves: &mut NpcMoves,
     table: &mut RoomIntentTable,
+    season12: bool,
 ) {
     let Some((core_id, core_pos, level, core_spawning)) =
         room.structures.iter().find_map(|s| match &s.data {
@@ -1256,8 +1257,9 @@ pub(crate) fn run_stronghold_ai(
     else {
         return;
     };
-    // Official bunker4/5 ignore hostiles that can't hurt them, from targeting through positioning.
-    let keep_harmless = level < 4;
+    // Official bunker4/5 ignore hostiles that can't hurt them, from targeting through positioning;
+    // Season 12 runs `@screeps/engine` 4.3, which has no such filter.
+    let keep_harmless = level < 4 || season12;
     let mut hostiles: Vec<(ObjId, Pos)> = room
         .creeps
         .iter()
@@ -1318,7 +1320,11 @@ pub(crate) fn run_stronghold_ai(
         return;
     }
     let busy_tower = run_towers_maintenance(&towers, &defenders, &ramparts, out);
-    focus(&hostiles, &defenders, &towers, busy_tower, out);
+    if season12 {
+        focus_max(&hostiles, &defenders, &towers, busy_tower, out);
+    } else {
+        focus(&hostiles, &defenders, &towers, busy_tower, out);
+    }
 }
 
 fn is_dangerous_creep(creep: &Creep) -> bool {
@@ -1407,6 +1413,43 @@ fn pick<T: Copy>(list: &[T]) -> Option<T> {
     list.get(list.len() / 2).copied()
 }
 
+fn active_towers(towers: &[&Structure], busy_tower: Option<ObjId>) -> Vec<(ObjId, Pos)> {
+    towers
+        .iter()
+        .filter(|t| {
+            Some(t.id) != busy_tower && t.store.amount(ResourceType::Energy) >= TOWER_ENERGY_COST
+        })
+        .map(|t| (t.id, t.pos))
+        .collect()
+}
+
+/// `@screeps/engine` 4.3.4 `focusMax` (Season 12): every active tower and in-range defender hits
+/// the hostile with the highest volley damage; `_.max` keeps the first hostile on a tie.
+fn focus_max(
+    hostiles: &[(ObjId, Pos)],
+    defenders: &[&Creep],
+    towers: &[&Structure],
+    busy_tower: Option<ObjId>,
+    out: &mut CoreIntents<'_>,
+) {
+    let active = active_towers(towers, busy_tower);
+    let room = out.room;
+    let mut best: Option<((ObjId, Pos), u32)> = None;
+    for &hostile in hostiles {
+        let damage = volley_damage(room, &active, defenders, hostile.1, out.time);
+        if best.is_none_or(|(_, d)| damage > d) {
+            best = Some((hostile, damage));
+        }
+    }
+    let Some(((target_id, target_pos), _)) = best else {
+        return;
+    };
+    for &(tid, _) in &active {
+        out.tower(tid, &TowerAction::Attack(target_id));
+    }
+    attack_with_defenders(defenders, target_id, target_pos, out);
+}
+
 /// Official `targeting.js` `focus`: focus a hostile the volley kills (through its healers
 /// first), else spread damage over them all.
 fn focus(
@@ -1416,13 +1459,7 @@ fn focus(
     busy_tower: Option<ObjId>,
     out: &mut CoreIntents<'_>,
 ) {
-    let active: Vec<(ObjId, Pos)> = towers
-        .iter()
-        .filter(|t| {
-            Some(t.id) != busy_tower && t.store.amount(ResourceType::Energy) >= TOWER_ENERGY_COST
-        })
-        .map(|t| (t.id, t.pos))
-        .collect();
+    let active = active_towers(towers, busy_tower);
     let room = out.room;
     let (mut dies_through_heal, mut dies_unhealed) = (Vec::new(), Vec::new());
     for &(id, pos) in hostiles {
@@ -2398,7 +2435,12 @@ mod tests {
             Creep::new(ObjId::from_u64(3), "h", UserId(10), p(11, 10), &[BodyPartType::Move]);
         room.creeps.extend([raider, hostile]);
         let mut table = RoomIntentTable::default();
-        run_stronghold_ai(&room, &mut NpcMoves { time: 1, mem: BTreeMap::new() }, &mut table);
+        run_stronghold_ai(
+            &room,
+            &mut NpcMoves { time: 1, mem: BTreeMap::new() },
+            &mut table,
+            false,
+        );
         assert_eq!(table.creeps[&ObjId::from_u64(2)].attack, Some(ObjId::from_u64(3)));
 
         // bunker4-level core: the first tower heals even when it has no energy.
@@ -2428,7 +2470,79 @@ mod tests {
         });
         room.creeps[0].hits -= 1;
         let mut table = RoomIntentTable::default();
-        run_stronghold_ai(&room, &mut NpcMoves { time: 1, mem: BTreeMap::new() }, &mut table);
+        run_stronghold_ai(
+            &room,
+            &mut NpcMoves { time: 1, mem: BTreeMap::new() },
+            &mut table,
+            false,
+        );
         assert_eq!(table.towers[&tower_id].heal, Some(ObjId::from_u64(2)));
+    }
+
+    #[test]
+    fn season12_bunker4_focuses_max_volley_hostile() {
+        let p = |x, y| Pos::new(x, y).unwrap();
+        let mut room = RoomState::empty("W5N5".parse().unwrap(), Terrain::plain());
+        room.structures.push(Structure {
+            id: ObjId::from_u64(1),
+            pos: p(25, 25),
+            owner: Some(UserId::INVADER),
+            hits: INVADER_CORE_HITS,
+            hits_max: INVADER_CORE_HITS,
+            store: Store::default(),
+            off: false,
+            data: StructureData::InvaderCore {
+                level: 4,
+                deploy_time: None,
+                template_name: None,
+                deposit_type: None,
+                spawning: None,
+                stronghold_id: None,
+                next_expand_time: None,
+            },
+        });
+        let mut tower_store = Store::with_resource_capacity(ResourceType::Energy, TOWER_CAPACITY);
+        tower_store.add(ResourceType::Energy, TOWER_CAPACITY);
+        room.structures.push(Structure {
+            id: ObjId::from_u64(4),
+            pos: p(25, 20),
+            owner: Some(UserId::INVADER),
+            hits: TOWER_HITS,
+            hits_max: TOWER_HITS,
+            store: tower_store,
+            off: false,
+            data: StructureData::Tower,
+        });
+        // 30+ parts put both fighters' hits above one tower volley, so the 4.4 rule spreads
+        // damage and its pinned pick lands on the far hostile.
+        let fighter = |id, pos| {
+            let mut body = vec![BodyPartType::Attack; 30];
+            body.push(BodyPartType::Move);
+            Creep::new(id, "h", UserId(10), pos, &body)
+        };
+        room.creeps.extend([
+            Creep::new(
+                ObjId::from_u64(9),
+                "harmless",
+                UserId(10),
+                p(25, 19),
+                &[BodyPartType::Move],
+            ),
+            fighter(ObjId::from_u64(10), p(25, 21)),
+            fighter(ObjId::from_u64(11), p(25, 5)),
+        ]);
+        // 4.3.4 `focusMax`: no harmless filter, first max-volley hostile (id 9, range 1) wins.
+        let mut table = RoomIntentTable::default();
+        run_stronghold_ai(&room, &mut NpcMoves { time: 1, mem: BTreeMap::new() }, &mut table, true);
+        assert_eq!(table.towers[&ObjId::from_u64(4)].attack, Some(ObjId::from_u64(9)));
+        // 4.4 `targeting.focus`: harmless id 9 is filtered out, nothing is killable, spread pick.
+        let mut table = RoomIntentTable::default();
+        run_stronghold_ai(
+            &room,
+            &mut NpcMoves { time: 1, mem: BTreeMap::new() },
+            &mut table,
+            false,
+        );
+        assert_eq!(table.towers[&ObjId::from_u64(4)].attack, Some(ObjId::from_u64(11)));
     }
 }

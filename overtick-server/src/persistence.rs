@@ -110,6 +110,8 @@ struct WorldMeta {
     next_global_seq: u32,
     #[serde(default)]
     invader_goal: BTreeMap<RoomName, u32>,
+    #[serde(default)]
+    season12_enabled: bool,
 }
 
 const fn pack_room_key(name: RoomName) -> i32 {
@@ -332,6 +334,9 @@ impl WorldStore {
         world.season12_scores = meta.season12_scores;
         world.invader_goal = meta.invader_goal;
         world.set_next_global_seq(meta.next_global_seq);
+        if meta.season12_enabled {
+            world.enable_season12();
+        }
         if meta.terminal_nodes_enabled {
             world.enable_terminal_nodes();
         } else {
@@ -609,6 +614,7 @@ fn encode_world_meta(world: &World) -> Result<Vec<u8>, StorageError> {
         season12_scores: world.season12_scores.clone(),
         next_global_seq: world.next_global_seq(),
         invader_goal: world.invader_goal.clone(),
+        season12_enabled: world.season12_enabled,
     };
     Ok(postcard::to_allocvec(&meta)?)
 }

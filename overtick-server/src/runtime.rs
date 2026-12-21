@@ -3483,6 +3483,7 @@ fn step_world_with_configured_mods(
         mods.push(&director);
     }
     if enable_season12 {
+        world.enable_season12();
         mods.push(&s12);
     }
     if mods.is_empty() {

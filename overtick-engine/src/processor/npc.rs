@@ -348,15 +348,25 @@ pub(crate) fn flee_direction(
 
 /// Generates official Source Keeper (`UserId::SOURCE_KEEPER`), Invader (`UserId::INVADER`),
 /// and Stronghold intents before room intent execution.
-pub(crate) fn run_npc_pretick(room: &mut RoomState, time: u32, table: &mut RoomIntentTable) {
+pub(crate) fn run_npc_pretick(
+    room: &mut RoomState,
+    time: u32,
+    table: &mut RoomIntentTable,
+    season12: bool,
+) {
     let mut moves = NpcMoves { time, mem: std::mem::take(&mut room.npc_move) };
-    gather_npc_intents(room, &mut moves, table);
+    gather_npc_intents(room, &mut moves, table, season12);
     let creeps = &room.creeps;
     moves.mem.retain(|id, _| creeps.iter().any(|c| c.id == *id));
     room.npc_move = moves.mem;
 }
 
-fn gather_npc_intents(room: &RoomState, moves: &mut NpcMoves, table: &mut RoomIntentTable) {
+fn gather_npc_intents(
+    room: &RoomState,
+    moves: &mut NpcMoves,
+    table: &mut RoomIntentTable,
+    season12: bool,
+) {
     let npc_ids: Vec<(ObjId, UserId)> = room
         .creeps
         .iter()
@@ -381,7 +391,7 @@ fn gather_npc_intents(room: &RoomState, moves: &mut NpcMoves, table: &mut RoomIn
     {
         table.record_invader_core(core.owner.unwrap_or(UserId::INVADER), core.id);
     }
-    crate::stronghold::run_stronghold_ai(room, moves, table);
+    crate::stronghold::run_stronghold_ai(room, moves, table, season12);
 }
 
 fn run_keeper(room: &RoomState, creep: &Creep, moves: &mut NpcMoves, table: &mut RoomIntentTable) {

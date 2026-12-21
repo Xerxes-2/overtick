@@ -101,6 +101,7 @@ ordering:
 
 - **Terminal Nodes (`StructureTerminalNode`)**: Disabled by default (`World::terminal_nodes_enabled == false`) for classic MMO parity; opt-in via `World::enable_terminal_nodes()`.
 - **Season 12 (`Season12Mod`)**: Optional `RuleMod` (`--season12` / `ServerConfig::enable_season12`), keeping classic rules untouched when off.
+- **Season 12 stronghold targeting**: Under `World::enable_season12()`, bunker4/5 towers and defenders use `@screeps/engine` 4.3.4 `focusMax` (highest-volley hostile, first on a tie, no `isDangerous` filter); off, the 4.4.3 `targeting.js` rule applies (`overtick-engine/src/state.rs`, `overtick-engine/src/stronghold.rs`).
 - **CPU Metering (`CpuMeter`)**: Native headless simulation uses `UnlimitedMeter`; Wasmtime meters deterministic `CalibratedFuel` and V8 wall-clock CPU, both under the official bucket/`tickLimit`/intent-cost rules; V8's timeout also covers building the game snapshot.
 - **Single-Shard Scope**: Single shard (`shard0`) only — inter-shard `Portal` destinations (`{ shard, room }`), system `Controller.hardSign`, `Game.cpu.generatePixel()`, and `Game.cpu.unlock()` are intentionally omitted.
 
