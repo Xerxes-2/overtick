@@ -3812,7 +3812,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     writer.u32(acctKeys.length);
     for (let i = 0; i < acctKeys.length; i++) {
       writer.resource(acctKeys[i]);
-      writer.u64(acctRes[acctKeys[i]]);
+      writer.u32(acctRes[acctKeys[i]]);
     }
 
     // CpuInfo

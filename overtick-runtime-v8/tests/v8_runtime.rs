@@ -365,6 +365,14 @@ fn tri_target_same_wasm_runs_on_native_wasmtime_and_official_js_bridge() {
     let mut runner = SimRunner::new(world);
     runner.seat_bot(u_wasm, "wasmtime_bot", Box::new(wasm_bot));
     runner.seat_bot(u_js_bridge, "official_js_bridge_bot", Box::new(js_bridge_bot));
+    // Official accounts hold inter-shard resources, which every frame's user state carries.
+    for user in [u_wasm, u_js_bridge] {
+        runner.world_mut().users.get_mut(&user).unwrap().resources.extend([
+            (ResourceType::Pixel, 3000),
+            (ResourceType::CpuUnlock, 30),
+            (ResourceType::AccessKey, 3),
+        ]);
+    }
 
     runner.run_ticks(450);
 
