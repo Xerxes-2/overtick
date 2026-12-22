@@ -42,6 +42,15 @@ pub fn encode_room(w: &mut Writer<'_>, room: &RoomState, include_terrain: bool) 
 pub struct FrameCache {
     pub roads: BTreeMap<RoomName, Vec<Structure>>,
     pub bodies: BTreeMap<ObjId, Vec<BodyPart>>,
+    tails: BTreeMap<RoomName, RoadTail>,
+}
+
+/// The copy of a room's `roads` that ends its last decoded `structures`. The buffer's address
+/// tells that `RoomState` from an older one handed back under the same name.
+#[derive(Debug)]
+struct RoadTail {
+    start: usize,
+    buf: usize,
 }
 
 const BODY_CACHED_TAG: u32 = u32::MAX;
@@ -53,6 +62,8 @@ pub fn decode_room(
     decode_room_cached(r, pool, None)
 }
 
+/// With a `cache`, a room comes back in the pooled `RoomState` of its own name, where only the
+/// changed roads are written: hand rooms back to `pool` as they were decoded.
 pub fn decode_room_cached(
     r: &mut Reader<'_>,
     pool: &mut Vec<RoomState>,
@@ -67,7 +78,11 @@ pub fn decode_room_cached(
     } else {
         Terrain::plain()
     };
-    let mut room = pool.pop().unwrap_or_else(|| RoomState::empty(name, Terrain::plain()));
+    let (pooled, tail_start) = match cache.as_deref_mut() {
+        Some(cache) => take_pooled(pool, cache, name),
+        None => (pool.pop(), None),
+    };
+    let mut room = pooled.unwrap_or_else(|| RoomState::empty(name, Terrain::plain()));
     room.name = name;
     room.terrain = terrain;
     room.power_enabled = r.bool()?;
@@ -76,8 +91,7 @@ pub fn decode_room_cached(
         r.fill_vec(&mut room.creeps, |r| decode_creep(r, body_cache.as_deref_mut()))?;
     }
     r.fill_vec(&mut room.power_creeps, decode_power_creep)?;
-    r.fill_vec(&mut room.structures, decode_structure)?;
-    decode_roads(r, name, cache.map(|c| &mut c.roads), &mut room.structures)?;
+    decode_structures(r, name, cache, &mut room.structures, tail_start)?;
     r.fill_vec(&mut room.sources, decode_source)?;
     r.fill_vec(&mut room.minerals, decode_mineral)?;
     r.fill_vec(&mut room.deposits, decode_deposit)?;
@@ -94,22 +108,89 @@ pub fn decode_room_cached(
     Ok((room, has_terrain))
 }
 
+/// The pooled room of this name, and where its copy of the cached roads starts if it still ends
+/// with one.
+fn take_pooled(
+    pool: &mut Vec<RoomState>,
+    cache: &mut FrameCache,
+    name: RoomName,
+) -> (Option<RoomState>, Option<usize>) {
+    let tail = cache.tails.remove(&name);
+    let Some(at) = pool.iter().position(|room| room.name == name) else {
+        return (None, None);
+    };
+    let room = pool.swap_remove(at);
+    let cached = cache.roads.get(&name).map_or(0, Vec::len);
+    let start = tail
+        .filter(|t| {
+            t.buf == room.structures.as_ptr().addr() && t.start + cached == room.structures.len()
+        })
+        .map(|t| t.start);
+    (Some(room), start)
+}
+
+fn decode_structures(
+    r: &mut Reader<'_>,
+    name: RoomName,
+    mut cache: Option<&mut FrameCache>,
+    out: &mut Vec<Structure>,
+    tail_start: Option<usize>,
+) -> Result<(), WireError> {
+    let start = if let Some(start) = tail_start {
+        refill_head(r, out, start)?
+    } else {
+        r.fill_vec(out, decode_structure)?;
+        out.len()
+    };
+    let roads = cache.as_deref_mut().map(|c| &mut c.roads);
+    decode_roads(r, name, roads, out, start, tail_start.is_some())?;
+    if let Some(cache) = cache {
+        cache.tails.insert(name, RoadTail { start, buf: out.as_ptr().addr() });
+    }
+    Ok(())
+}
+
+/// Replaces `out[..start]` with the slice on the wire and returns its length.
+fn refill_head(
+    r: &mut Reader<'_>,
+    out: &mut Vec<Structure>,
+    start: usize,
+) -> Result<usize, WireError> {
+    let n = r.u32()? as usize;
+    for slot in out.iter_mut().take(n.min(start)) {
+        *slot = decode_structure(r)?;
+    }
+    if n < start {
+        out.drain(n..start);
+    } else if n > start {
+        let mut added = Vec::new();
+        for _ in start..n {
+            added.push(decode_structure(r)?);
+        }
+        out.splice(start..start, added);
+    }
+    Ok(n)
+}
+
 /// Roads arrive whole (mode 1) or as hits patches to what the cache kept from the frame before
-/// (mode 2).
+/// (mode 2). `in_place`: `out[start..]` is the cache's copy already.
 fn decode_roads(
     r: &mut Reader<'_>,
     name: RoomName,
     cache: Option<&mut BTreeMap<RoomName, Vec<Structure>>>,
     out: &mut Vec<Structure>,
+    start: usize,
+    in_place: bool,
 ) -> Result<(), WireError> {
     match r.u8()? {
-        0 => {}
+        0 => out.truncate(start),
         1 => {
             let n = r.u32()? as usize;
             let mut roads = Vec::with_capacity(n.min(2500));
             for _ in 0..n {
                 roads.push(decode_bare_road(r)?);
             }
+            out.truncate(start);
             out.extend_from_slice(&roads);
             if let Some(cache) = cache {
                 cache.insert(name, roads);
@@ -120,14 +201,19 @@ fn decode_roads(
             let roads = cache
                 .and_then(|c| c.get_mut(&name))
                 .ok_or(WireError::InvalidTag("road_delta_cache", 2))?;
+            if !in_place {
+                out.truncate(start);
+                out.extend_from_slice(roads);
+            }
             for _ in 0..patch_n {
                 let idx = r.u16()? as usize;
                 let hits = r.u32()?;
-                if let Some(st) = roads.get_mut(idx) {
-                    st.hits = hits;
+                for side in [&mut roads[..], &mut out[start..]] {
+                    if let Some(st) = side.get_mut(idx) {
+                        st.hits = hits;
+                    }
                 }
             }
-            out.extend_from_slice(roads);
         }
         v => return Err(WireError::InvalidTag("road_delta_mode", u32::from(v))),
     }
@@ -965,7 +1051,232 @@ fn decode_event_high(r: &mut Reader<'_>, tag: u8) -> Result<EventKind, WireError
 
 #[cfg(test)]
 mod tests {
+    use overtick_types::CpuInfo;
+
     use super::*;
+    use crate::{
+        CHANNEL_COUNT, TickHeader,
+        frame::{decode_tick_frame_cached, encode_tick_frame},
+    };
+
+    fn write_room(
+        name: RoomName,
+        dynamic: &[Structure],
+        tail: impl FnOnce(&mut Writer<'_>),
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut w = Writer::new(&mut buf);
+        w.room_name(name);
+        w.bool(false);
+        w.bool(false);
+        w.u32(0);
+        w.u32(0);
+        encode_slice(&mut w, dynamic, encode_structure);
+        tail(&mut w);
+        for _ in 0..11 {
+            w.u32(0);
+        }
+        buf
+    }
+
+    fn structure(id: u64, hits: u32, data: StructureData) -> Structure {
+        Structure {
+            id: ObjId::from_u64(id),
+            pos: Pos::new((id % 50) as u8, (id / 50 % 50) as u8).unwrap(),
+            owner: None,
+            hits,
+            hits_max: 5000,
+            store: Store::with_general_capacity(0),
+            off: false,
+            data,
+        }
+    }
+
+    fn roads(ids: std::ops::Range<u64>) -> Vec<Structure> {
+        ids.map(|id| structure(id, 5000, StructureData::Road { next_decay_time: 0 })).collect()
+    }
+
+    fn walls(ids: std::ops::Range<u64>) -> Vec<Structure> {
+        let wall = StructureData::ConstructedWall { decay_time: None, newbie_wall: false };
+        ids.map(|id| structure(id, 9, wall.clone())).collect()
+    }
+
+    fn fresh_roads(w: &mut Writer<'_>, roads: &[Structure]) {
+        w.u8(1);
+        encode_slice(w, roads, |w, s| {
+            w.obj_id(s.id);
+            w.pos(s.pos);
+            w.u32(s.hits);
+            w.u32(s.hits_max);
+        });
+    }
+
+    fn road_hits(w: &mut Writer<'_>, patches: &[(u16, u32)]) {
+        w.u8(2);
+        encode_slice(w, patches, |w, &(idx, hits)| {
+            w.u16(idx);
+            w.u32(hits);
+        });
+    }
+
+    #[derive(Default)]
+    struct Decoder {
+        cache: FrameCache,
+        pool: Vec<RoomState>,
+    }
+
+    impl Decoder {
+        fn room(&mut self, bytes: &[u8]) -> Result<RoomState, WireError> {
+            decode_room_cached(&mut Reader::new(bytes), &mut self.pool, Some(&mut self.cache))
+                .map(|(room, _)| room)
+        }
+    }
+
+    #[test]
+    fn a_pooled_room_keeps_its_roads_and_takes_only_the_patches() {
+        const MARK: u32 = 77;
+        let name: RoomName = "E3N3".parse().unwrap();
+        let mut d = Decoder::default();
+        let mut want = roads(100..104);
+        let mut room = d.room(&write_room(name, &walls(1..4), |w| fresh_roads(w, &want))).unwrap();
+        assert_eq!(room.structures, [walls(1..4), want.clone()].concat());
+
+        // The mark is ours alone: it is gone if the roads are written again.
+        room.structures[6].hits_max = MARK;
+        want[3].hits_max = MARK;
+        for (hits, dynamic) in [(40, 1..4), (30, 1..9), (20, 1..2), (10, 1..1), (5, 1..3)] {
+            d.pool.push(room);
+            // Index 4 is past the roads.
+            let patches = [(1, hits), (4, 1)];
+            let bytes = write_room(name, &walls(dynamic.clone()), |w| road_hits(w, &patches));
+            room = d.room(&bytes).unwrap();
+            want[1].hits = hits;
+            assert_eq!(room.structures, [walls(dynamic), want.clone()].concat());
+        }
+
+        // Not handed back, the roads come from the cache.
+        want[3].hits_max = 5000;
+        let bytes = write_room(name, &walls(1..3), |w| road_hits(w, &[(0, 3)]));
+        room = d.room(&bytes).unwrap();
+        want[0].hits = 3;
+        assert_eq!(room.structures, [walls(1..3), want].concat());
+
+        d.pool.push(room);
+        let bytes = write_room(name, &walls(1..3), |w| fresh_roads(w, &roads(200..202)));
+        room = d.room(&bytes).unwrap();
+        assert_eq!(room.structures, [walls(1..3), roads(200..202)].concat());
+
+        d.pool.push(room);
+        room = d.room(&write_room(name, &walls(1..2), |w| w.u8(0))).unwrap();
+        assert_eq!(room.structures, walls(1..2));
+        d.pool.push(room);
+        room = d.room(&write_room(name, &walls(1..2), |w| road_hits(w, &[]))).unwrap();
+        assert_eq!(room.structures, [walls(1..2), roads(200..202)].concat());
+    }
+
+    #[test]
+    fn only_the_last_decoded_room_of_the_name_is_patched_in_place() {
+        let name: RoomName = "E3N3".parse().unwrap();
+        let other: RoomName = "E4N4".parse().unwrap();
+        let mut d = Decoder::default();
+        let old = d.room(&write_room(name, &[], |w| fresh_roads(w, &roads(0..3)))).unwrap();
+        let new = d.room(&write_room(name, &[], |w| road_hits(w, &[(0, 50)]))).unwrap();
+        let elsewhere = d.room(&write_room(other, &[], |w| fresh_roads(w, &roads(9..12)))).unwrap();
+        d.pool.extend([elsewhere, old, new]);
+        let room = d.room(&write_room(name, &[], |w| road_hits(w, &[(1, 60)]))).unwrap();
+        assert_eq!(room.structures.iter().map(|s| s.hits).collect::<Vec<_>>(), [50, 60, 5000]);
+        let mut kept: Vec<_> = d.pool.iter().map(|room| room.name).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [name.min(other), name.max(other)]);
+
+        let mut bare = d.pool;
+        let unseen: RoomName = "E5N5".parse().unwrap();
+        let bytes = write_room(unseen, &walls(1..2), |w| w.u8(0));
+        let (room, _) = decode_room(&mut Reader::new(&bytes), &mut bare).unwrap();
+        assert_eq!((room.structures, bare.len()), (walls(1..2), 1));
+    }
+
+    #[test]
+    fn a_frame_keeps_only_its_own_rooms_and_a_room_seen_again_is_whole() {
+        let names: [RoomName; 2] = ["E1N1", "E1S1"].map(|n| n.parse().unwrap());
+        let mut d = Decoder::default();
+        let mut frame = |rooms: &[Vec<u8>], cached: bool| {
+            let header = TickHeader {
+                time: 1,
+                user: UserId(1),
+                user_state: None,
+                cpu: CpuInfo::default(),
+                season12_score: 0,
+                user_site_count: 0,
+                channel_revs: [0; CHANNEL_COUNT],
+            };
+            let mut bytes = Vec::new();
+            encode_tick_frame(&mut Writer::new(&mut bytes), &header, &[], None, [], rooms.len());
+            bytes.extend(rooms.concat());
+            let cache = cached.then_some(&mut d.cache);
+            let (frame, _) = decode_tick_frame_cached(&bytes, &mut d.pool, cache).unwrap();
+            let left = d.pool.len();
+            let structures: Vec<_> = frame.rooms.values().map(|r| r.structures.clone()).collect();
+            d.pool.extend(frame.rooms.into_values());
+            (structures, left)
+        };
+        let fresh = names.map(|name| write_room(name, &[], |w| fresh_roads(w, &roads(1..4))));
+        assert_eq!(frame(&fresh, true).0, [roads(1..4), roads(1..4)]);
+        let same = names.map(|name| write_room(name, &walls(9..10), |w| road_hits(w, &[])));
+        let whole = [walls(9..10), roads(1..4)].concat();
+        assert_eq!(frame(&same[1..], true), (vec![whole.clone()], 0));
+        assert_eq!(frame(&same, true), (vec![whole.clone(), whole], 0));
+        let bare = write_room(names[0], &[], |w| w.u8(0));
+        assert_eq!(frame(&[bare], false), (vec![vec![]], 1));
+    }
+
+    struct Rnd(u32);
+
+    impl Rnd {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) % n
+        }
+    }
+
+    fn write_any_roads(w: &mut Writer<'_>, rnd: &mut Rnd) {
+        match rnd.below(10) {
+            0 => w.u8(0),
+            1 => fresh_roads(w, &roads(100..100 + u64::from(rnd.below(6)))),
+            2 => w.u8(3),
+            _ => {
+                let patches: Vec<_> =
+                    (0..rnd.below(4)).map(|_| (rnd.below(8) as u16, rnd.below(5000))).collect();
+                road_hits(w, &patches);
+            }
+        }
+    }
+
+    /// Pooled rooms against the same bytes decoded with nothing to reuse, over random frames, some
+    /// cut short and some rooms never handed back.
+    #[test]
+    fn pooled_and_copied_roads_agree_on_any_run_of_frames() {
+        let mut rnd = Rnd(7);
+        let names: [RoomName; 3] = ["E1N1", "E1S1", "W2N1"].map(|n| n.parse().unwrap());
+        let (mut pooled, mut copied) = (Decoder::default(), Decoder::default());
+        let (mut decoded, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let name = names[rnd.below(3) as usize];
+            let from = u64::from(rnd.below(4));
+            let dynamic = walls(from..from + u64::from(rnd.below(6)));
+            let mut bytes = write_room(name, &dynamic, |w| write_any_roads(w, &mut rnd));
+            if rnd.below(8) == 0 {
+                bytes.truncate(rnd.below(bytes.len() as u32) as usize);
+            }
+            copied.pool.clear();
+            let got = pooled.room(&bytes);
+            assert_eq!(got, copied.room(&bytes));
+            decoded += u32::from(got.is_ok());
+            refused += u32::from(got.is_err());
+            pooled.pool.extend(got.ok().filter(|_| rnd.below(8) != 0));
+        }
+        assert!(decoded > 10_000 && refused > 1_000, "{decoded} {refused}");
+    }
 
     #[test]
     fn creep_body_cache_reuses_and_rejects_missing_entry() {
