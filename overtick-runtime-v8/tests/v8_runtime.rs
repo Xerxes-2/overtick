@@ -14,10 +14,12 @@ use overtick_sdk::{
     },
 };
 use overtick_types::{
-    Creep, MarketOrder, OrderType, Source, Store, Structure, Terrain, TileTerrain, UserId,
+    Creep, CreepAction, Direction, Intent, MarketOrder, OrderType, Source, Store, Structure,
+    Terrain, TileTerrain, UserId,
     constants::{
-        CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
-        TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
+        CONTAINER_CAPACITY, CONTAINER_HITS, CONTROLLER_DOWNGRADE, EXTENSION_HITS, RAMPART_HITS_MAX,
+        ROAD_HITS, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS, TERMINAL_CAPACITY,
+        TERMINAL_HITS, TERMINAL_NODE_HITS,
     },
 };
 
@@ -340,6 +342,10 @@ const BRIDGE_MAIN: &str = "const { createBridge } = require('bridge');\nconst lo
 
 /// colony-bot's wasm behind overtick-bridge-js, with `main_src` as the bundle's entry module.
 fn bridge_bot(main_src: &str, config: V8SandboxConfig) -> V8BotInstance {
+    V8BotInstance::new_bundle(&bridge_bundle(main_src), config).unwrap()
+}
+
+fn bridge_bundle(main_src: &str) -> BTreeMap<String, overtick_runtime_v8::JsModule> {
     use base64::Engine as _;
     use overtick_runtime_v8::JsModule;
 
@@ -353,7 +359,7 @@ fn bridge_bot(main_src: &str, config: V8SandboxConfig) -> V8BotInstance {
             binary: base64::engine::general_purpose::STANDARD.encode(colony_wasm_bytes()),
         },
     );
-    V8BotInstance::new_bundle(&bundle, config).unwrap()
+    bundle
 }
 
 #[test]
@@ -3013,4 +3019,367 @@ fn pathfinder_coercion_move_visual_and_flag_notify_billing_follow_official() {
             r#"{"wrappedIncomplete":true,"coercedCost":30,"notifyBilled":true,"setPositionBilledTwice":true,"visualStartsAtFirstStep":true}"#
         ]
     );
+}
+
+/// bridge.js with the option set a stride-1 bot runs (`skipDecayTimers`, no road or container
+/// effects), logging each frame it hands the guest.
+fn bridge_stride_main(stride: u32) -> String {
+    format!(
+        r"
+const Instance = WebAssembly.Instance;
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+WebAssembly.Instance = function (module, imports) {{
+  const ex = new Instance(module, imports).exports;
+  const overtick_tick = (ptr, len) => {{
+    console.log('frame ' + hex(new Uint8Array(ex.memory.buffer, ptr, len)));
+    return ex.overtick_tick(ptr, len);
+  }};
+  return {{ exports: {{ ...ex, overtick_tick }} }};
+}};
+const {{ createBridge }} = require('bridge');
+module.exports.loop = createBridge(require('bot'), {{
+  skipNukes: true,
+  skipDecayTimers: true,
+  skipForeignTombBodies: true,
+  skipRuinStructures: true,
+  effectStructureMask: ~((1 << 2) | (1 << 17)),
+  roadHitsStride: {stride},
+}});
+"
+    )
+}
+
+/// One side of [`StrideShadow`]: the frames a bridge packed, decoded against its own cache.
+#[derive(Default)]
+struct DecodedFrames {
+    pool: Vec<RoomState>,
+    cache: overtick_sdk::wire::FrameCache,
+}
+
+impl DecodedFrames {
+    fn decode(&mut self, logs: &[String]) -> BTreeMap<RoomName, RoomState> {
+        let hex = logs.iter().find_map(|l| l.strip_prefix("frame ")).expect("frame log");
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let (frame, _) = overtick_sdk::wire::frame::decode_tick_frame_cached(
+            &bytes,
+            &mut self.pool,
+            Some(&mut self.cache),
+        )
+        .unwrap();
+        frame.rooms
+    }
+}
+
+/// Seats a strided bridge and, each tick, packs the same world through a stride-1 bridge that
+/// only watches; any field the two frames disagree on is a value the stride served stale.
+struct StrideShadow {
+    // Its own thread: two isolates cannot share one.
+    reference: overtick_runtime_v8::V8BotWorker,
+    candidate: V8BotInstance,
+    ref_frames: DecodedFrames,
+    cand_frames: DecodedFrames,
+    stale: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    /// Own intents the bot does not issue, sent after it, at a given time.
+    own_extra: Scripted,
+}
+
+impl overtick_engine::runtime::Bot for StrideShadow {
+    fn tick(
+        &mut self,
+        snapshot: &overtick_engine::runtime::WorldSnapshot<'_>,
+        sink: &mut overtick_engine::runtime::IntentSink<'_>,
+    ) {
+        let time = snapshot.time();
+        let reference = self.reference.run_snapshot(snapshot).unwrap();
+        self.candidate.tick(snapshot, sink);
+        self.own_extra.tick(snapshot, sink);
+        let candidate = self.candidate.last_result().unwrap();
+        let want = self.ref_frames.decode(&reference.output.logs);
+        let got = self.cand_frames.decode(&candidate.output.logs);
+        let mut stale = self.stale.borrow_mut();
+        for (name, w) in &want {
+            let g = &got[name];
+            let differ = |label: &str, a: String, b: String| {
+                (a != b).then(|| format!("t{time} {name} {label}: stride 1 {a} / strided {b}"))
+            };
+            for (wc, gc) in w.creeps.iter().zip(&g.creeps) {
+                stale.extend(differ("creep", format!("{wc:?}"), format!("{gc:?}")));
+            }
+            for (ws, gs) in w.structures.iter().zip(&g.structures) {
+                stale.extend(differ("structure", format!("{ws:?}"), format!("{gs:?}")));
+            }
+            let rest = |r: &RoomState| {
+                format!(
+                    "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {}/{}",
+                    r.sources,
+                    r.minerals,
+                    r.resources,
+                    r.tombstones,
+                    r.ruins,
+                    r.sites,
+                    r.effects,
+                    r.power_creeps,
+                    r.creeps.len(),
+                    r.structures.len()
+                )
+            };
+            stale.extend(differ("room", rest(w), rest(g)));
+        }
+    }
+}
+
+/// Issues the intents its script gives for the tick's time; the engine refuses those whose actor
+/// is gone.
+struct Scripted(Box<dyn FnMut(u32) -> Vec<(RoomName, Intent)>>);
+
+impl overtick_engine::runtime::Bot for Scripted {
+    fn tick(
+        &mut self,
+        snapshot: &overtick_engine::runtime::WorldSnapshot<'_>,
+        sink: &mut overtick_engine::runtime::IntentSink<'_>,
+    ) {
+        for (room, intent) in (self.0)(snapshot.time()) {
+            let _ = sink.submit(room, intent);
+        }
+    }
+}
+
+fn plain_structure(
+    id: u64,
+    (x, y): (u8, u8),
+    owner: Option<UserId>,
+    (hits, hits_max): (u32, u32),
+    store: Store,
+    data: StructureData,
+) -> Structure {
+    Structure {
+        id: ObjId::from_u64(id),
+        pos: Pos::new(x, y).unwrap(),
+        owner,
+        hits,
+        hits_max,
+        store,
+        off: false,
+        data,
+    }
+}
+
+/// An RCL 3 colony with roads on the haul paths, a container, a rampart and extensions, all
+/// decaying soon, raided by hostiles that strike and are gone before the next frame.
+fn stride_shadow_world() -> (World, UserId, UserId, RoomName) {
+    let (me, raider) = (UserId(1), UserId(2));
+    let home: RoomName = "W0N0".parse().unwrap();
+    let t0 = 100;
+    let mut world = World::new(t0);
+    world.register_user(me, "hive");
+    world.register_user(raider, "raider");
+    let mut room = make_colony_room(home, 100, me);
+    for s in &mut room.structures {
+        if let StructureData::Controller { level, .. } = &mut s.data {
+            *level = 3;
+        }
+    }
+    let mut id = 1000;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    // A road carpet where the colony walks: steps bring decay forward inside the run.
+    let taken = [(20, 20), (25, 20), (29, 20), (26, 22), (27, 22), (28, 22)];
+    for x in 17..=30 {
+        for y in 15..=25 {
+            if (x == 22 && (18..=22).contains(&y)) || taken.contains(&(x, y)) {
+                continue;
+            }
+            // (24, 24) decays the tick after a dying creep steps onto it.
+            let decay = if (x, y) == (24, 24) { t0 + 60 } else { t0 + 30 + u32::from(x + y) % 20 };
+            let road = StructureData::Road { next_decay_time: decay };
+            room.structures.push(plain_structure(
+                next(),
+                (x, y),
+                None,
+                (ROAD_HITS, ROAD_HITS),
+                Store::default(),
+                road,
+            ));
+        }
+    }
+    let mut container = Store::with_general_capacity(CONTAINER_CAPACITY);
+    container.add_unchecked(ResourceType::Energy, 500);
+    room.structures.push(plain_structure(
+        900,
+        (21, 21),
+        None,
+        (CONTAINER_HITS, CONTAINER_HITS),
+        container,
+        StructureData::Container { next_decay_time: t0 + 4 },
+    ));
+    room.structures.push(plain_structure(
+        901,
+        (25, 20),
+        Some(me),
+        (10_000, RAMPART_HITS_MAX[3]),
+        Store::default(),
+        StructureData::Rampart { is_public: false, next_decay_time: t0 + 6 },
+    ));
+    for x in 26..=28 {
+        let mut store = Store::with_resource_capacity(ResourceType::Energy, 50);
+        store.add_unchecked(ResourceType::Energy, 50);
+        room.structures.push(plain_structure(
+            910 + u64::from(x),
+            (x, 22),
+            Some(me),
+            (EXTENSION_HITS, EXTENSION_HITS),
+            store,
+            StructureData::Extension,
+        ));
+    }
+    world.insert_room(room);
+    // Ramparts the raider toggles with no creep in sight: in an unowned room and in its own.
+    for (i, name) in ["W1N0", "W2N0"].into_iter().enumerate() {
+        let i = i as u64;
+        let mut room = RoomState::empty(name.parse().unwrap(), Terrain::plain());
+        room.structures.push(plain_structure(
+            950 + i,
+            (25, 25),
+            Some(raider),
+            (5_000, RAMPART_HITS_MAX[3]),
+            Store::default(),
+            StructureData::Rampart { is_public: false, next_decay_time: t0 + 1000 },
+        ));
+        if i == 1 {
+            room.structures.push(plain_structure(
+                952,
+                (29, 20),
+                Some(raider),
+                (0, 0),
+                Store::default(),
+                StructureData::Controller {
+                    level: 3,
+                    progress: 0,
+                    downgrade_time: Some(t0 + CONTROLLER_DOWNGRADE[3]),
+                    safe_mode: None,
+                    safe_mode_available: 0,
+                    safe_mode_cooldown: None,
+                    upgrade_blocked: None,
+                    reservation: None,
+                    sign: None,
+                },
+            ));
+        }
+        room.creeps.push(Creep::new(
+            ObjId::from_u64(960 + i),
+            format!("scout{i}"),
+            me,
+            Pos::new(10, 10).unwrap(),
+            &[BodyPartType::Tough],
+        ));
+        world.insert_room(room);
+    }
+    (world, me, raider, home)
+}
+
+/// A creep of `owner` at `(x, y)` that lives through `ticks` more ticks.
+fn short_lived(
+    id: u64,
+    name: &str,
+    owner: UserId,
+    (x, y): (u8, u8),
+    body: &[BodyPartType],
+    dies: u32,
+) -> Creep {
+    let mut c = Creep::new(ObjId::from_u64(id), name, owner, Pos::new(x, y).unwrap(), body);
+    c.age_time = Some(dies);
+    c
+}
+
+/// Runs [`StrideShadow`] with `stride` over [`stride_shadow_world`] for `ticks` ticks while
+/// raiders strike, withdraw and step onto a road, each dying before the next frame, and an own
+/// creep dies after it may have stepped; returns every value the stride served stale.
+fn stride_shadow_run(stride: u32, ticks: u32) -> Vec<String> {
+    let (world, me, raider, home) = stride_shadow_world();
+    let config = || V8SandboxConfig { max_log_bytes: 1 << 22, ..V8SandboxConfig::default() };
+    let stale = std::rc::Rc::default();
+    let shadow = StrideShadow {
+        reference: overtick_runtime_v8::V8BotWorker::spawn_bundle(
+            bridge_bundle(&bridge_stride_main(1)),
+            config(),
+        )
+        .unwrap(),
+        candidate: bridge_bot(&bridge_stride_main(stride), config()),
+        ref_frames: DecodedFrames::default(),
+        cand_frames: DecodedFrames::default(),
+        stale: std::rc::Rc::clone(&stale),
+        own_extra: Scripted(Box::new(move |time| {
+            let step = Intent::Creep {
+                actor: ObjId::from_u64(805),
+                action: CreepAction::Move(Direction::Top),
+            };
+            if time == 156 { vec![(home, step)] } else { Vec::new() }
+        })),
+    };
+    let strike =
+        move |actor: u64, action| (home, Intent::Creep { actor: ObjId::from_u64(actor), action });
+    let raids = Scripted(Box::new(move |time| {
+        let mut intents = vec![
+            strike(801, CreepAction::Attack(ObjId::from_u64(937))),
+            strike(
+                802,
+                CreepAction::Withdraw {
+                    target: ObjId::from_u64(900),
+                    resource: ResourceType::Energy,
+                    amount: Some(50),
+                },
+            ),
+            strike(803, CreepAction::RangedAttack(ObjId::from_u64(901))),
+            strike(804, CreepAction::Move(Direction::Top)),
+        ];
+        if time % 3 == 0 {
+            for (i, room) in ["W1N0", "W2N0"].into_iter().enumerate() {
+                let actor = ObjId::from_u64(950 + i as u64);
+                let is_public = time % 6 == 0;
+                intents.push((room.parse().unwrap(), Intent::SetPublic { actor, is_public }));
+            }
+        }
+        intents
+    }));
+    let mut runner = SimRunner::new(world);
+    runner.seat_bot(me, "hive", Box::new(shadow));
+    runner.seat_bot(raider, "raider", Box::new(raids));
+    let parts = |p: BodyPartType| [p, BodyPartType::Move];
+    for tick in 0..ticks {
+        let now = runner.world().time;
+        let arrival = match tick {
+            8 => Some((801, raider, (27, 21), parts(BodyPartType::Attack))),
+            20 => Some((802, raider, (21, 22), parts(BodyPartType::Carry))),
+            32 => Some((803, raider, (25, 23), parts(BodyPartType::RangedAttack))),
+            44 => Some((804, raider, (19, 26), parts(BodyPartType::Move))),
+            56 => Some((805, me, (24, 25), parts(BodyPartType::Work))),
+            _ => None,
+        };
+        if let Some((id, owner, at, body)) = arrival {
+            // The own creep dies in the tick it steps, so no frame shows where it went.
+            let dies = if owner == me { now } else { now + 1 };
+            let c = short_lived(id, &format!("brief{id}"), owner, at, &body, dies);
+            runner.world_mut().rooms.get_mut(&home).unwrap().creeps.push(c);
+        }
+        runner.step_tick();
+    }
+    stale.take()
+}
+
+#[test]
+fn bridge_js_strides_serve_what_stride_one_reads() {
+    for stride in [2, 3, 5] {
+        let stale = stride_shadow_run(stride, 150);
+        assert!(
+            stale.is_empty(),
+            "stride {stride}: {} stale reads:\n{}",
+            stale.len(),
+            stale.join("\n")
+        );
+    }
 }

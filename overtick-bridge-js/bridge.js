@@ -554,6 +554,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const roomRemainsCache = new Map();
   const roomEmptyDeposits = new Map();
   const roomRoadsCache = new Map();
+  // Per room: the last frame it had no visitor, and the last one it held an armed foreign structure.
+  const roomQuietAt = new Map();
+  const roomArmedAt = new Map();
+  // Per room: the frame its own creeps were last packed, and their fixed records.
+  const roomOwn = new Map();
+  // While packing a room: tiles creeps stepped onto (or may have, before they died), and own creeps.
+  const movedTiles = [];
+  let packedOwn = [];
   const roomStructsCache = new Map();
   const roadPatchIdx = new Uint16Array(2500);
   const roadPatchHits = new Uint32Array(2500);
@@ -659,7 +667,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const terrainPackBuf = new Uint8Array(625);
   const stCounts = new Int32Array(24);
   const roomFixed = [];
-  const ctrlCtx = { hasCtrl: false, oid: 0, resOid: 0, level: 0, table: null, extCap: -1, energyState: -1, nearCtrl: true, peaceful: false, uncrewed: false, hasCore: false, pcsEmpty: true, ownXy: null };
+  const ctrlCtx = { armed: false, hasCtrl: false, oid: 0, resOid: 0, level: 0, table: null, extCap: -1, energyState: -1, nearCtrl: true, peaceful: false, uncrewed: false, hasCore: false, pcsEmpty: true, ownXy: null };
   const eventMask = (typeof opts.eventMask === "number" ? opts.eventMask : ALL_EVENTS_MASK) & ALL_EVENTS_MASK;
   let eventCompactRe = null;
   let eventSpacedRe = null;
@@ -776,12 +784,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
 
   function resolveObjRd(rd) {
     const w0 = rd.u32(), w1 = rd.u32(), w2 = rd.u32();
-    return resolveObj3(w0, w1, w2);
+    const obj = resolveObj3(w0, w1, w2);
+    markDirty(obj);
+    return obj;
   }
 
   function resolvePowerCreepRd(rd) {
     const w0 = rd.u32(), w1 = rd.u32(), w2 = rd.u32();
     const live = resolveObj3(w0, w1, w2);
+    markDirty(live);
     if (live) return live;
     const pcs = Game.powerCreeps;
     if (!pcs) return undefined;
@@ -980,13 +991,22 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
   }
 
+  // Anything an own intent names may change by the next frame, so that frame reads it afresh.
   function markDirty(obj) {
     const id = obj && obj.id;
     if (!id) return;
     const fc = fixedCreep.get(id);
-    if (fc !== undefined) fc.storeDirty = true;
+    if (fc !== undefined) {
+      fc.storeDirty = true;
+      fc.hitsDirty = true;
+    }
     const fs = fixedStruct.get(id);
-    if (fs !== undefined) fs.storeDirty = true;
+    if (fs !== undefined) {
+      fs.storeDirty = true;
+      fs.hitsDirty = true;
+    }
+    const g = geomById.get(id);
+    if (g !== undefined) g.dirty = true;
   }
 
   function markRoomStructDirty(rwx, rwy) {
@@ -1025,11 +1045,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
   }
 
-  function markHits(obj, rwx, rwy, tomb) {
-    if (obj && obj.id) {
-      const fs = fixedStruct.get(obj.id);
-      if (fs !== undefined) fs.hitsDirty = true;
-    }
+  function markHits(rwx, rwy, tomb) {
     const rk = ((rwx & 0xffff) << 16) | (rwy & 0xffff);
     const sc = roomStructsCache.get(rk);
     if (sc !== undefined) sc.dirty = true;
@@ -1041,7 +1057,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
   }
 
-  function packCreep(w, c, now, rname, px, py, labXy, spawnXy, safePeaceful, pcsEmpty) {
+  function packCreep(w, c, now, rname, px, py, labXy, spawnXy, peaceful, pcsEmpty) {
     const id = c.id;
     let f = id ? fixedCreep.get(id) : undefined;
     if (f === undefined) {
@@ -1057,7 +1073,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       f = {
         w0: words[0], w1: words[1], w2: words[2],
         nameBytes: utf8Bytes(c.name || ""), owner: ownerId(c), hitsMax: c.hitsMax | 0,
-        hitsCached: -1, prevX: -1, prevY: -1, prevRoom: "", prevFatigue: -1, prevTick: -2,
+        hitsCached: -1, hitsDirty: false, prevX: -1, prevY: -1, prevRoom: "", prevFatigue: -1, prevTick: -2,
         ageTime: 0, nearSpawn: true, storeBytes: null, storeDirty: true,
         types, carryCap: carry * 50, spawned: false, bodyBytes: null, bodySentTick: -2, boostedCarry: false, nearLab: true, pass,
       };
@@ -1071,15 +1087,18 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const spawning = f.spawned ? false : (c.spawning === true);
     if (!spawning) f.spawned = true;
     const consecutive = f.prevTick === now - 1;
+    if (!consecutive || f.prevRoom !== rname || px !== f.prevX || py !== f.prevY) movedTiles.push(py * 50 + px);
+    if (f.owner === 1) packedOwn.push(f);
     const strideTick = roadHitsStride > 1 ? (((now + f.w2) >>> 0) % roadHitsStride) === 0 : true;
     let hits;
     if (spawning) {
       hits = f.hitsMax;
-    } else if (safePeaceful && !strideTick && f.hitsCached === f.hitsMax) {
+    } else if (peaceful && !strideTick && !f.hitsDirty && f.hitsCached === f.hitsMax) {
       hits = f.hitsMax;
     } else {
       hits = c.hits | 0;
       f.hitsCached = hits;
+      f.hitsDirty = false;
     }
     w.u32(hits);
     w.u32(f.hitsMax);
@@ -1192,7 +1211,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     } else if (full && !boostedCarry) {
       if (
         f.owner === 1 && !f.storeDirty && f.storeBytes !== null &&
-        consecutive && safePeaceful && pcsEmpty && !strideTick
+        consecutive && peaceful && pcsEmpty && !strideTick
       ) {
         w.raw(f.storeBytes);
       } else {
@@ -1301,6 +1320,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       hitsMax,
       hitsCached: -1,
       hitsDirty: false,
+      // The frame its hits next decay; read with them while strides cache them.
+      decayAt: 0,
       isPublic: -1,
       energyCached: 0,
       capCached: 0,
@@ -1387,6 +1408,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     const isCtrl = stId === ST_CONTROLLER;
     const oid = f.owner >= 0 ? f.owner : isCtrl ? ctx.oid : ownerId(s);
+    if (oid > 1) ctx.armed = true;
     let isOff = false;
     if (
       oid > 0 && !f.unowned &&
@@ -1459,14 +1481,17 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (isCtrl) {
       hitsRaw = undefined;
     } else if (
-      ctx.peaceful && roadHitsStride > 1 && (((now + w2) >>> 0) % roadHitsStride) !== 0 &&
+      ctx.peaceful && !f.hitsDirty && roadHitsStride > 1 && (((now + w2) >>> 0) % roadHitsStride) !== 0 &&
       (f.noDecay && f.hitsMax > 0 && f.hitsCached === f.hitsMax ||
-        stId === ST_RAMPART && !f.hitsDirty && f.hitsCached >= 0)
+        stId === ST_RAMPART && f.hitsCached >= 0 && now < f.decayAt)
     ) {
       hitsRaw = f.hitsCached;
     } else {
       hitsRaw = s.hits;
-      f.hitsCached = hitsRaw | 0;
+      const h = hitsRaw | 0;
+      // A rampart's decay timer moves only when it decays, which its hits show.
+      if (stId === ST_RAMPART && roadHitsStride > 1 && (h !== f.hitsCached || now >= f.decayAt)) f.decayAt = now + (s.ticksToDecay | 0);
+      f.hitsCached = h;
       f.hitsDirty = false;
     }
     const hits = hitsRaw | 0;
@@ -1626,7 +1651,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
       case ST_RAMPART: {
         let pub;
-        if (f.isPublic >= 0 && roadHitsStride > 1 && (((now + f.w2) >>> 0) % roadHitsStride) !== 0) {
+        if (f.isPublic >= 0 && ctx.peaceful && roadHitsStride > 1 && (((now + f.w2) >>> 0) % roadHitsStride) !== 0) {
           pub = f.isPublic === 1;
         } else {
           pub = s.isPublic === true;
@@ -1821,9 +1846,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const labXy = roomLabCache.get(rname);
     const spawnXy = roomSpawnCache.get(rname);
     const hostile = r.find(FIND_HOSTILE_CREEPS) || [];
-    const peaceful = hostile.length === 0;
-    const uncrewed = peaceful && own.length === 0;
-    const safePeaceful = peaceful && (ctrlLevel === 0 || ctrlOid === 1);
+    const noHostiles = hostile.length === 0;
     const remainsStrideOff = emptyRemainsStride > 1 && (((now + roomHash) >>> 0) % emptyRemainsStride) !== 0;
     let rem = emptyRemainsStride > 1 ? roomRemainsCache.get(roomKey) : undefined;
     if (emptyRemainsStride > 1 && rem === undefined) {
@@ -1834,16 +1857,42 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     let pcs;
     if (skipPowerCreeps) {
       pcs = [];
-    } else if (ctrlOid !== 1 && peaceful && !myPcsByRoom.has(rname) && remConsec && rem.pcsEmpty && remainsStrideOff) {
+    } else if (ctrlOid !== 1 && noHostiles && !myPcsByRoom.has(rname) && remConsec && rem.pcsEmpty && remainsStrideOff) {
       pcs = [];
     } else {
       pcs = r.find(FIND_POWER_CREEPS) || [];
       if (rem !== undefined) rem.pcsEmpty = pcs.length === 0;
     }
     const pcsEmpty = pcs.length === 0;
+    // A visitor acts in the tick a frame shows it and may be gone by the next, so a cache serves only a
+    // room quiet in this frame and the last. Structures others own (towers, ramparts) act unseen.
+    const quiet = noHostiles && pcsEmpty;
+    const peaceful = quiet && roomQuietAt.get(roomKey) === now - 1 && roomArmedAt.get(roomKey) !== now - 1;
+    if (quiet) roomQuietAt.set(roomKey, now);
+    const uncrewed = peaceful && own.length === 0;
     w.u32(own.length + hostile.length);
     let ownHash = 0;
-    for (let i = 0; i < own.length; i++) ownHash = (ownHash + packCreep(w, own[i], now, rname, ownXy[i * 2], ownXy[i * 2 + 1], labXy, spawnXy, safePeaceful, pcsEmpty)) | 0;
+    movedTiles.length = 0;
+    packedOwn.length = 0;
+    for (let i = 0; i < own.length; i++) ownHash = (ownHash + packCreep(w, own[i], now, rname, ownXy[i * 2], ownXy[i * 2 + 1], labXy, spawnXy, peaceful, pcsEmpty)) | 0;
+    // An own creep gone since the last frame may have stepped once before it died.
+    let ownPrev = roomOwn.get(roomKey);
+    if (ownPrev === undefined) {
+      ownPrev = { at: -2, fs: [] };
+      roomOwn.set(roomKey, ownPrev);
+    } else if (ownPrev.at === now - 1) {
+      for (let i = 0; i < ownPrev.fs.length; i++) {
+        const f = ownPrev.fs[i];
+        if (f.prevTick === now) continue;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) movedTiles.push((f.prevY + dy) * 50 + f.prevX + dx);
+        }
+      }
+    }
+    const lastOwn = ownPrev.fs;
+    ownPrev.fs = packedOwn;
+    packedOwn = lastOwn;
+    ownPrev.at = now;
     for (let i = 0; i < hostile.length; i++) {
       const hc = hostile[i];
       const hp = hc.pos;
@@ -1894,6 +1943,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     ctrlCtx.resOid = 0;
     ctrlCtx.level = ctrlLevel;
     ctrlCtx.peaceful = peaceful;
+    ctrlCtx.armed = false;
     ctrlCtx.uncrewed = uncrewed;
     ctrlCtx.hasCore = Boolean(scPrev && scPrev.hasVolatile);
     ctrlCtx.pcsEmpty = pcsEmpty;
@@ -2386,6 +2436,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       } else {
         const prevRoads = roadCacheOn ? roomRoadsCache.get(rname) : undefined;
         let useDelta = prevRoads !== undefined && prevRoads.seenTick === now - 1;
+        // A step onto a road brings its decay forward (ROAD_WEAROUT), so a road a creep may have
+        // stepped onto is read afresh, decay timer included.
+        if (useDelta && roadHitsStride > 1) {
+          for (let i = 0; i < movedTiles.length; i++) {
+            const pf = prevRoads.byTile.get(movedTiles[i]);
+            if (pf !== undefined) pf.hitsDirty = true;
+          }
+        }
         const prevIds = useDelta ? prevRoads.ids : null;
         const prevW2 = useDelta ? prevRoads.w2 : null;
         const prevHits = useDelta ? prevRoads.hits : null;
@@ -2397,9 +2455,17 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
           const st = structs[i];
           if (useDelta && roadIdx < prevLen && st.id === prevIds[roadIdx]) {
             const pf = prevFix[roadIdx];
-            if (roadHitsStride === 1 || pf.hitsDirty || (((now + prevW2[roadIdx]) >>> 0) % roadHitsStride) === 0) {
-              pf.hitsDirty = false;
+            if (
+              roadHitsStride === 1 || !peaceful || pf.hitsDirty || now >= pf.decayAt ||
+              (((now + prevW2[roadIdx]) >>> 0) % roadHitsStride) === 0
+            ) {
               const h = st.hits | 0;
+              if (roadHitsStride > 1) {
+                // Steps a visitor took are unseen: learn the timer again once the room is calm.
+                if (!peaceful) pf.decayAt = 0;
+                else if (pf.hitsDirty || h !== prevHits[roadIdx] || now >= pf.decayAt) pf.decayAt = now + (st.ticksToDecay | 0);
+              }
+              pf.hitsDirty = false;
               if (h !== prevHits[roadIdx]) {
                 prevHits[roadIdx] = h;
                 roadPatchIdx[patchCount] = roadIdx;
@@ -2505,6 +2571,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
               const w0 = f.w0, w1 = f.w1, w2 = f.w2, posIdx = f.posIdx;
               const hits = rObjs[j].hits | 0;
               const hMax = f.hitsMax;
+              if (roadHitsStride > 1) f.decayAt = now + (rObjs[j].ticksToDecay | 0);
+              f.hitsDirty = false;
               rW2[j] = w2;
               rHits[j] = hits;
               b[a] = w0 & 0xff; b[a + 1] = (w0 >>> 8) & 0xff; b[a + 2] = (w0 >>> 16) & 0xff; b[a + 3] = (w0 >>> 24) & 0xff;
@@ -2517,10 +2585,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
             }
             w.at = a;
           }
-          roomRoadsCache.set(rname, { ids: rIds, w2: rW2, hits: rHits, fixed: rFix, seenTick: now });
+          const byTile = new Map();
+          for (let j = 0; j < rc; j++) byTile.set(rFix[j].posIdx, rFix[j]);
+          roomRoadsCache.set(rname, { ids: rIds, w2: rW2, hits: rHits, fixed: rFix, byTile, seenTick: now });
         }
       }
     }
+
+    if (ctrlCtx.armed) roomArmedAt.set(roomKey, now);
 
     // Sources & Minerals (cache immutable map-geometry IDs + coords per room; self-heal on miss)
     let geom = roomGeomCache.get(rname);
@@ -3288,7 +3360,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         res = actor && t ? actor.pull(t) : -5;
       } else if (act === 3) {
         const t = resolveObjRd(rd);
-        markDirty(actor);
         if (t && t.id) {
           const g = geomById.get(t.id);
           if (g !== undefined) {
@@ -3306,14 +3377,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         res = actor && t ? actor.harvest(t) : -5;
       } else if (act === 4) {
         const t = resolveObjRd(rd);
-        markHits(t, rwx, rwy, true);
+        markHits(rwx, rwy, true);
         res = actor && t ? actor.attack(t) : -5;
       } else if (act === 5) {
         const t = resolveObjRd(rd);
-        markHits(t, rwx, rwy, true);
+        markHits(rwx, rwy, true);
         res = actor && t ? actor.rangedAttack(t) : -5;
       } else if (act === 6) {
-        markHits(null, rwx, rwy, true);
+        markHits(rwx, rwy, true);
         res = actor ? actor.rangedMassAttack() : -5;
       } else if (act === 7) {
         const t = resolveObjRd(rd);
@@ -3323,65 +3394,51 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         res = actor && t ? actor.rangedHeal(t) : -5;
       } else if (act === 9) {
         const t = resolveObjRd(rd);
-        markDirty(actor);
         markRoomStructDirty(rwx, rwy);
         const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
         if (rem !== undefined) rem.siteDirty = true;
         res = actor && t ? actor.build(t) : -5;
       } else if (act === 10) {
         const t = resolveObjRd(rd);
-        markDirty(actor);
-        if (t && t.id) { const fs = fixedStruct.get(t.id); if (fs !== undefined) fs.hitsDirty = true; markStaticDirty(rwx, rwy, t.id); }
+        if (t && t.id) markStaticDirty(rwx, rwy, t.id);
         res = actor && t ? actor.repair(t) : -5;
       } else if (act === 11) {
         const t = resolveObjRd(rd);
-        markDirty(actor);
-        markHits(t, rwx, rwy, false);
+        markHits(rwx, rwy, false);
         markPileDirty(rwx, rwy);
         markTileContainerDirty(rwx, rwy, actor);
         res = actor && t ? actor.dismantle(t) : -5;
       } else if (act === 12) {
         const t = resolveObjRd(rd);
-        markDirty(actor);
         res = actor && t ? actor.upgradeController(t) : -5;
       } else if (act === 13) {
         const t = resolveObjRd(rd);
-        markDirty(t);
         res = actor && t ? actor.claimController(t) : -5;
       } else if (act === 14) {
         const t = resolveObjRd(rd);
-        markDirty(t);
         res = actor && t ? actor.reserveController(t) : -5;
       } else if (act === 15) {
         const t = resolveObjRd(rd);
-        markDirty(t);
         res = actor && t ? actor.attackController(t) : -5;
       } else if (act === 16) {
         const t = resolveObjRd(rd);
-        markDirty(actor);
         res = actor && t ? actor.generateSafeMode(t) : -5;
       } else if (act === 17) {
         const t = resolveObjRd(rd), text = rd.str();
         res = actor && t ? actor.signController(t, text) : -5;
       } else if (act === 18) {
         const r = rd.resource(), amt = rd.opt(() => rd.u32());
-        markDirty(actor);
         markPileDirty(rwx, rwy);
         res = actor ? (amt !== undefined ? actor.drop(r, amt) : actor.drop(r)) : -5;
       } else if (act === 19) {
         const t = resolveObjRd(rd);
-        markDirty(actor);
         res = actor && t ? actor.pickup(t) : -5;
       } else if (act === 20) {
         const t = resolveObjRd(rd), r = rd.resource(), amt = rd.opt(() => rd.u32());
-        markDirty(actor);
-        markDirty(t);
         if (t && t.id) markStaticDirty(rwx, rwy, t.id);
         res = actor && t ? (amt !== undefined ? actor.transfer(t, r, amt) : actor.transfer(t, r)) : -5;
       } else if (act === 21) {
         const t = resolveObjRd(rd), r = rd.resource(), amt = rd.opt(() => rd.u32());
-        markDirty(actor);
-        markDirty(t);
         if (t && t.id) markStaticDirty(rwx, rwy, t.id);
         if (t && !fixedStruct.has(t.id)) {
           const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
@@ -3445,9 +3502,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (tag === 2) {
       const actor = resolveObjRd(rd), act = rd.u8(), t = resolveObjRd(rd);
       if (!actor || !t) return -5;
-      markDirty(actor);
       if (act === 0) markRoomStructDirty(rwx, rwy);
-      else if (act === 2 && t.id) { const fs = fixedStruct.get(t.id); if (fs !== undefined) fs.hitsDirty = true; markStaticDirty(rwx, rwy, t.id); }
+      else if (act === 2 && t.id) markStaticDirty(rwx, rwy, t.id);
       return (act === 0 ? actor.attack(t) : act === 1 ? actor.heal(t) : actor.repair(t)) | 0;
     }
     if (tag === 3) {
@@ -3455,18 +3511,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       if (act === 0 || act === 1) {
         const l1 = resolveObjRd(rd), l2 = resolveObjRd(rd);
         if (!actor || !l1 || !l2) return -5;
-        markDirty(actor); markDirty(l1); markDirty(l2);
         return (act === 0 ? actor.runReaction(l1, l2) : actor.reverseReaction(l1, l2)) | 0;
       }
       if (act === 2) {
         const t = resolveObjRd(rd), cnt = rd.opt(() => rd.i8());
         if (!actor || !t) return -5;
-        markDirty(actor); markDirty(t);
         if (t.id) { const fc = fixedCreep.get(t.id); if (fc !== undefined) { fc.bodyBytes = null; fc.bodySentTick = -2; } }
         return (cnt !== undefined ? actor.boostCreep(t, cnt) : actor.boostCreep(t)) | 0;
       }
       const t = resolveObjRd(rd);
-      markDirty(actor); markDirty(t);
       markPileDirty(rwx, rwy);
       if (t && t.id) { const fc = fixedCreep.get(t.id); if (fc !== undefined) { fc.bodyBytes = null; fc.bodySentTick = -2; } }
       return actor && t ? actor.unboostCreep(t) | 0 : -5;
@@ -3480,7 +3533,6 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (tag === 5) {
       const actor = resolveObjRd(rd), t = resolveObjRd(rd), amt = rd.opt(() => rd.u32());
       if (!actor || !t) return -5;
-      markDirty(actor); markDirty(t);
       return (amt !== undefined ? actor.transferEnergy(t, amt) : actor.transferEnergy(t)) | 0;
     }
     if (tag === 6) {
@@ -3494,17 +3546,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
     if (tag === 8) {
       const actor = resolveObjRd(rd);
-      markDirty(actor);
       return actor ? actor.processPower() | 0 : -5;
     }
     if (tag === 9) {
       const actor = resolveObjRd(rd), dst = rd.roomName(), [x, y] = rd.pos();
-      markDirty(actor);
       return actor ? actor.launchNuke(new RoomPosition(x, y, dst)) | 0 : -5;
     }
     if (tag === 10) {
       const actor = resolveObjRd(rd), r = rd.resource();
-      markDirty(actor);
       return actor ? actor.produce(r) | 0 : -5;
     }
     if (tag === 11) {
@@ -3518,16 +3567,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       if (act === 1) { const t = resolveObjRd(rd); return actor && t ? actor.move(t) | 0 : -5; }
       if (act === 2) {
         const p = rd.u16(), t = rd.opt(() => resolveObjRd(rd));
-        markDirty(t);
-        if (t && t.id) { const g = geomById.get(t.id); if (g !== undefined) g.dirty = true; }
         return actor ? (t ? actor.usePower(p, t) : actor.usePower(p)) | 0 : -5;
       }
       if (act === 3) { const t = resolveObjRd(rd); return actor && t ? actor.enableRoom(t) | 0 : -5; }
       if (act === 4) { const t = resolveObjRd(rd); return actor && t ? actor.renew(t) | 0 : -5; }
-      if (act === 5) { const t = resolveObjRd(rd), r = rd.resource(), a = rd.opt(() => rd.u32()); markDirty(t); if (t && t.id) markStaticDirty(rwx, rwy, t.id); return actor && t ? actor.transfer(t, r, a) | 0 : -5; }
+      if (act === 5) { const t = resolveObjRd(rd), r = rd.resource(), a = rd.opt(() => rd.u32()); if (t && t.id) markStaticDirty(rwx, rwy, t.id); return actor && t ? actor.transfer(t, r, a) | 0 : -5; }
       if (act === 6) {
         const t = resolveObjRd(rd), r = rd.resource(), a = rd.opt(() => rd.u32());
-        markDirty(t);
         if (t && t.id) markStaticDirty(rwx, rwy, t.id);
         if (t && !fixedStruct.has(t.id)) {
           const rem = roomRemainsCache.get(((rwx & 0xffff) << 16) | (rwy & 0xffff));
