@@ -19,7 +19,7 @@ use overtick_sdk::{
 };
 use overtick_types::{
     Creep, Intent, MarketOrder, OrderType, Source, SpawnAction, Store, Structure, Terrain,
-    TileTerrain, UserId,
+    TileTerrain, Tombstone, UserId,
     constants::{
         CONTAINER_HITS, CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY,
         SPAWN_HITS, TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
@@ -664,6 +664,62 @@ fn bridge_js_rereads_the_body_of_a_creep_back_in_sight() {
         let (frame, _) = captured_frame_and_channel(&logs);
         let packed = frame.rooms[&home].creep(id).map(|c| &c.body);
         assert_eq!(packed, world.rooms[&home].creep(id).map(|c| &c.body), "tick {tick}");
+    }
+}
+
+/// The dead creep's bytes are kept between frames; the store beside them is not.
+#[test]
+fn bridge_js_packs_each_tombstone_alike_every_tick() {
+    let (mut world, user) = runtime_parity_world(100);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let grave = |id: u64, x, owner, name: &str| {
+        let mut store = Store::with_general_capacity(0);
+        store.add_unchecked(ResourceType::Energy, 40);
+        store.add_unchecked(ResourceType::Hydrogen, 9);
+        Tombstone {
+            id: ObjId::from_u64(id),
+            pos: Pos::new(x, 30).unwrap(),
+            creep_id: ObjId::from_u64(id + 100),
+            creep_name: name.into(),
+            creep_owner: owner,
+            creep_body: vec![BodyPartType::Carry, BodyPartType::Move],
+            creep_ticks_to_live: Some(7),
+            creep_saying: None,
+            power_creep: None,
+            death_time: 98,
+            decay_time: 150,
+            store,
+        }
+    };
+    let rival = UserId(9);
+    world.register_user(rival, "rival");
+    world.rooms.get_mut(&home).unwrap().tombstones.push(grave(730, 30, user, "ours"));
+    let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
+    let mut bot = bridge_bot(&bridge_capture_main(ChannelId::OwnOrder, ""), config);
+    for tick in 0..6 {
+        world.time = 100 + tick;
+        let tombs = &mut world.rooms.get_mut(&home).unwrap().tombstones;
+        match tick {
+            2 => tombs[0].store = Store::with_general_capacity(0),
+            3 => tombs.insert(0, grave(731, 31, rival, "theirs")),
+            4 => tombs.retain(|t| t.creep_name != "ours"),
+            _ => {}
+        }
+        let logs = bot.run_tick(&world, user).unwrap().output.logs;
+        let (frame, _) = captured_frame_and_channel(&logs);
+        let key = |t: &Tombstone| {
+            (t.id, t.creep_id, t.creep_name.clone(), t.creep_body.clone(), t.creep_ticks_to_live)
+        };
+        let seen = |room: &RoomState| {
+            let mut all: Vec<_> = room
+                .tombstones
+                .iter()
+                .map(|t| (key(t), t.death_time, t.creep_owner == user, t.store.clone()))
+                .collect();
+            all.sort_by_key(|t| t.0.0);
+            all
+        };
+        assert_eq!(seen(&frame.rooms[&home]), seen(&world.rooms[&home]), "tick {tick}");
     }
 }
 

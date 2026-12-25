@@ -555,6 +555,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   // Immutable per-object caches (like fabot read.js) + zero-alloc tick-scoped O(1) object handle table.
   let fixedStruct = new Map();
   let fixedCreep = new Map();
+  const fixedTomb = new Map();
   let pass = 0;
   const tickByLo = new Map();
   const tickDup = new Map();
@@ -1021,6 +1022,35 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     } else w.u8(0);
     w.u8(0); // stronghold_id
     w.u8(0); // user_summoned
+  }
+
+  // Nothing of the dead creep changes after the death, and the engine builds `t.creep` anew each tick.
+  function packDeadCreep(w, t) {
+    const id = t.id;
+    const kept = id ? fixedTomb.get(id) : undefined;
+    if (kept !== undefined) {
+      kept.pass = pass;
+      w.raw(kept.bytes);
+      return;
+    }
+    const start = w.at;
+    const c = t.creep || {};
+    const [cw0, cw1, cw2] = parseHexId(c.id || "");
+    w.objIdWords(cw0, cw1, cw2);
+    w.str(skipTombMeta ? "" : (c.name || ""));
+    const coid = ownerId(c);
+    w.u64(coid);
+    const body = (skipForeignTombBodies && coid !== 1) || !Array.isArray(c.body) ? [] : c.body;
+    w.u32(body.length);
+    for (let j = 0; j < body.length; j++) w.u8(BODY_PART_ID[body[j].type] ?? 5);
+    w.optI32(skipTombMeta && coid !== 1 ? undefined : c.ticksToLive);
+    w.optStr(skipSaying ? undefined : c.saying);
+    if (c.className) {
+      w.u8(1);
+      w.u8(0);
+    } else w.u8(0);
+    w.u32(skipTombMeta && coid !== 1 ? 0 : (t.deathTime | 0));
+    if (id) fixedTomb.set(id, { bytes: w.buf.slice(start, w.at), pass });
   }
 
   function resolveFixedStruct(s) {
@@ -1855,22 +1885,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.objIdWords(w0, w1, w2);
         const tp = t.pos;
         w.pos(tp.x, tp.y);
-        const c = t.creep || {};
-        const [cw0, cw1, cw2] = parseHexId(c.id || "");
-        w.objIdWords(cw0, cw1, cw2);
-        w.str(skipTombMeta ? "" : (c.name || ""));
-        const coid = ownerId(c);
-        w.u64(coid);
-        const body = (skipForeignTombBodies && coid !== 1) || !Array.isArray(c.body) ? [] : c.body;
-        w.u32(body.length);
-        for (let j = 0; j < body.length; j++) w.u8(BODY_PART_ID[body[j].type] ?? 5);
-        w.optI32(skipTombMeta && coid !== 1 ? undefined : c.ticksToLive);
-        w.optStr(skipSaying ? undefined : c.saying);
-        if (c.className) {
-          w.u8(1);
-          w.u8(0);
-        } else w.u8(0);
-        w.u32(skipTombMeta && coid !== 1 ? 0 : (t.deathTime | 0));
+        packDeadCreep(w, t);
         w.u32(skipDecayTimers ? 0 : (now + (t.ticksToDecay | 0)));
         writeStore(w, t.store, undefined, -1, undefined, true);
       }
@@ -2787,6 +2802,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (++pass % 100 === 0) {
       for (const [k, v] of fixedStruct) if (pass - v.pass > 7) fixedStruct.delete(k);
       for (const [k, v] of fixedCreep) if (v.pass !== pass - 1) fixedCreep.delete(k);
+      for (const [k, v] of fixedTomb) if (v.pass !== pass - 1) fixedTomb.delete(k);
     }
 
     const now = Game.time | 0;
