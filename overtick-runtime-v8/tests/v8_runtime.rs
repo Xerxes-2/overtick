@@ -3039,14 +3039,18 @@ const BRIDGE_BY_ID_PROBE: &str = r"function() {
     wrong: (v) => v + 1,
     throwing: () => { throw new Error('no object'); },
     ageless: (v, k) => (k === 'ticksToLive' ? undefined : v),
+    mineralBlind: (v, k) => (k === 'mineralAmount' ? 0 : v),
+    energyBlind: (v, k) => (k === 'energy' ? 0 : v),
   };
   const alike = {};
   for (const way of Object.keys(broken)) alike[way] = pack(broken[way]) === plain;
   alike.sound = pack((v) => v) === plain;
   const used = calls;
-  // The control: a getter that turns wrong once believed has to show in the frames.
+  // The control: a getter that turns wrong once believed has to show in the frames. A mineral
+  // amount too high only costs the shortcut, so that one turns to 0.
+  const wrong = (v, k) => (k === 'mineralAmount' ? 0 : v + 1);
   const unseen = Object.keys(used).filter(
-    (key) => pack((v, k, n) => (k === key && n === used[key] ? v + 1 : v)) === plain,
+    (key) => pack((v, k, n) => (k === key && n > used[key] / 2 ? wrong(v, k) : v)) === plain,
   );
   return { alike, used: Object.keys(used).sort(), unseen };
 }";
@@ -3125,7 +3129,7 @@ fn bridge_js_reads_by_id_what_official_properties_say() {
     for (way, alike) in report["alike"].as_object().unwrap() {
         assert_eq!(alike.as_bool(), Some(true), "getters {way}: the frames differ");
     }
-    assert_eq!(report["used"], json!(["hits", "ticksToLive"]));
+    assert_eq!(report["used"], json!(["energy", "hits", "mineralAmount", "ticksToLive"]));
     assert_eq!(report["unseen"], json!([]), "control: a wrong value went unseen");
 }
 
