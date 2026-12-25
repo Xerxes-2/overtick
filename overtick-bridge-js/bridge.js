@@ -479,6 +479,22 @@ function hookStore(st) {
   return st[RAW_STORE] ?? st;
 }
 
+// The engine's getters look their object up by `this.id` and keep the answer on `this`. Called on a
+// throwaway holder, they leave nothing on the game object.
+function getterOf(cls, key) {
+  const desc = typeof cls === "function" ? Object.getOwnPropertyDescriptor(cls.prototype, key) : undefined;
+  return desc && typeof desc.get === "function" ? desc.get : null;
+}
+// Whether `get` answers `value` for this object, as its own property did.
+function answersById(get, id, value) {
+  if (get === null) return false;
+  try {
+    return get.call({ id }) === value;
+  } catch {
+    return false;
+  }
+}
+
 const idWordsCache = new Map();
 function parseHexIdRaw(id) {
   if (typeof id !== "string" || id.length === 0 || id.length > 24) return [0, 0, 0];
@@ -556,6 +572,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   let fixedStruct = new Map();
   let fixedCreep = new Map();
   const fixedTomb = new Map();
+  const structHitsGet = getterOf(globalThis.Structure, "hits");
+  const creepHitsGet = getterOf(globalThis.Creep, "hits");
+  const creepTtlGet = getterOf(globalThis.Creep, "ticksToLive");
   let pass = 0;
   const tickByLo = new Map();
   const tickDup = new Map();
@@ -865,6 +884,13 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     }
   }
 
+  // Undecided while the creep has no lifetime to compare: `undefined` would match a dead getter.
+  // `fatigue` stays a property: its usual 0 would match one too.
+  function creepReadsById(c, id) {
+    if (typeof c.ticksToLive !== "number") return undefined;
+    return answersById(creepHitsGet, id, c.hits) && answersById(creepTtlGet, id, c.ticksToLive);
+  }
+
   function packCreep(w, c, now, rname, px, py, labXy) {
     const id = c.id;
     let f = id ? fixedCreep.get(id) : undefined;
@@ -883,7 +909,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         nameBytes: utf8Bytes(c.name || ""), owner: ownerId(c), hitsMax: c.hitsMax | 0,
         prevX: -1, prevY: -1, prevRoom: "", prevFatigue: -1, prevTick: -2,
         types, carryCap: carry * 50, spawned: false, bodyBytes: null, bodySentTick: -2,
-        bodyAgeTime: undefined, boostedCarry: false, nearLab: true, pass,
+        bodyAgeTime: undefined, boostedCarry: false, nearLab: true, pass, byId: undefined,
       };
       if (id) fixedCreep.set(id, f);
     } else f.pass = pass;
@@ -897,7 +923,9 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     const consecutive = f.prevTick === now - 1;
     // It may have been boosted out of sight.
     if (!consecutive) f.bodyBytes = null;
-    const hits = spawning ? f.hitsMax : c.hits | 0;
+    if (f.byId === undefined && !spawning) f.byId = creepReadsById(c, id);
+    const byId = f.byId === true;
+    const hits = spawning ? f.hitsMax : (byId ? creepHitsGet.call({ id, _hits: undefined }) : c.hits) | 0;
     w.u32(hits);
     w.u32(f.hitsMax);
     let fatigue;
@@ -914,7 +942,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     f.prevRoom = rname;
     f.prevTick = now;
     w.u32(fatigue);
-    const ttl = spawning ? undefined : c.ticksToLive;
+    const ttl = spawning ? undefined : byId ? creepTtlGet.call({ id, _ticksToLive: undefined }) : c.ticksToLive;
     const ageTime = typeof ttl === "number" ? now + ttl : undefined;
     w.optU32(ageTime);
     w.bool(spawning);
@@ -1053,6 +1081,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     if (id) fixedTomb.set(id, { bytes: w.buf.slice(start, w.at), pass });
   }
 
+  function structHits(id, byId, s) {
+    return byId ? structHitsGet.call({ id, _hits: undefined }) : s.hits;
+  }
+
   function resolveFixedStruct(s) {
     const id = s.id;
     let f = id ? fixedStruct.get(id) : undefined;
@@ -1100,6 +1132,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       }
     }
     const pos = s.pos;
+    const hits = stId === ST_CONTROLLER ? undefined : s.hits;
     const hitsMax = stId === ST_RAMPART ? -1 : s.hitsMax | 0;
     const bareHdr = skipDecayTimers ? (stId === ST_ROAD ? ST_HDR_BARE_ROAD : (stId === ST_WALL && hitsMax > 0 ? ST_HDR_BARE_WALL : 0)) : 0;
     f = {
@@ -1108,6 +1141,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       unowned,
       skipReg,
       hitsMax,
+      byId: typeof hits === "number" && answersById(structHitsGet, id, hits),
       bareHdr,
       owner: unowned ? 0 : stId === ST_CONTROLLER ? -1 : ownerId(s),
       energyFast: ENERGY_ONLY_ST.has(stName),
@@ -1137,7 +1171,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       b[a + 5] = w1 & 0xff; b[a + 6] = (w1 >>> 8) & 0xff; b[a + 7] = (w1 >>> 16) & 0xff; b[a + 8] = (w1 >>> 24) & 0xff;
       b[a + 9] = w2 & 0xff; b[a + 10] = (w2 >>> 8) & 0xff; b[a + 11] = (w2 >>> 16) & 0xff; b[a + 12] = (w2 >>> 24) & 0xff;
       b[a + 13] = posIdx & 0xff; b[a + 14] = (posIdx >>> 8) & 0xff;
-      const hits = s.hits | 0;
+      const hits = structHits(s.id, f.byId, s) | 0;
       const hMax = f.hitsMax;
       b[a + 15] = hits & 0xff; b[a + 16] = (hits >>> 8) & 0xff; b[a + 17] = (hits >>> 16) & 0xff; b[a + 18] = (hits >>> 24) & 0xff;
       b[a + 19] = hMax & 0xff; b[a + 20] = (hMax >>> 8) & 0xff; b[a + 21] = (hMax >>> 16) & 0xff; b[a + 22] = (hMax >>> 24) & 0xff;
@@ -1157,7 +1191,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const posIdx = f.y * 50 + f.x;
       b[a + 13] = posIdx & 0xff; b[a + 14] = (posIdx >>> 8) & 0xff;
       b[a + 15] = 0; // owner = None
-      const hits = s.hits | 0;
+      const hits = structHits(s.id, f.byId, s) | 0;
       const hMax = f.hitsMax;
       b[a + 16] = hits & 0xff; b[a + 17] = (hits >>> 8) & 0xff; b[a + 18] = (hits >>> 16) & 0xff; b[a + 19] = (hits >>> 24) & 0xff;
       b[a + 20] = hMax & 0xff; b[a + 21] = (hMax >>> 8) & 0xff; b[a + 22] = (hMax >>> 16) & 0xff; b[a + 23] = (hMax >>> 24) & 0xff;
@@ -1207,7 +1241,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         b[a + 13] = posIdx & 0xff; b[a + 14] = (posIdx >>> 8) & 0xff;
         b[a + 15] = oid & 0xff; b[a + 16] = (oid >>> 8) & 0xff; b[a + 17] = (oid >>> 16) & 0xff; b[a + 18] = (oid >>> 24) & 0xff;
         b[a + 19] = 0; b[a + 20] = 0; b[a + 21] = 0; b[a + 22] = 0;
-        const hits = s.hits | 0;
+        const hits = structHits(s.id, f.byId, s) | 0;
         const hMax = f.hitsMax;
         b[a + 23] = hits & 0xff; b[a + 24] = (hits >>> 8) & 0xff; b[a + 25] = (hits >>> 16) & 0xff; b[a + 26] = (hits >>> 24) & 0xff;
         b[a + 27] = hMax & 0xff; b[a + 28] = (hMax >>> 8) & 0xff; b[a + 29] = (hMax >>> 16) & 0xff; b[a + 30] = (hMax >>> 24) & 0xff;
@@ -1236,7 +1270,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       a += 8;
     } else b[a++] = 0;
     // The engine's controller has no hits; reading it re-runs an unmemoized getter every tick.
-    const hitsRaw = isCtrl ? undefined : s.hits;
+    const hitsRaw = isCtrl ? undefined : structHits(s.id, f.byId, s);
     const hits = hitsRaw | 0;
     let hMax = f.hitsMax;
     if (stId === ST_RAMPART) {
@@ -1628,13 +1662,14 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     let useDelta = prevRoads !== undefined && prevRoads.seenTick === now - 1;
     const prevIds = useDelta ? prevRoads.ids : null;
     const prevHits = useDelta ? prevRoads.hits : null;
+    const roadsById = useDelta && prevRoads.byId;
     const prevLen = useDelta ? prevIds.length : 0;
     let roadIdx = 0;
     let patchCount = 0;
     for (let i = 0; i < nStructs; i++) {
       const st = structs[i];
       if (useDelta && roadIdx < prevLen && st.id === prevIds[roadIdx]) {
-        const h = st.hits | 0;
+        const h = structHits(st.id, roadsById, st) | 0;
         if (h !== prevHits[roadIdx]) {
           prevHits[roadIdx] = h;
           roadPatchIdx[patchCount] = roadIdx;
@@ -1731,7 +1766,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         for (let j = 0; j < rc; j++) {
           const f = rFix[j];
           const w0 = f.w0, w1 = f.w1, w2 = f.w2, posIdx = f.posIdx;
-          const hits = rObjs[j].hits | 0;
+          const hits = structHits(rIds[j], f.byId, rObjs[j]) | 0;
           const hMax = f.hitsMax;
           rHits[j] = hits;
           b[a] = w0 & 0xff; b[a + 1] = (w0 >>> 8) & 0xff; b[a + 2] = (w0 >>> 16) & 0xff; b[a + 3] = (w0 >>> 24) & 0xff;
@@ -1744,7 +1779,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         }
         w.at = a;
       }
-      roomRoadsCache.set(rname, { ids: rIds, hits: rHits, seenTick: now });
+      roomRoadsCache.set(rname, { ids: rIds, hits: rHits, byId: rFix.every((f) => f.byId), seenTick: now });
     }
 
     // Sources & Minerals (cache immutable map-geometry IDs + coords per room; self-heal on miss)

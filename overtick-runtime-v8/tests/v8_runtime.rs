@@ -2920,10 +2920,6 @@ fn v8_and_oracle_reports(
     user: &str,
     probe_fn: &str,
 ) -> (simd_json::OwnedValue, simd_json::OwnedValue) {
-    use std::{io::Write, process::Stdio};
-
-    use simd_json::{json, prelude::*};
-
     let loaded = overtick_engine::load_screeps_world_json(scenario).unwrap();
     let v8_src = format!(
         "module.exports.loop = function() {{ console.log(JSON.stringify(({probe_fn})())); }};"
@@ -2934,6 +2930,19 @@ fn v8_and_oracle_reports(
     assert_eq!(res.outcome, V8TickOutcome::Ok, "v8 logs: {:?}", res.output.logs);
     let mut v8_bytes = res.output.logs[0].clone().into_bytes();
     let v8_report = simd_json::to_owned_value(&mut v8_bytes).unwrap();
+
+    (v8_report, oracle_report(scenario, user, probe_fn))
+}
+
+/// Runs `probe_fn` in official `@screeps/engine` alone.
+fn oracle_report(
+    scenario: &simd_json::OwnedValue,
+    user: &str,
+    probe_fn: &str,
+) -> simd_json::OwnedValue {
+    use std::{io::Write, process::Stdio};
+
+    use simd_json::{json, prelude::*};
 
     let rooms = scenario["rooms"].as_array().unwrap();
     let mut objects = simd_json::owned::Object::new();
@@ -2979,7 +2988,145 @@ fn v8_and_oracle_reports(
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "oracle stderr: {}", String::from_utf8_lossy(&out.stderr));
     let mut oracle_bytes = out.stdout;
-    (v8_report, simd_json::to_owned_value(&mut oracle_bytes).unwrap())
+    simd_json::to_owned_value(&mut oracle_bytes).unwrap()
+}
+
+/// Packs one `Game` three times with a bridge that reads by id and one that may not, whose
+/// `getOwnPropertyDescriptor` hides the getters. The first pass of each only proves them.
+const BRIDGE_BY_ID_PROBE: &str = r"function() {
+  Object.assign(globalThis, {
+    Game, Structure, StructureLab, Creep, CONTROLLER_STRUCTURES, EXTENSION_ENERGY_CAPACITY,
+    LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY, RawMemory: { get: () => '', segments: {} },
+  });
+  const frames = [];
+  WebAssembly.Instance = function () {
+    const memory = new WebAssembly.Memory({ initial: 64 });
+    const overtick_tick = (ptr, len) => {
+      frames.push(Array.from(new Uint8Array(memory.buffer, ptr, len)).join());
+      return 0;
+    };
+    return { exports: { memory, overtick_alloc: () => 0, overtick_tick } };
+  };
+  const wasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  const describe = Object.getOwnPropertyDescriptor;
+  let calls = {};
+  const pack = (change) => {
+    frames.length = 0;
+    calls = {};
+    Object.getOwnPropertyDescriptor = (o, k) => {
+      const desc = describe(o, k);
+      if (!desc || !desc.get || !change) return change ? desc : undefined;
+      return { ...desc, get() {
+        calls[k] = (calls[k] || 0) + 1;
+        return change(desc.get.call(this), k, calls[k]);
+      } };
+    };
+    const module = { exports: {} };
+    new Function('module', __BRIDGE__)(module);
+    const loop = module.exports.createBridge(wasm, {
+      roadHitsStride: 1, skipDecayTimers: true, effectStructureMask: 0, eventMask: 0,
+    });
+    Object.getOwnPropertyDescriptor = describe;
+    const start = Game.time;
+    for (let i = 0; i < 4; i++, Game.time++) loop();
+    Game.time = start;
+    return frames.join('|');
+  };
+  const plain = pack(null);
+  const broken = {
+    dead: () => undefined,
+    zero: () => 0,
+    wrong: (v) => v + 1,
+    throwing: () => { throw new Error('no object'); },
+    ageless: (v, k) => (k === 'ticksToLive' ? undefined : v),
+  };
+  const alike = {};
+  for (const way of Object.keys(broken)) alike[way] = pack(broken[way]) === plain;
+  alike.sound = pack((v) => v) === plain;
+  const used = calls;
+  // The control: a getter that turns wrong once believed has to show in the frames.
+  const unseen = Object.keys(used).filter(
+    (key) => pack((v, k, n) => (k === key && n === used[key] ? v + 1 : v)) === plain,
+  );
+  return { alike, used: Object.keys(used).sort(), unseen };
+}";
+
+/// Objects of every kind the bridge reads by id, and of each fill it tells apart.
+const BRIDGE_BY_ID_OBJECTS: &str = r#"[
+  { "type": "controller", "user": "u1", "level": 8, "progress": 0, "downgradeTime": 9000 },
+  { "type": "storage", "user": "u1", "store": { "energy": 500, "H": 20, "XGH2O": 3 }, "storeCapacity": 1000000 },
+  { "type": "container", "store": { "energy": 700 }, "storeCapacity": 2000 },
+  { "type": "container", "store": { "energy": 0 }, "storeCapacity": 2000 },
+  { "type": "container", "store": { "energy": 60, "O": 5 }, "storeCapacity": 2000 },
+  { "type": "container", "store": { "energy": 0, "power": 4 }, "storeCapacity": 2000 },
+  { "type": "container", "store": { "energy": 40, "O": 5 }, "storeCapacity": 0 },
+  { "type": "lab", "user": "u1", "store": { "energy": 0 }, "storeCapacity": 5000, "storeCapacityResource": { "energy": 2000 } },
+  { "type": "lab", "user": "u1", "store": { "energy": 900, "H": 0, "UH": 1200 }, "storeCapacity": null, "storeCapacityResource": { "energy": 2000, "UH": 3000 } },
+  { "type": "road", "hits": 4100 },
+  { "type": "rampart", "user": "u1", "hits": 77000, "hitsMax": 300000 },
+  { "type": "constructedWall", "hits": 12 },
+  { "type": "creep", "user": "u1", "name": "energy", "store": { "energy": 90 }, "ageTime": 900 },
+  { "type": "creep", "user": "u1", "name": "empty", "store": {}, "ageTime": 901 },
+  { "type": "creep", "user": "u1", "name": "mixed", "store": { "energy": 9, "H": 2 }, "ageTime": 902 },
+  { "type": "creep", "user": "u1", "name": "mineral", "store": { "energy": 0, "O": 2 }, "ageTime": 903 },
+  { "type": "creep", "user": "u1", "name": "boosted", "store": { "energy": 120 }, "ageTime": 904, "boost": "KH" },
+  { "type": "creep", "user": "u1", "name": "hurt", "store": { "energy": 30 }, "ageTime": 905, "hits": 235 },
+  { "type": "creep", "user": "u1", "name": "ageless", "store": { "energy": 31 } },
+  { "type": "creep", "user": "u2", "name": "raider", "store": { "energy": 32, "U": 1 }, "ageTime": 906, "hits": 260 },
+  { "type": "tombstone", "user": "u2", "store": { "energy": 25 } },
+  { "type": "tombstone", "user": "u2", "store": {} },
+  { "type": "tombstone", "user": "u2", "store": { "energy": 25, "Z": 6 } },
+  { "type": "tombstone", "user": "u2", "store": { "L": 6 } }
+]"#;
+
+#[test]
+fn bridge_js_reads_by_id_what_official_properties_say() {
+    use simd_json::{json, prelude::*};
+
+    let mut bytes = BRIDGE_BY_ID_OBJECTS.as_bytes().to_vec();
+    let mut objects = simd_json::to_owned_value(&mut bytes).unwrap();
+    for (n, o) in objects.as_array_mut().unwrap().iter_mut().enumerate() {
+        let defaults = json!({
+            "_id": format!("{:024x}", 0x5a00_0000 + n), "x": 5 + n, "y": 9,
+            "hits": 300, "hitsMax": 300, "nextDecayTime": 400, "decayTime": 190,
+        });
+        let more = if o["type"] == "creep" {
+            let boost = o.remove("boost").unwrap().unwrap_or(json!(null));
+            let hurt = 300 - o.get_u64("hits").unwrap_or(300);
+            json!({
+                "body": [
+                    { "type": "tough", "hits": 100 - hurt }, { "type": "carry", "hits": 100, "boost": boost },
+                    { "type": "move", "hits": 100 },
+                ],
+                "storeCapacity": 50, "fatigue": 4,
+            })
+        } else if o["type"] == "tombstone" {
+            json!({
+                "creepId": "00000000000000005a00ffff", "creepName": "gone", "creepTicksToLive": 12,
+                "creepBody": ["carry", "move"], "deathTime": 95,
+            })
+        } else {
+            json!({})
+        };
+        for (k, v) in defaults.as_object().unwrap().iter().chain(more.as_object().unwrap().iter()) {
+            if o.get(k.as_str()).is_none() {
+                o.insert(k.clone(), v.clone()).unwrap();
+            }
+        }
+    }
+    let scenario = json!({
+        "time": 100, "flags": [],
+        "users": [{ "_id": "u1", "username": "alice" }, { "_id": "u2", "username": "bob" }],
+        "rooms": [{ "name": "W0N0", "terrain": "0".repeat(2500), "objects": objects }]
+    });
+    let source = json!(include_str!("../../overtick-bridge-js/bridge.js")).encode();
+    let probe = BRIDGE_BY_ID_PROBE.replace("__BRIDGE__", &source);
+    let report = oracle_report(&scenario, "u1", &probe);
+    for (way, alike) in report["alike"].as_object().unwrap() {
+        assert_eq!(alike.as_bool(), Some(true), "getters {way}: the frames differ");
+    }
+    assert_eq!(report["used"], json!(["hits", "ticksToLive"]));
+    assert_eq!(report["unseen"], json!([]), "control: a wrong value went unseen");
 }
 
 #[test]
