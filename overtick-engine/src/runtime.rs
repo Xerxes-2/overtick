@@ -11,7 +11,7 @@ use overtick_types::{
 
 use crate::{
     meter::{CpuMeter, NoopMod, RuleMod, UnlimitedMeter},
-    state::{RoomState, UserState, World, creation_order},
+    state::{RoomState, TickReport, UserState, World, creation_order},
     validate::{
         GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_visible_intent,
         validation_ctx_for_world,
@@ -754,6 +754,11 @@ impl SimRunner {
     }
 
     pub fn step_tick(&mut self) {
+        self.step_tick_with_report();
+    }
+
+    /// Returns the processor codes for queued intents, excluding calls rejected by [`IntentSink`].
+    pub fn step_tick_with_report(&mut self) -> TickReport {
         let mut combined: BTreeMap<RoomName, Vec<(UserId, Intent)>> = BTreeMap::new();
         let mut combined_global: Vec<(UserId, GlobalIntent)> = Vec::new();
         let users: Vec<UserId> = self.bots.keys().copied().collect();
@@ -781,7 +786,7 @@ impl SimRunner {
             combined_global.extend(out.globals);
         }
 
-        self.world.step_with_global_and_mod(&combined, &combined_global, self.rule_mod.as_ref());
+        self.world.step_with_global_and_mod(&combined, &combined_global, self.rule_mod.as_ref())
     }
 
     pub fn run_ticks(&mut self, ticks: u32) {
