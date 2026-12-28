@@ -4,6 +4,16 @@ What a bot or a server owner has to change, newest first.
 
 ## 0.2.8 — Unreleased
 
+**Bots**
+
+- `bridge.js` gives a power creep's tombstone the levels of its powers, which were always empty.
+  Copy the new file into your bot.
+
+**Blackbox**
+
+- `diff --fail-on-diff` exits 1 if the two builds differ on any compared tick.
+- A command that fails exits 2, no longer 1: that now only means a difference in `replay` or `diff`.
+
 **Servers**
 
 - A server with many busy rooms takes about a third less CPU: replays are written from what changed

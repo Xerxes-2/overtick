@@ -176,7 +176,8 @@ enum Cmd {
 async fn main() {
     if let Err(e) = run().await {
         eprintln!("overtick-blackbox: {e}");
-        std::process::exit(1);
+        // As `diff` and `cmp` do: 1 says that `replay` or `diff` found a difference.
+        std::process::exit(2);
     }
 }
 
