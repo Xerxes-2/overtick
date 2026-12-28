@@ -244,5 +244,14 @@ fn a_stopped_server_is_reported() {
     let mut server = serve("admin-stopped");
     server.child.kill().expect("the server stops");
     server.child.wait().expect("the server exits");
-    assert!(server.refused(&["status"]).contains("no server is running"));
+    // A pending accept can still take a connection after the process exits, then reset it.
+    let stopped = Instant::now();
+    let mut error = server.refused(&["status"]);
+    while error.contains("lost the server: Connection reset by peer")
+        && stopped.elapsed() < Duration::from_secs(1)
+    {
+        thread::sleep(Duration::from_millis(10));
+        error = server.refused(&["status"]);
+    }
+    assert!(error.contains("no server is running"), "{error}");
 }
