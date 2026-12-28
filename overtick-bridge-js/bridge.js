@@ -1095,8 +1095,20 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     w.u8(0); // user_summoned
   }
 
+  function writePowers(w, powers, now) {
+    const keys = powers ? Object.keys(powers) : [];
+    w.u32(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const id = Number(keys[i]), power = powers[id];
+      w.u16(id);
+      w.u8(power.level | 0);
+      const cd = power.cooldown;
+      w.u32(cd ? now + cd : 0);
+    }
+  }
+
   // Nothing of the dead creep changes after the death, and the engine builds `t.creep` anew each tick.
-  function packDeadCreep(w, t) {
+  function packDeadCreep(w, t, now) {
     const id = t.id;
     const kept = id ? fixedTomb.get(id) : undefined;
     if (kept !== undefined) {
@@ -1120,7 +1132,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u8(1);
       w.u8(0);
       w.u8(c.level | 0);
-      w.u32(0); // powers: the engine gives a dead power creep none
+      writePowers(w, c.powers, now);
     } else w.u8(0);
     w.u32(skipTombMeta && coid !== 1 ? 0 : (t.deathTime | 0));
     if (id) fixedTomb.set(id, { bytes: w.buf.slice(start, w.at), pass });
@@ -1626,16 +1638,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       w.u32(pc.hitsMax | 0);
       w.u32(now + (pc.ticksToLive | 0));
       writeStore(w, pc.store, undefined);
-      const powers = pc.powers;
-      const pkeys = powers ? Object.keys(powers) : [];
-      w.u32(pkeys.length);
-      for (let j = 0; j < pkeys.length; j++) {
-        const pid = Number(pkeys[j]), ps = powers[pid];
-        w.u16(pid);
-        w.u8(ps.level | 0);
-        const cd = ps.cooldown;
-        w.u32(cd ? now + cd : 0);
-      }
+      writePowers(w, pc.powers, now);
       const pcSay = skipSaying ? undefined : pc.saying;
       if (pcSay !== undefined && pcSay !== null) {
         w.u8(1);
@@ -1973,7 +1976,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.objIdWords(w0, w1, w2);
         const tp = t.pos;
         w.pos(tp.x, tp.y);
-        packDeadCreep(w, t);
+        packDeadCreep(w, t, now);
         w.u32(skipDecayTimers ? 0 : (now + (t.ticksToDecay | 0)));
         const energy = energyAlone(t);
         if (energy >= 0) writeEnergyAlone(w, energy, 0);
@@ -2331,14 +2334,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         chanWriter.u8(pc.level | 0);
         chanWriter.u32(pc.hitsMax | 0);
         chanWriter.u32(pc.store && pc.store.getCapacity ? pc.store.getCapacity() | 0 : (pc.level + 1) * 100);
-        const pkeys = pc.powers ? Object.keys(pc.powers) : [];
-        chanWriter.u32(pkeys.length);
-        for (let j = 0; j < pkeys.length; j++) {
-          const pid = Number(pkeys[j]), ps = pc.powers[pid];
-          chanWriter.u16(pid);
-          chanWriter.u8(ps.level | 0);
-          chanWriter.u32(ps.cooldown ? now + ps.cooldown : 0);
-        }
+        writePowers(chanWriter, pc.powers, now);
         chanWriter.optU32(epochMsToTick(pc.spawnCooldownTime));
         chanWriter.optU32(epochMsToTick(pc.deleteTime));
         if (pc.room && pc.room.name) {

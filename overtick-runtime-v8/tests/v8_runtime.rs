@@ -791,6 +791,8 @@ fn bridge_js_rereads_the_body_of_a_creep_back_in_sight() {
 /// The dead creep's bytes are kept between frames; the store beside them is not.
 #[test]
 fn bridge_js_packs_each_tombstone_alike_every_tick() {
+    use overtick_types::{PowerId, PowerState};
+
     let (mut world, user) = runtime_parity_world(100);
     let home: RoomName = "W0N0".parse().unwrap();
     let grave = |id: u64, x, owner, name: &str| {
@@ -825,15 +827,21 @@ fn bridge_js_packs_each_tombstone_alike_every_tick() {
             3 => tombs.insert(0, grave(731, 31, rival, "theirs")),
             4 => {
                 tombs.retain(|t| t.creep_name != "ours");
-                tombs.push(Tombstone {
+                let operator = |id, x, name: &str, powers| Tombstone {
                     creep_body: vec![],
                     power_creep: Some(PowerCreepTombstone {
                         class: PowerClass::Operator,
                         level: 7,
-                        powers: BTreeMap::new(),
+                        powers,
                     }),
-                    ..grave(732, 32, rival, "operator")
-                });
+                    ..grave(id, x, rival, name)
+                };
+                tombs.push(operator(732, 32, "operator", BTreeMap::new()));
+                let powers = BTreeMap::from([
+                    (PowerId::GenerateOps, PowerState { level: 2, cooldown_time: 0 }),
+                    (PowerId::OperateSpawn, PowerState { level: 1, cooldown_time: 0 }),
+                ]);
+                tombs.push(operator(733, 33, "powered", powers));
             }
             _ => {}
         }
