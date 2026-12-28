@@ -166,6 +166,9 @@ enum Cmd {
         max_diffs: usize,
         #[arg(long)]
         only_intents: bool,
+        /// Exit with status 1 if base and head differ on any compared tick.
+        #[arg(long)]
+        fail_on_diff: bool,
     },
 }
 
@@ -296,7 +299,16 @@ async fn run() -> Result<(), BlackboxError> {
             allow_mismatch,
         ),
         #[cfg(feature = "replay")]
-        Cmd::Diff { base, head, input, terrain_dir, filter, max_diffs, only_intents } => run_diff(
+        Cmd::Diff {
+            base,
+            head,
+            input,
+            terrain_dir,
+            filter,
+            max_diffs,
+            only_intents,
+            fail_on_diff,
+        } => run_diff(
             &base,
             &head,
             &input,
@@ -306,6 +318,7 @@ async fn run() -> Result<(), BlackboxError> {
                 only_intents,
             },
             max_diffs,
+            fail_on_diff,
         ),
     }
 }
@@ -396,6 +409,7 @@ fn run_diff(
     input: &Path,
     opts: overtick_blackbox::replay::DiffOptions,
     max_diffs: usize,
+    fail_on_diff: bool,
 ) -> Result<(), BlackboxError> {
     let report = overtick_blackbox::replay::diff_parquet(base, head, input, &opts)?;
     println!(
@@ -431,6 +445,9 @@ fn run_diff(
         for line in &d.head_global_only {
             println!("  + [global] {line}");
         }
+    }
+    if fail_on_diff && report.first_diff_tick.is_some() {
+        std::process::exit(1);
     }
     Ok(())
 }
