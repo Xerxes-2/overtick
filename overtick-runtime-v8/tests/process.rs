@@ -82,6 +82,11 @@ fn signal(pid: u32, name: &str) {
     assert!(Command::new("kill").args([name, &pid.to_string()]).status().unwrap().success());
 }
 
+fn all_threads(pid: u32) -> Vec<String> {
+    let threads = fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+    threads.map(|t| fs::read_to_string(t.unwrap().path().join("status")).unwrap()).collect()
+}
+
 const BUSY_BOT: &str = r#"
     global.age = 0;
     module.exports.loop = function() {
@@ -131,10 +136,9 @@ fn a_bot_does_the_same_in_its_own_process() {
 #[test]
 fn every_thread_of_a_bot_is_locked() {
     let _bot = bot(BUSY_BOT, V8SandboxConfig::default(), Some(marked_command("bare")));
-    let proc = format!("/proc/{}", process_of("bare"));
-    assert_eq!(fs::read(format!("{proc}/environ")).unwrap(), b"");
-    for thread in fs::read_dir(format!("{proc}/task")).unwrap() {
-        let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+    let pid = process_of("bare");
+    assert_eq!(fs::read(format!("/proc/{pid}/environ")).unwrap(), b"");
+    for status in all_threads(pid) {
         assert!(status.contains("\nSeccomp:\t2\n"), "{status}");
     }
 }
@@ -163,6 +167,10 @@ fn a_process_that_hangs_is_replaced() {
     let mut bot = bot(BUSY_BOT, config, Some(marked_command("hangs")));
     let hung = process_of("hangs");
     signal(hung, "-STOP");
+    // One thread takes the signal, and the others run on until it does.
+    while !all_threads(hung).iter().all(|status| status.contains("\nState:\tT")) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let start = Instant::now();
     let result = bot.run_tick(&world, USER).unwrap();
     assert!(!result.unbilled.is_zero());
