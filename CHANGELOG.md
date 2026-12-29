@@ -11,6 +11,8 @@ What a bot or a server owner has to change, newest first.
 
 **Blackbox**
 
+- `collect` spreads its terrain requests over the API's rate limit, waits when it is refused and
+  fetches the rooms in sight first. It used up the limit of its token for every other tool.
 - `diff --fail-on-diff` exits 1 if the two builds differ on any compared tick.
 - A command that fails exits 2, no longer 1: that now only means a difference in `replay` or `diff`.
 

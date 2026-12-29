@@ -1,11 +1,12 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     pin::pin,
     rc::Rc,
     time::{Duration, Instant},
 };
 
+use axum::http::{HeaderMap, StatusCode};
 use compio_ws::{connect_async, tungstenite::Message};
 use cyper::Client;
 use futures_util::{
@@ -29,6 +30,9 @@ use crate::{
 const KEYFRAME_TRIGGER_COOLDOWN: Duration = Duration::from_secs(300);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ROOM_RESUB_AFTER: Duration = Duration::from_secs(20);
+const RETRY_PAUSE: Duration = Duration::from_secs(60);
+/// The official limits count by the hour, so a longer wait comes from a wrong clock.
+const MAX_WINDOW_SECS: u64 = 3600;
 
 #[derive(Debug, Clone)]
 pub struct CollectorConfig {
@@ -44,7 +48,7 @@ struct SessionState {
     last_trigger: Option<Instant>,
     /// Nothing can be read from the recording until one comes.
     needs_keyframe: bool,
-    in_flight_terrains: Rc<RefCell<BTreeSet<String>>>,
+    terrains: Rc<TerrainQueue>,
 }
 
 pub async fn run_collector(
@@ -54,11 +58,8 @@ pub async fn run_collector(
 ) -> Result<(), BlackboxError> {
     let client = Client::new()?;
     let mut backoff = Duration::from_secs(2);
-    let mut session = SessionState {
-        last_trigger: None,
-        needs_keyframe: true,
-        in_flight_terrains: Rc::new(RefCell::new(BTreeSet::new())),
-    };
+    let mut session =
+        SessionState { last_trigger: None, needs_keyframe: true, terrains: Rc::default() };
 
     while !stop.get() {
         let started = Instant::now();
@@ -230,14 +231,14 @@ async fn handle_room_event(
     };
     for row in rows {
         let is_keyframe = row.meta.is_keyframe;
-        let rooms = if is_keyframe { extract_packet_rooms(&row.packet) } else { BTreeSet::new() };
+        let rooms = if is_keyframe { extract_packet_rooms(&row.packet) } else { Vec::new() };
         match store.push_tick(row).await? {
             Pushed::Repeat => continue,
             Pushed::Next => session.needs_keyframe &= !is_keyframe,
             Pushed::AfterGap => session.needs_keyframe = !is_keyframe,
         }
         maybe_trigger_keyframe(client, cfg, session).await;
-        cache_missing_terrains(client, cfg, store, rooms, &session.in_flight_terrains).await;
+        cache_missing_terrains(client, cfg, store, rooms, &session.terrains).await;
     }
     Ok(true)
 }
@@ -292,39 +293,104 @@ async fn push_console_list(
     Ok(())
 }
 
+/// The rooms whose terrain is still to be fetched, by one task at a time.
+#[derive(Debug, Default)]
+struct TerrainQueue {
+    rooms: RefCell<VecDeque<String>>,
+    /// Rooms the server has no terrain of.
+    absent: RefCell<BTreeSet<String>>,
+    is_running: Cell<bool>,
+}
+
 async fn cache_missing_terrains(
     client: &Client,
     cfg: &CollectorConfig,
     store: &Store,
-    rooms: BTreeSet<String>,
-    in_flight: &Rc<RefCell<BTreeSet<String>>>,
+    rooms: Vec<String>,
+    queue: &Rc<TerrainQueue>,
 ) {
-    let mut missing = Vec::new();
-    for name in rooms {
-        if in_flight.borrow().contains(&name) || store.has_terrain(&name).await {
-            continue;
+    let mut seen = queue.absent.borrow().clone();
+    let mut next = VecDeque::new();
+    let waiting = queue.rooms.take();
+    // At an hour per 360 rooms on the official server, those of the newest frame go first.
+    for name in rooms.into_iter().chain(waiting) {
+        if seen.insert(name.clone()) && !store.has_terrain(&name).await {
+            next.push_back(name);
         }
-        in_flight.borrow_mut().insert(name.clone());
-        missing.push(name);
     }
-    if missing.is_empty() {
+    let is_idle = next.is_empty() || queue.is_running.replace(true);
+    queue.rooms.replace(next);
+    if is_idle {
         return;
     }
-    let (client, cfg, store, in_flight) =
-        (client.clone(), cfg.clone(), store.clone(), Rc::clone(in_flight));
+    let (client, cfg, store, queue) = (client.clone(), cfg.clone(), store.clone(), queue.clone());
     compio::runtime::spawn(async move {
-        for name in missing {
-            if let Ok(Some(encoded)) = fetch_terrain(&client, &cfg, &name).await {
-                let _ = store.save_terrain(&name, &encoded).await;
-            }
-            in_flight.borrow_mut().remove(&name);
-        }
+        fetch_terrains(&client, &cfg, &store, &queue).await;
+        queue.is_running.set(false);
     })
     .detach();
 }
 
-fn extract_packet_rooms(raw_packet: &[u8]) -> BTreeSet<String> {
-    let mut rooms = BTreeSet::new();
+async fn fetch_terrains(
+    client: &Client,
+    cfg: &CollectorConfig,
+    store: &Store,
+    queue: &TerrainQueue,
+) {
+    loop {
+        let Some(name) = queue.rooms.borrow_mut().pop_front() else {
+            return;
+        };
+        // The one being fetched when a keyframe came is queued again.
+        if store.has_terrain(&name).await {
+            continue;
+        }
+        let pause = match fetch_terrain(client, cfg, &name).await {
+            Ok(Answer::Terrain(terrain, pause)) => {
+                if let Some(encoded) = terrain {
+                    let _ = store.save_terrain(&name, &encoded).await;
+                } else {
+                    queue.absent.borrow_mut().insert(name);
+                }
+                pause
+            }
+            Ok(Answer::Refused(pause)) => {
+                let mut rooms = queue.rooms.borrow_mut();
+                rooms.push_front(name);
+                eprintln!(
+                    "blackbox: over the API's rate limit; the terrain of {} rooms waits {}s",
+                    rooms.len(),
+                    pause.as_secs()
+                );
+                pause
+            }
+            // The next keyframe asks for the room again.
+            Err(_) => RETRY_PAUSE,
+        };
+        compio::time::sleep(pause).await;
+    }
+}
+
+#[derive(Debug)]
+enum Answer {
+    /// `None` for a room that has none, and how long to wait before the next request.
+    Terrain(Option<String>, Duration),
+    Refused(Duration),
+}
+
+/// How long the limit's window still runs, and the requests left in it. A server without limits
+/// names neither.
+fn rate_limit(headers: &HeaderMap, now_secs: u64) -> Option<(Duration, u32)> {
+    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
+    let window = number("x-ratelimit-reset")?.saturating_sub(now_secs).min(MAX_WINDOW_SECS);
+    let left = number("x-ratelimit-remaining").unwrap_or(0);
+    // The second in which the window ends still belongs to it.
+    Some((Duration::from_secs(window + 1), u32::try_from(left).unwrap_or(u32::MAX)))
+}
+
+/// The rooms in sight, then the others the record names.
+fn extract_packet_rooms(raw_packet: &[u8]) -> Vec<String> {
+    let mut rooms = Vec::new();
     let Ok(pkt) = decode_record_packet(raw_packet) else {
         return rooms;
     };
@@ -373,17 +439,28 @@ async fn fetch_terrain(
     client: &Client,
     cfg: &CollectorConfig,
     room: &str,
-) -> Result<Option<String>, BlackboxError> {
+) -> Result<Answer, BlackboxError> {
     let base = cfg.api_url.trim_end_matches('/');
     let url = format!("{base}/api/game/room-terrain?room={room}&encoded=1&shard={}", cfg.shard);
     let resp = client.get(&url)?.header("X-Token", &cfg.token)?.send().await?;
+    let limit = rate_limit(resp.headers(), now_ms().cast_unsigned() / 1000);
+    if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+        return Ok(Answer::Refused(limit.map_or(RETRY_PAUSE, |(window, _)| window)));
+    }
+    if !resp.status().is_success() {
+        return Err(BlackboxError::Msg(format!("terrain of {room}: {}", resp.status())));
+    }
     let v: Value = resp.json().await?;
-    Ok(v.get("terrain")
+    let terrain = v
+        .get("terrain")
         .and_then(Value::as_array)
         .and_then(|a| a.first())
         .and_then(|x| x.get("terrain"))
         .and_then(Value::as_str)
-        .map(str::to_owned))
+        .map(str::to_owned);
+    // Spread over the window, so that other tools on the token find requests left at any time.
+    let pause = limit.map_or(Duration::ZERO, |(window, left)| window / left.max(1));
+    Ok(Answer::Terrain(terrain, pause))
 }
 
 async fn maybe_trigger_keyframe(
@@ -434,6 +511,12 @@ async fn sleep_or_stop(dur: Duration, stop: &Rc<Cell<bool>>) {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
+
+    use axum::{Router, extract::Query, response::IntoResponse, routing::get};
     use overtick_types::{RoomName, RoomStatusInfo, RoomStatusKind};
     use overtick_wire::{
         ChannelId,
@@ -442,7 +525,90 @@ mod tests {
         record::{RECORD_FLAG_KEYFRAME, RecordPacket, encode_record_packet},
     };
 
-    use super::extract_packet_rooms;
+    use super::*;
+    use crate::store::StoreConfig;
+
+    #[test]
+    fn a_rate_limit_is_read_from_the_headers() {
+        let limit = |headers: &[(&'static str, &'static str)]| {
+            let mut named = HeaderMap::new();
+            for &(name, value) in headers {
+                named.insert(name, value.parse().unwrap());
+            }
+            rate_limit(&named, 1_000_000)
+        };
+        let whole = [("x-ratelimit-remaining", "359"), ("x-ratelimit-reset", "1003599")];
+        assert_eq!(limit(&whole), Some((Duration::from_secs(3600), 359)));
+        assert_eq!(limit(&[("x-ratelimit-reset", "5")]), Some((Duration::from_secs(1), 0)));
+        assert_eq!(limit(&[("x-ratelimit-reset", "9000000")]).unwrap().0.as_secs(), 3601);
+        assert_eq!(limit(&[]), None);
+    }
+
+    type Asked = Arc<Mutex<Vec<(String, Instant)>>>;
+
+    /// Refuses the second request for a second, leaves five requests a second after it, and has no
+    /// terrain of E9N9.
+    async fn serve_terrain(asked: Asked) -> String {
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let answer = move |Query(q): Query<BTreeMap<String, String>>| {
+            let mut asked = asked.lock().unwrap();
+            asked.push((q["room"].clone(), Instant::now()));
+            let status =
+                if asked.len() == 2 { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::OK };
+            let left = if asked.len() == 1 { "1000" } else { "5" };
+            let body = match q["room"].as_str() {
+                "E9N9" => r#"{"ok":1,"terrain":[]}"#,
+                _ => r#"{"ok":1,"terrain":[{"terrain":"0"}]}"#,
+            };
+            let reset = [("x-ratelimit-reset", "0"), ("x-ratelimit-remaining", left)];
+            std::future::ready((status, reset, body).into_response())
+        };
+        let app = Router::new().route("/api/game/room-terrain", get(answer));
+        compio::runtime::spawn(async move { cyper_axum::serve(listener, app).await }).detach();
+        url
+    }
+
+    #[compio::test]
+    async fn terrain_is_fetched_once_paced_and_after_a_refusal_waits() {
+        let asked = Asked::default();
+        let cfg = CollectorConfig {
+            api_url: serve_terrain(asked.clone()).await,
+            shard: "shard0".into(),
+            sink_room: "E1N1".into(),
+            token: "t".into(),
+            trigger_keyframe_on_connect: false,
+        };
+        let dir = std::env::temp_dir().join(format!("otbb-terrain-{}", now_ms()));
+        let (shard, client) = (cfg.shard.clone(), Client::new().unwrap());
+        let limits = StoreConfig { dir, shard, flush_ticks: 9, max_days: 0, max_bytes: 0 };
+        let store = Store::open(limits.clone()).await.unwrap();
+        let queue = Rc::<TerrainQueue>::default();
+        let want = async |rooms: &[&str]| {
+            let rooms = rooms.iter().map(ToString::to_string).collect();
+            cache_missing_terrains(&client, &cfg, &store, rooms, &queue).await;
+        };
+
+        want(&["E5N5", "E9N9", "E1N1"]).await;
+        while asked.lock().unwrap().len() < 2 {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Another keyframe during the pause, with a room that came into sight.
+        want(&["E2N2", "E5N5", "E9N9", "E1N1"]).await;
+        while queue.is_running.get() {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+        want(&["E2N2", "E5N5", "E9N9", "E1N1"]).await;
+        assert!(!queue.is_running.get());
+
+        let asked = asked.lock().unwrap();
+        let rooms: Vec<_> = asked.iter().map(|(room, _)| room.as_str()).collect();
+        assert_eq!(rooms, ["E5N5", "E9N9", "E2N2", "E9N9", "E1N1"]);
+        let waits: Vec<_> = asked.windows(2).map(|w| (w[1].1 - w[0].1).as_millis()).collect();
+        assert!(waits[0] < 200 && waits[1] >= 1000, "{waits:?}");
+        assert!(waits[2..].iter().all(|w| (200..1000).contains(w)), "{waits:?}");
+        std::fs::remove_dir_all(limits.dir).unwrap();
+    }
 
     #[test]
     fn extract_packet_rooms_includes_room_status_channel() {
@@ -468,7 +634,6 @@ mod tests {
         let mut raw = Vec::new();
         encode_record_packet(&pkt, &mut raw);
         let rooms = extract_packet_rooms(&raw);
-        assert!(rooms.contains("E14N14"));
-        assert!(rooms.contains("E12N25"));
+        assert_eq!(rooms, ["E12N25", "E14N14"]);
     }
 }
