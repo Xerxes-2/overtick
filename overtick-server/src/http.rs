@@ -24,6 +24,7 @@ use crate::{
     gzip::{decode_gz_base64, encode_gz_base64, encode_zlib_base64},
     http_extra::mount_extra_routes,
     http_game::{blocking, code_change, respond, respond_blocking},
+    http_tokens::mount_token_routes,
     hub::{ClientTx, client_channel},
     runtime::{CodeTurn, MemoryEdit, ServerError, ServerState},
 };
@@ -128,7 +129,8 @@ pub fn build_router(state: ServerState) -> Router {
             HeaderName::from_static("x-username"),
         ])
         .expose_headers([HeaderName::from_static("x-token")]);
-    let router = crate::http_game::mount_game_routes(mount_extra_routes(router));
+    let router =
+        crate::http_game::mount_game_routes(mount_token_routes(mount_extra_routes(router)));
     let router = crate::leaderboard::mount_leaderboard_routes(router);
     crate::map_tiles::mount_map_tile_routes(router)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
@@ -643,6 +645,10 @@ async fn api_post_console(
     };
     if json!(req.expression.as_str()).encode().encode_utf16().count() > 1024 {
         return (StatusCode::OK, Json(json!({ "error": "expression size is too large" })));
+    }
+    if req.expression.trim() == "overtick" {
+        state.show_pages(uid);
+        return (StatusCode::OK, Json(json!({ "ok": 1 })));
     }
     match state.queue_console(uid, req.expression) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),

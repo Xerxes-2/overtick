@@ -3,6 +3,7 @@ mod code_queue;
 mod js_rests;
 mod segments;
 mod shared_world;
+mod tokens;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -44,6 +45,7 @@ use segments::{SegmentCalls, Segments};
 use shared_world::SharedWorld;
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
 use thiserror::Error;
+use tokens::AuthToken;
 
 use crate::{
     auth,
@@ -189,7 +191,10 @@ impl Default for ServerConfig {
             snapshot_interval: 20,
             enable_director: false,
             enable_season12: false,
-            welcome_text: "Welcome to overtick Screeps server".to_owned(),
+            welcome_text:
+                "Welcome to an overtick server. Enter \"overtick\" in the console of a room \
+                           for your auth tokens and the ranks."
+                    .to_owned(),
             steam: None,
             start_at: None,
             closed_registration: false,
@@ -505,7 +510,7 @@ struct ServerInner {
     segments: RwLock<Segments>,
     room_visuals: RwLock<BTreeMap<UserId, BTreeMap<String, String>>>,
     map_visuals: RwLock<BTreeMap<UserId, String>>,
-    tokens: RwLock<BTreeMap<String, UserId>>,
+    tokens: RwLock<BTreeMap<String, AuthToken>>,
     passwords: RwLock<BTreeMap<UserId, [u8; 48]>>,
     emails: RwLock<BTreeMap<String, UserId>>,
     steam_ids: RwLock<BTreeMap<u64, UserId>>,
@@ -570,8 +575,10 @@ impl ServerState {
                 world = saved;
                 loaded_from_db = true;
             }
-            for (tok, uid) in db.load_tokens()? {
-                tokens.insert(tok, uid);
+            let mut notes: BTreeMap<_, _> = db.load_token_notes()?.into_iter().collect();
+            for (token, user) in db.load_tokens()? {
+                let note = notes.remove(&token);
+                tokens.insert(token, AuthToken { user, note });
             }
             for (uid, rec) in db.list_passwords()? {
                 passwords.insert(uid, rec);
@@ -1070,7 +1077,7 @@ impl ServerState {
     /// Makes `token` sign in as `user_id`: a tool seating its own world can hand a viewer a fixed one.
     pub fn grant_token(&self, token: &str, user_id: UserId) -> Result<(), ServerError> {
         let _accounts = self.lock_accounts()?;
-        self.save_token(token, user_id)
+        self.save_token(token, user_id, None)
     }
 
     fn lock_accounts(&self) -> Result<MutexGuard<'_, ()>, ServerError> {
@@ -1078,13 +1085,13 @@ impl ServerState {
     }
 
     /// The caller has locked the accounts.
-    fn save_token(&self, token: &str, user: UserId) -> Result<(), ServerError> {
-        self.with_store(|db| db.save_token(token, user))?;
+    fn save_token(&self, token: &str, user: UserId, note: Option<&str>) -> Result<(), ServerError> {
+        self.with_store(|db| db.save_noted_token(token, user, note))?;
         self.inner
             .tokens
             .write()
             .map_err(|_| ServerError::LockPoisoned)?
-            .insert(token.to_owned(), user);
+            .insert(token.to_owned(), AuthToken { user, note: note.map(str::to_owned) });
         Ok(())
     }
 
@@ -1172,7 +1179,7 @@ impl ServerState {
             steam_ids.insert(id, user);
         }
         if let Ok(mut tokens) = self.inner.tokens.write() {
-            tokens.insert(account.token.to_owned(), user);
+            tokens.insert(account.token.to_owned(), AuthToken { user, note: None });
         }
     }
 
@@ -1189,7 +1196,7 @@ impl ServerState {
             return Err(ServerError::InvalidCredentials);
         }
         let token = auth::generate_token()?;
-        self.save_token(&token, uid)?;
+        self.save_token(&token, uid, None)?;
         Ok((uid, token))
     }
 
@@ -1199,7 +1206,7 @@ impl ServerState {
         let _accounts = self.lock_accounts()?;
         let known = self.inner.steam_ids.read().ok().and_then(|ids| ids.get(&steam_id).copied());
         if let Some(user) = known {
-            self.save_token(&token, user)?;
+            self.save_token(&token, user, None)?;
             return Ok(token);
         }
         if !self.is_registration_open() {
@@ -1300,7 +1307,7 @@ impl ServerState {
 
     #[must_use]
     pub fn authenticate(&self, token: &str) -> Option<UserId> {
-        self.inner.tokens.read().ok()?.get(token).copied()
+        self.inner.tokens.read().ok()?.get(token).map(|t| t.user)
     }
 
     #[must_use]
@@ -1339,6 +1346,20 @@ impl ServerState {
         }
         entry.push(expression);
         Ok(())
+    }
+
+    /// Links to the client's pages that it hides on a private server, for players whose bot runs no
+    /// console commands too.
+    pub(crate) fn show_pages(&self, user: UserId) {
+        let links = [
+            ("account/auth-tokens", "auth tokens"),
+            ("rank/world", "control point ranks"),
+            ("rank/power", "power ranks"),
+        ];
+        let links = links.map(|(page, name)| format!("<a href='#!/{page}'>{name}</a>")).join(" | ");
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.publish_console(user, &[], &[links], &[]);
+        }
     }
 
     /// Official `/api/version` `users`: non-bot accounts with running code.

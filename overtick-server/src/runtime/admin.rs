@@ -9,10 +9,11 @@ use std::{
 use overtick_engine::World;
 use overtick_types::{RoomName, UserId, constants::gcl_level};
 
-use super::{SeatedBot, ServerError, ServerState};
+use super::{
+    SeatedBot, ServerError, ServerState,
+    tokens::{AuthToken, shown},
+};
 use crate::{history_archive, persistence::WorldStore};
-
-const SHOWN_TOKEN_CHARS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerSummary {
@@ -69,42 +70,13 @@ impl ServerState {
             })
             .unwrap_or_default();
         if let Ok(tokens) = self.inner.tokens.read() {
-            for (token, user) in tokens.iter() {
+            for (token, AuthToken { user, .. }) in tokens.iter() {
                 if let Some(player) = players.iter_mut().find(|p| p.user == *user) {
-                    player.tokens.push(token.chars().take(SHOWN_TOKEN_CHARS).collect());
+                    player.tokens.push(shown(token));
                 }
             }
         }
         players
-    }
-
-    /// Revokes the one token of `user` that starts with `prefix`; connections using it close.
-    pub fn revoke_token(&self, user: UserId, prefix: &str) -> Result<(), ServerError> {
-        let _accounts = self.lock_accounts()?;
-        let mut matching = self.tokens_of(user)?;
-        matching.retain(|t| t.starts_with(prefix));
-        let [token] = matching.as_slice() else {
-            return Err(ServerError::Rejected("not exactly one token starts like this"));
-        };
-        self.with_store(|db| db.remove_credentials(&matching, None))?;
-        self.inner.tokens.write().map_err(|_| ServerError::LockPoisoned)?.remove(token);
-        Ok(())
-    }
-
-    /// Revokes every token of `user` and their password, returning how many tokens there were.
-    /// A linked Steam account can still sign in.
-    pub fn revoke_credentials(&self, user: UserId) -> Result<usize, ServerError> {
-        let _accounts = self.lock_accounts()?;
-        let revoked = self.tokens_of(user)?;
-        self.with_store(|db| db.remove_credentials(&revoked, Some(user)))?;
-        self.inner.passwords.write().map_err(|_| ServerError::LockPoisoned)?.remove(&user);
-        self.inner.tokens.write().map_err(|_| ServerError::LockPoisoned)?.retain(|_, u| *u != user);
-        Ok(revoked.len())
-    }
-
-    fn tokens_of(&self, user: UserId) -> Result<Vec<String>, ServerError> {
-        let tokens = self.inner.tokens.read().map_err(|_| ServerError::LockPoisoned)?;
-        Ok(tokens.iter().filter(|(_, u)| **u == user).map(|(t, _)| t.clone()).collect())
     }
 
     /// Writes a copy of the world as it is now to `to`, a path without a file.

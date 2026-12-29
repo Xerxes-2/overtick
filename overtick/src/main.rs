@@ -347,7 +347,7 @@ fn server_config(cfg: &ServeArgs) -> ServerConfig {
     };
     if let Some(start) = &cfg.start_at {
         server_cfg.start_at = Some(start.at);
-        server_cfg.welcome_text.push_str(&format!(". World start: {}", start.text));
+        server_cfg.welcome_text.push_str(&format!(" World start: {}", start.text));
     }
     server_cfg.sandbox.cpu_limit = cfg.cpu_limit;
     server_cfg.v8_sandbox.cpu_limit = cfg.cpu_limit;

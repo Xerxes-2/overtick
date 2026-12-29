@@ -31,6 +31,8 @@ const ACTIVE_SIM_TABLE: TableDefinition<'_, u64, &str> = TableDefinition::new("u
 const MEMORY_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_memory");
 const SEGMENTS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_segments");
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
+// Separate table so older `auth_tokens` rows keep decoding.
+const TOKEN_NOTES_TABLE: TableDefinition<'_, &str, &str> = TableDefinition::new("auth_token_notes");
 const PASSWORD_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_passwords");
 const EMAIL_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("user_emails");
 const STEAM_TABLE: TableDefinition<'_, u64, u64> = TableDefinition::new("user_steam_ids");
@@ -477,7 +479,26 @@ impl WorldStore {
     }
 
     pub fn save_token(&self, token: &str, user: UserId) -> Result<(), StorageError> {
-        self.put_entry(TOKEN_TABLE, token, user.0)
+        self.save_noted_token(token, user, None)
+    }
+
+    pub(crate) fn save_noted_token(
+        &self,
+        token: &str,
+        user: UserId,
+        note: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let tx = self.db()?.begin_write()?;
+        tx.open_table(TOKEN_TABLE)?.insert(token, user.0)?;
+        {
+            let mut notes = tx.open_table(TOKEN_NOTES_TABLE)?;
+            match note {
+                Some(note) => notes.insert(token, note)?,
+                None => notes.remove(token)?,
+            };
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Removes `tokens`, and the password of `password_of`, in one transaction.
@@ -489,8 +510,10 @@ impl WorldStore {
         let tx = self.db()?.begin_write()?;
         {
             let mut tbl = tx.open_table(TOKEN_TABLE)?;
+            let mut notes = tx.open_table(TOKEN_NOTES_TABLE)?;
             for token in tokens {
                 tbl.remove(token.as_str())?;
+                notes.remove(token.as_str())?;
             }
             if let Some(user) = password_of {
                 tx.open_table(PASSWORD_TABLE)?.remove(user.0)?;
@@ -526,6 +549,10 @@ impl WorldStore {
 
     pub fn load_tokens(&self) -> Result<Vec<(String, UserId)>, StorageError> {
         self.scan_entries(TOKEN_TABLE, |k, v| (k.to_owned(), UserId(v)))
+    }
+
+    pub(crate) fn load_token_notes(&self) -> Result<Vec<(String, String)>, StorageError> {
+        self.scan_entries(TOKEN_NOTES_TABLE, |k, v| (k.to_owned(), v.to_owned()))
     }
 
     pub fn save_password(&self, user: UserId, record: &[u8; 48]) -> Result<(), StorageError> {
@@ -594,6 +621,7 @@ fn open_database(path: &Path) -> Result<Database, StorageError> {
         let _ = tx.open_table(MEMORY_TABLE)?;
         let _ = tx.open_table(SEGMENTS_TABLE)?;
         let _ = tx.open_table(TOKEN_TABLE)?;
+        let _ = tx.open_table(TOKEN_NOTES_TABLE)?;
         let _ = tx.open_table(PASSWORD_TABLE)?;
         let _ = tx.open_table(EMAIL_TABLE)?;
         let _ = tx.open_table(STEAM_TABLE)?;
@@ -710,5 +738,18 @@ mod tests {
         store.reopen().unwrap();
         assert_eq!(store.load_tokens().unwrap(), [("t".to_owned(), UserId(1))]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_note_goes_with_its_token() {
+        let path = std::env::temp_dir().join(format!("overtick-notes-{}.redb", std::process::id()));
+        let store = WorldStore::open(&path).unwrap();
+        for token in ["removed", "saved again", "kept"] {
+            store.save_noted_token(token, UserId(1), Some("note")).unwrap();
+        }
+        store.remove_credentials(&["removed".to_owned()], None).unwrap();
+        store.save_token("saved again", UserId(2)).unwrap();
+        assert_eq!(store.load_token_notes().unwrap(), [("kept".to_owned(), "note".to_owned())]);
+        std::fs::remove_file(&path).unwrap();
     }
 }

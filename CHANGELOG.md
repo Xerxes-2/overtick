@@ -2,6 +2,14 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- Players make and remove their own tokens in the official client. To get there, and to the rank
+  pages, they enter `overtick` in the console of a room; the server answers it, not the bot.
+  Tokens you gave out before this version are among the "Other sign-ins" there, and end with them.
+
 ## 0.2.13 — 2026-12-30
 
 **Servers**

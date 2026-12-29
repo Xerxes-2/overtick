@@ -168,10 +168,11 @@ overtick serve --db world-1.redb --history-dir history/world-1 \
 
 **Tokens.** A player who uploads code from outside the game needs one. They must
 have signed in once and picked a name. Send it privately: it controls the
-account and does not expire. If one leaks, `revoke` it and give out another. It
-stops working at once, and so do the connections that use it. The player's bot
-keeps running, and they can still sign in through Steam, which gives the game a
-new token.
+account and does not expire. Players can also make and remove their own, see
+"Upload your code" below. A token can make others, so if one leaks, `revoke NAME`
+ends them all. They stop working at once, and so do the connections that use
+them. The player's bot keeps running, and they can still sign in through Steam,
+which gives the game a new token.
 
 ### Back up and update
 
@@ -194,9 +195,16 @@ from the same overtick commit.
 
 ### 2. Upload your code
 
-The in-game editor works as usual. To upload from your own tools, ask the host
-for a token. The commands below expect it in `SCREEPS_TOKEN`; replace `HOST` by
-the server's address.
+The in-game editor works as usual. To upload from your own tools, make a token:
+open a room, enter `overtick` in the console, click "auth tokens" in the answer,
+and generate one with full access. It is shown once. Nothing happens if you ask
+for less than full access, or have 20 already. The commands below expect the
+token in `SCREEPS_TOKEN`; replace `HOST` by the server's address.
+
+The same page removes tokens. If one leaks, remove it and all you do not know,
+since it could make others. "Other sign-ins" are those of the game itself, which
+gets a token each time it connects, and all tokens from before overtick 0.2.14.
+Removing them keeps the one you use.
 
 **An overtick SDK bot**, as a raw `.wasm`:
 
@@ -224,13 +232,8 @@ otherwise.
 ### 3. Compare yourselves
 
 `http://HOST:21025/` in a browser ranks the players of this world by the control
-points and the power they have. The game has these pages too, but links to
-them on the official server only. If you play in JavaScript, enter this in the
-console and click the answer; `power` instead of `world` opens the other one:
-
-```js
-"<a href='#!/rank/world'>rank</a>"
-```
+points and the power they have. The game has these pages too: enter `overtick`
+in the console of a room and click one in the answer.
 
 ### If you cannot sign in
 

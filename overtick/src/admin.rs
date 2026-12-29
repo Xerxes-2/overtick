@@ -175,7 +175,9 @@ fn execute(command: AdminCommand, state: &ServerState, dir: &Path) -> Reply {
     Ok(match command {
         AdminCommand::Status => status(state),
         AdminCommand::Players => players(&state.players()),
-        AdminCommand::Token { name } => state.issue_token(user(&name)?).map_err(refused)?,
+        AdminCommand::Token { name } => {
+            state.issue_noted_token(user(&name)?, "From the server's owner").map_err(refused)?
+        }
         AdminCommand::Revoke { name, prefix } => {
             revoke(state, user(&name)?, prefix.as_deref()).map_err(refused)?
         }

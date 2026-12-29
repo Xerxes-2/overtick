@@ -162,6 +162,10 @@ fn tokens_come_and_go_while_the_server_runs() {
     let [first, second] = ["Friend", "friend"].map(|name| server.ok(&["token", name]));
     assert!(server.signs_in(&first) && server.signs_in(&second));
     assert!(server.ok(&["players"]).contains(&first[..8]));
+    let own = format!("X-Token: {second}\r\n");
+    assert!(
+        server.http("GET", "/api/user/auth-token", &own, "").contains("From the server's owner")
+    );
 
     let mut socket = server.connect(
         "GET /socket/websocket HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\

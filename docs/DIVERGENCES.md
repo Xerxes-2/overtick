@@ -109,6 +109,8 @@ ordering:
 | Shards | Private backend has no shards (no `Game.shard`) | Advertises single `shard0`, also as the MMO's `Game.shard`; MMO single-shard response shapes; `shard` param accepted | `overtick-server/src/http.rs`, `overtick-runtime-v8/src/shim.js` |
 | Steam auth | Web API with `STEAM_KEY`, else the local Steam client | Web API with `STEAM_KEY`, else password login only | `overtick-server/src/steam.rs` |
 | Auth token | `X-Token` rotated on responses | Fixed per session | `overtick-server/src/auth.rs` |
+| Auth tokens page | MMO only; tokens can be limited to some endpoints | Full access only; lists the game's own sign-ins too, as one entry | `overtick-server/src/http_tokens.rs` |
+| Console command `overtick` | Runs in the bot | Answered by the server, with links to the client's pages that it hides on private servers | `overtick-server/src/http.rs` |
 | Room/map subscriptions | Require auth; limit per user; over-limit rooms chosen by shuffle each tick | Work without auth; limit per connection; oldest subscriptions keep streaming, later ones get `err@` until resumed | `overtick-server/src/hub.rs` |
 | Diff nested removals | Removed key dropped | Sent as `null` (our serializer omits zero subkeys official keeps, so dropping would leave stale client values) | `overtick-server/src/diff.rs` |
 | Leaderboards | Private backend answers with empty lists; the MMO ranks what a month added | Rank the GCL and GPL points of the whole world, its one season, though the client's page says monthly | `overtick-server/src/leaderboard.rs` |

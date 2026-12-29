@@ -9,6 +9,7 @@ mod history_archive;
 pub mod http;
 mod http_extra;
 mod http_game;
+mod http_tokens;
 pub mod hub;
 mod leaderboard;
 mod map_tiles;

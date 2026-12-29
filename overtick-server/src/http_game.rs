@@ -23,7 +23,7 @@ use crate::{
     runtime::{CodeTurn, Permit, ServerError, ServerState},
 };
 
-type ApiResult = Result<Value, ServerError>;
+pub(crate) type ApiResult = Result<Value, ServerError>;
 
 pub(crate) fn mount_game_routes(router: Router<ServerState>) -> Router<ServerState> {
     router

@@ -3909,3 +3909,82 @@ fn a_new_database_is_for_its_owner_only() {
     std::fs::remove_file(&db).unwrap();
     assert_eq!(mode & 0o777, 0o600);
 }
+
+#[compio::test]
+async fn players_manage_their_own_tokens() {
+    let alice = UserId(1);
+    let db = std::env::temp_dir().join(format!("overtick-tokens-{}.redb", std::process::id()));
+    let start = || {
+        let (world, ..) = make_server_world(alice);
+        let store = WorldStore::open(&db).unwrap();
+        ServerState::new(world, Some(store), ServerConfig::default()).unwrap()
+    };
+    let state = start();
+    state.flush_snapshot().unwrap();
+    let app = build_router(state.clone());
+    let game = state.issue_token(alice).unwrap();
+    let older = state.issue_token(alice).unwrap();
+    let make = async |app: &axum::Router, with: &str, note: &str| {
+        let body = json!({ "type": "full", "description": note });
+        post_json(app, with, "/api/user/auth-token", &body).await
+    };
+    let made = make(&app, &game, " upload ").await["token"].as_str().unwrap().to_owned();
+    assert_eq!(state.authenticate(&made), Some(alice));
+    let limited = json!({ "type": "selected", "endpoints": {} });
+    assert!(post_json(&app, &game, "/api/user/auth-token", &limited).await.get("token").is_none());
+    assert!(make(&app, &game, &"x".repeat(101)).await.get("token").is_none());
+    drop((app, state));
+
+    let state = start();
+    let app = build_router(state.clone());
+    let list = async || get_json_auth(&app, &game, "/api/user/auth-token").await["tokens"].clone();
+    let listed = list().await;
+    let [upload, others] = listed.as_array().unwrap().as_slice() else { panic!("{listed}") };
+    assert_eq!((&upload["_id"], &upload["description"]), (&json!(made[..8]), &json!("upload")));
+    assert_eq!(others["token"], "Other sign-ins: 1");
+    assert!(!listed.encode().contains(&made) && !listed.encode().contains(&older));
+
+    let bob = state.register_or_signin("bob").unwrap().1;
+    let remove = async |with: &str, id: &Value| {
+        let body = json!({ "tokenId": id.clone() });
+        post_json(&app, with, "/api/user/delete-auth-token", &body).await.get("ok").is_some()
+    };
+    assert!(!remove(&bob, &upload["_id"]).await && !remove(&game, &json!("")).await);
+    assert!(remove(&game, &others["_id"]).await);
+    let known = |token: &str| state.authenticate(token).is_some();
+    assert!(known(&game) && known(&made) && !known(&older) && known(&bob));
+    assert!(remove(&game, &upload["_id"]).await);
+    assert!(known(&game) && !known(&made));
+    assert_eq!(list().await, json!([]));
+
+    for _ in 0..20 {
+        assert_eq!(make(&app, &game, "").await["ok"], 1);
+    }
+    assert!(make(&app, &game, "").await.get("token").is_none());
+    drop((app, state));
+
+    let state = start();
+    assert!([&made, &older].iter().all(|token| state.authenticate(token).is_none()));
+    state.issue_noted_token(alice, "from the owner").unwrap();
+    state.grant_token(&made, alice).unwrap();
+    let app = build_router(state);
+    let listed = get_json_auth(&app, &game, "/api/user/auth-token").await.encode();
+    assert!(listed.contains("from the owner") && listed.contains("Other sign-ins: 1"), "{listed}");
+    std::fs::remove_file(&db).unwrap();
+}
+
+#[compio::test]
+async fn the_server_answers_the_overtick_command() {
+    let alice = UserId(1);
+    let (world, ..) = make_server_world(alice);
+    let config = ServerConfig { wasm_only: true, ..ServerConfig::default() };
+    let state = ServerState::new(world, None, config).unwrap();
+    let token = state.issue_token(alice).unwrap();
+    let (tx, mut rx) = client_channel();
+    state.subscribe_console(1, alice, tx);
+    let body = json!({ "expression": "overtick" });
+    let app = build_router(state);
+    assert_eq!(post_json(&app, &token, "/api/user/console", &body).await["ok"], 1);
+    let frames = json!(drain_frames(&mut rx)).encode();
+    assert!(frames.contains("#!/account/auth-tokens"), "{frames}");
+}
