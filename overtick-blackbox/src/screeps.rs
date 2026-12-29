@@ -635,9 +635,12 @@ mod tests {
         };
 
         want(&["E5N5", "E9N9"]).await;
-        while asked.lock().unwrap().len() < 2 {
-            compio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let refused = async {
+            while asked.lock().unwrap().len() < 2 || queue.rooms.borrow().is_empty() {
+                compio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        compio::time::timeout(Duration::from_secs(20), refused).await.unwrap();
         // Another keyframe during the pause, with a room that came into sight.
         want(&["E2N2", "E5N5", "E9N9"]).await;
         while queue.is_running.get() {
