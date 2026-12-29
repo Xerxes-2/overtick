@@ -682,7 +682,7 @@ async fn api_user_overview(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let world = state.world_clone();
+    let world = state.world();
     let rooms: Vec<String> = world
         .rooms
         .values()
@@ -766,7 +766,7 @@ async fn api_user_name(State(state): State<ServerState>, headers: HeaderMap) -> 
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let world = state.world_clone();
+    let world = state.world();
     match world.users.get(&uid) {
         Some(u) => (StatusCode::OK, Json(json!({ "ok": 1, "username": u.username }))),
         None => (StatusCode::OK, Json(json!({ "error": "user not found" }))),

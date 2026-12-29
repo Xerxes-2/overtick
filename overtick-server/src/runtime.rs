@@ -1,5 +1,6 @@
 mod admin;
 mod code_queue;
+mod shared_world;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -35,6 +36,7 @@ use overtick_types::{
 };
 use overtick_wire::record::KEYFRAME_EXPRESSION;
 use rayon::prelude::*;
+use shared_world::SharedWorld;
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
 use thiserror::Error;
 
@@ -490,7 +492,7 @@ struct ServerInner {
     password_turn: Mutex<()>,
     passwords_waiting: AtomicUsize,
     respawned_at: Mutex<BTreeMap<UserId, Instant>>,
-    world: RwLock<World>,
+    world: SharedWorld,
     bots: Mutex<BTreeMap<UserId, SeatedBot>>,
     seated_wasm: RwLock<BTreeMap<UserId, WasmDigest>>,
     user_branches: RwLock<BTreeMap<UserId, UserCodeBranches>>,
@@ -625,7 +627,7 @@ impl ServerState {
                 password_turn: Mutex::new(()),
                 passwords_waiting: AtomicUsize::new(0),
                 respawned_at: Mutex::new(BTreeMap::new()),
-                world: RwLock::new(world),
+                world: SharedWorld::new(world),
                 bots: Mutex::new(bots),
                 seated_wasm: RwLock::new(seated_wasm),
                 user_branches: RwLock::new(user_branches),
@@ -682,7 +684,7 @@ impl ServerState {
 
     #[must_use]
     pub fn time(&self) -> u32 {
-        self.inner.world.read().map_or(0, |w| w.time)
+        self.inner.world.now().map_or(0, |w| w.time)
     }
 
     #[must_use]
@@ -691,12 +693,16 @@ impl ServerState {
     }
 
     pub fn with_world<T>(&self, f: impl FnOnce(&World) -> T) -> Option<T> {
-        self.inner.world.read().ok().map(|w| f(&w))
+        self.inner.world.now().ok().map(|w| f(&w))
+    }
+
+    pub(crate) fn world(&self) -> Arc<World> {
+        self.inner.world.now().unwrap_or_default()
     }
 
     #[must_use]
     pub fn world_clone(&self) -> World {
-        self.inner.world.read().map_or_default(|w| w.clone())
+        Arc::unwrap_or_clone(self.world())
     }
 
     /// Replaces the server's live world state from an external simulator driver
@@ -712,10 +718,10 @@ impl ServerState {
         visuals: BTreeMap<UserId, BTreeMap<String, String>>,
     ) {
         let time = snapshot.time;
-        if let Ok(mut world) = self.inner.world.write() {
+        if let Ok(mut world) = self.inner.world.change() {
             let mut touched: BTreeSet<RoomName> = world.rooms.keys().copied().collect();
             touched.extend(snapshot.rooms.keys().copied());
-            *world = snapshot;
+            world.replace(snapshot);
             if let Ok(mut dirty) = self.inner.dirty_rooms.lock() {
                 dirty.extend(touched);
             }
@@ -734,7 +740,7 @@ impl ServerState {
         username: &str,
         bot: Box<dyn overtick_engine::Bot + Send>,
     ) {
-        if let Ok(mut world) = self.inner.world.write() {
+        if let Ok(mut world) = self.inner.world.change() {
             world.register_user(user, username);
         }
         if let Ok(mut bots) = self.inner.bots.lock() {
@@ -1079,7 +1085,7 @@ impl ServerState {
         if !segs.is_empty() || active.is_some() {
             worker.sync_segments(segs, active);
         }
-        if let Ok(world) = self.inner.world.read()
+        if let Ok(world) = self.inner.world.now()
             && let Some(u) = world.users.get(&user)
         {
             worker.set_cpu_bucket(u.cpu_bucket());
@@ -1159,7 +1165,7 @@ impl ServerState {
             Some(lock) => Some(lock.lock().map_err(|_| ServerError::LockPoisoned)?),
             None => None,
         };
-        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let mut world = self.inner.world.change()?;
         if !name.is_empty() && world.users.values().any(|u| u.username.eq_ignore_ascii_case(name)) {
             return Err(ServerError::UserAlreadyExists);
         }
@@ -1170,7 +1176,7 @@ impl ServerState {
             && let Err(e) = self.save_or_reopen(&mut db, Some(&account))
         {
             // A player who cannot sign in would hold the name for good.
-            if let Ok(mut world) = self.inner.world.write() {
+            if let Ok(mut world) = self.inner.world.change() {
                 world.users.remove(&user);
             }
             return Err(e.into());
@@ -1330,7 +1336,7 @@ impl ServerState {
 
     #[must_use]
     pub fn room_terrain_encoded(&self, room: RoomName) -> Option<String> {
-        let world = self.inner.world.read().ok()?;
+        let world = self.inner.world.now().ok()?;
         world.rooms.get(&room).map(|r| r.terrain.to_screeps_str())
     }
 
@@ -1340,7 +1346,7 @@ impl ServerState {
         room: RoomName,
         viewer: Option<UserId>,
     ) -> Option<(Vec<Value>, Map)> {
-        let world = self.inner.world.read().ok()?;
+        let world = self.inner.world.now().ok()?;
         let state = world.rooms.get(&room)?;
         let objects = serialize_room_objects_for_viewer(state, viewer).into_values().collect();
         let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
@@ -1488,7 +1494,7 @@ impl ServerState {
         intent: Intent,
     ) -> Result<(), ServerError> {
         {
-            let world = self.inner.world.read().map_err(|_| ServerError::LockPoisoned)?;
+            let world = self.inner.world.now()?;
             let room = world.rooms.get(&room_name).ok_or(ServerError::RoomNotFound)?;
             let ctx = validation_ctx_for_world(&world);
             validate_visible_intent(
@@ -1518,7 +1524,7 @@ impl ServerState {
         intents: Vec<GlobalIntent>,
     ) -> Result<(), ServerError> {
         if let Some(first) = intents.first() {
-            let world = self.inner.world.read().map_err(|_| ServerError::LockPoisoned)?;
+            let world = self.inner.world.now()?;
             validate_global_intent(&world, user, first, &GlobalValidationCtx::default())
                 .map_err(ServerError::InvalidIntent)?;
         }
@@ -1557,7 +1563,7 @@ impl ServerState {
         user: UserId,
         id: overtick_types::ObjId,
     ) -> Result<(), ServerError> {
-        let world = self.inner.world.read().map_err(|_| ServerError::LockPoisoned)?;
+        let world = self.inner.world.now()?;
         let found = world.rooms.values().find_map(|r| {
             let owner = r
                 .structure(id)
@@ -1597,7 +1603,7 @@ impl ServerState {
         size: overtick_engine::InvaderSize,
         boosted: bool,
     ) -> Result<overtick_types::ObjId, ServerError> {
-        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let mut world = self.inner.world.change()?;
         let room = world.rooms.get(&room_name).ok_or(ServerError::Rejected("not owned"))?;
         check_invader_room(room, user)?;
         let time = world.time;
@@ -1635,7 +1641,7 @@ impl ServerState {
         user: UserId,
         id: overtick_types::ObjId,
     ) -> Result<(), ServerError> {
-        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let mut world = self.inner.world.change()?;
         let (&room_name, room) = world
             .rooms
             .iter_mut()
@@ -1655,7 +1661,7 @@ impl ServerState {
         color: overtick_types::Color,
         secondary_color: overtick_types::Color,
     ) -> Result<String, ServerError> {
-        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let mut world = self.inner.world.change()?;
         if !world.rooms.contains_key(&room) {
             return Err(ServerError::RoomNotFound);
         }
@@ -1692,7 +1698,7 @@ impl ServerState {
     }
 
     pub fn remove_flag_direct(&self, user: UserId, name: &str) -> Result<(), ServerError> {
-        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let mut world = self.inner.world.change()?;
         world.flags.remove(&(user, name.into()));
         self.mark_unsaved();
         Ok(())
@@ -1705,7 +1711,7 @@ impl ServerState {
         color: overtick_types::Color,
         secondary_color: overtick_types::Color,
     ) -> Result<(), ServerError> {
-        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let mut world = self.inner.world.change()?;
         if let Some(f) = world.flags.get_mut(&(user, name.into())) {
             f.color = color;
             f.secondary_color = secondary_color;
@@ -1725,7 +1731,7 @@ impl ServerState {
         if trimmed.is_empty() {
             return Err(ServerError::InvalidParams);
         }
-        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let mut world = self.inner.world.change()?;
         validate_spawn_world(&world, user, room_name, pos)?;
         if self.inner.respawned_at.lock().is_ok_and(|at| {
             at.get(&user).is_some_and(|respawned| respawned.elapsed() < RESPAWN_COOLDOWN)
@@ -1810,19 +1816,29 @@ impl ServerState {
         channel: String,
         tx: ClientTx,
     ) -> Result<Value, &'static str> {
-        let world = self.inner.world.read().map_err(|_| "server unavailable")?;
-        if !world.rooms.contains_key(&room) {
+        self.open_room(client_id, authed_user, room, channel, tx, |frame| frame)
+    }
+
+    /// `first` gets the first frame before any later one is sent.
+    pub(crate) fn open_room<T>(
+        &self,
+        client_id: u64,
+        authed_user: Option<UserId>,
+        room: RoomName,
+        channel: String,
+        tx: ClientTx,
+        first: impl FnOnce(Value) -> T,
+    ) -> Result<T, &'static str> {
+        if self.with_world(|w| w.rooms.contains_key(&room)) != Some(true) {
             return Err("room not found");
         }
-        let active = self
-            .inner
-            .hub
-            .lock()
-            .is_ok_and(|mut h| h.subscribe_room(client_id, authed_user, room, channel, tx));
-        if !active {
+        let mut hub = self.inner.hub.lock().map_err(|_| "server unavailable")?;
+        if !hub.subscribe_room(client_id, authed_user, room, channel, tx) {
             return Err("subscribe limit reached");
         }
-        self.initial_room_frame(&world, client_id, authed_user, room).ok_or("room not found")
+        self.initial_room_frame(&self.world(), client_id, authed_user, room)
+            .map(first)
+            .ok_or("room not found")
     }
 
     fn initial_room_frame(
@@ -1853,9 +1869,10 @@ impl ServerState {
         if let Ok(mut ls) = self.inner.last_client_private_says.lock() {
             ls.remove(&(client_id, room));
         }
-        let emptied = self.inner.hub.lock().is_ok_and(|mut h| h.unsubscribe_room(client_id, room));
-        if emptied {
-            self.evict_room_caches(&[room]);
+        if let Ok(mut hub) = self.inner.hub.lock()
+            && hub.unsubscribe_room(client_id, room)
+        {
+            self.evict_room_caches(&hub, &[room]);
         }
     }
 
@@ -1863,7 +1880,7 @@ impl ServerState {
     pub fn respawn_user(&self, user: UserId) -> Result<(), ServerError> {
         // Else moving a spawn again and again in a still world would pile up its energy in ruins.
         let leaves_ruins = self.frozen_for().is_none();
-        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let mut world = self.inner.world.change()?;
         let time = world.time;
         world.power_creeps.retain(|_, pc| pc.owner != user);
         let names: Vec<RoomName> = world.rooms.keys().copied().collect();
@@ -1908,7 +1925,7 @@ impl ServerState {
         if let Ok(mut hub) = self.inner.hub.lock() {
             hub.subscribe_map2(client_id, room, channel, tx);
         }
-        let world = self.inner.world.read().ok()?;
+        let world = self.inner.world.now().ok()?;
         let state = world.rooms.get(&room)?;
         Some(serialize_room_map2(state))
     }
@@ -2080,22 +2097,19 @@ impl ServerState {
 
     pub fn disconnect_client(&self, client_id: u64) {
         self.clear_client_room_caches(client_id);
-        let (emptied, active_mv_users) = self.inner.hub.lock().map_or_else(
-            |_| (Vec::new(), Vec::new()),
-            |mut h| {
-                let e = h.remove_client(client_id);
-                (e, h.observed_map_visual_users())
-            },
-        );
-        if !emptied.is_empty() {
-            self.evict_room_caches(&emptied);
-        }
+        let Ok(mut hub) = self.inner.hub.lock() else {
+            return;
+        };
+        let emptied = hub.remove_client(client_id);
+        self.evict_room_caches(&hub, &emptied);
         if let Ok(mut last_mv) = self.inner.last_user_map_visuals.lock() {
-            last_mv.retain(|u, _| active_mv_users.contains(u));
+            let observed = hub.observed_map_visual_users();
+            last_mv.retain(|u, _| observed.contains(u));
         }
     }
 
-    fn evict_room_caches(&self, rooms: &[RoomName]) {
+    /// Under the hub's lock, or a client who subscribes meanwhile would lose what it builds on.
+    fn evict_room_caches(&self, _hub: &SubscriptionHub, rooms: &[RoomName]) {
         if let Ok(mut diffs) = self.inner.diffs.lock() {
             for &room in rooms {
                 diffs.evict(room);
@@ -2138,7 +2152,7 @@ impl ServerState {
         // The copy and the marks of what to save from it are taken under one lock: a change in
         // between would count as saved without being in the copy.
         let (world, rooms, mems, segs, extras_dirty, memories, segments) = {
-            let world = self.inner.world.read().map_err(|_| StorageError::LockPoisoned)?;
+            let world = self.inner.world.hold().map_err(|_| StorageError::LockPoisoned)?;
             let rooms = take_set(&self.inner.dirty_rooms);
             let mems = take_set(&self.inner.dirty_memories);
             let segs = take_set(&self.inner.dirty_segments);
@@ -2148,7 +2162,7 @@ impl ServerState {
                 if already_persisted { segs.clone() } else { self.collect_all_segment_users() };
             let segments: BTreeMap<UserId, PersistedUserSegments> =
                 seg_users.iter().map(|&uid| (uid, self.snapshot_user_segments(uid))).collect();
-            (world.clone(), rooms, mems, segs, extras_dirty, memories, segments)
+            (Arc::clone(&world), rooms, mems, segs, extras_dirty, memories, segments)
         };
         let extras = (extras_dirty || !already_persisted).then(|| self.snapshot_extras());
 
@@ -2280,7 +2294,7 @@ impl ServerState {
         };
         let finished =
             self.with_world(|world| self.inner.room_history.record(world, &stepped_rooms));
-        // Waits while the last chunks are still being packed, so without the world's lock.
+        // Waits while the last chunks are still being packed, so without a copy of the world.
         self.inner.room_history.pack(finished.unwrap_or_default());
 
         if let Ok(mut vis) = self.inner.room_visuals.write() {
@@ -2370,7 +2384,7 @@ impl ServerState {
 
     /// A save copies under this lock too, so it holds all of a tick or nothing.
     fn advance_world_tick(&self, batch: &mut BotTickBatch) -> Option<(u32, BTreeSet<RoomName>)> {
-        let mut world = self.inner.world.write().ok()?;
+        let mut world = self.inner.world.change().ok()?;
         self.apply_updated_memories(std::mem::take(&mut batch.updated_memories));
         self.apply_segment_updates(
             std::mem::take(&mut batch.updated_segments),
@@ -2531,11 +2545,8 @@ impl ServerState {
             return batch;
         };
 
-        // Snapshot owned inputs for V8 bots under a brief `world.read()` so HTTP writers
-        // are NOT blocked while JavaScript bots run.
         let v8_inputs = self.collect_bot_inputs(&mut bots, &mut batch);
 
-        // Execute V8 workers without holding `world` lock.
         run_v8_bots(&bots, v8_inputs, &mut batch);
 
         self.drain_unseated_console(&bots, &mut batch);
@@ -2548,7 +2559,7 @@ impl ServerState {
         batch: &mut BotTickBatch,
     ) -> Vec<V8TickInput> {
         let mut v8_inputs = Vec::new();
-        let Ok(world) = self.inner.world.read() else {
+        let Ok(world) = self.inner.world.now() else {
             return v8_inputs;
         };
         let rules = overtick_types::ServerRules {
@@ -2652,7 +2663,7 @@ impl ServerState {
     }
 
     fn eval_unseated_console(&self, user: UserId, cmds: Vec<String>, batch: &mut BotTickBatch) {
-        let Ok(world) = self.inner.world.read() else {
+        let Ok(world) = self.inner.world.now() else {
             return;
         };
         let mem = self.raw_memory(user);
@@ -2773,7 +2784,7 @@ impl ServerState {
 
     /// Returns the old name.
     fn set_username(&self, user: UserId, name: &str) -> Result<String, ServerError> {
-        let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
+        let mut world = self.inner.world.change()?;
         let taken = |u: &UserState| u.id != user && u.username.eq_ignore_ascii_case(name);
         if !name.is_empty() && world.users.values().any(taken) {
             return Err(ServerError::UserAlreadyExists);
@@ -2892,7 +2903,7 @@ impl ServerState {
         if users.is_empty() {
             return;
         }
-        let Ok(world) = self.inner.world.read() else {
+        let Ok(world) = self.inner.world.now() else {
             return;
         };
         let Ok(mut hub) = self.inner.hub.lock() else {
@@ -3044,7 +3055,7 @@ impl ServerState {
     }
 
     fn publish_observed_money(&self) {
-        let Ok(world) = self.inner.world.read() else {
+        let Ok(world) = self.inner.world.now() else {
             return;
         };
         if let Ok(mut hub) = self.inner.hub.lock() {
@@ -3057,45 +3068,19 @@ impl ServerState {
     fn publish_observed_room_diffs(&self, time: u32) {
         let (observed, observed_map2) = self.inner.hub.lock().map_or_else(
             |_| (Vec::new(), Vec::new()),
-            |h| (h.observed_rooms(), h.observed_map2_rooms()),
+            |mut h| {
+                h.enforce_room_limits();
+                (h.observed_rooms(), h.observed_map2_rooms())
+            },
         );
         if observed.is_empty() && observed_map2.is_empty() {
             return;
         }
-        let Ok(world) = self.inner.world.read() else {
-            return;
-        };
         let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
-        if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.enforce_room_limits();
-        }
-        let mut emptied = Vec::new();
         for room_name in observed {
-            let delta = self
-                .inner
-                .diffs
-                .lock()
-                .ok()
-                .and_then(|mut d| d.diff_and_advance_world_public(&world, room_name, &badges));
-            let room_emptied = self.inner.hub.lock().is_ok_and(|mut h| {
-                h.publish_room_with_overlays(
-                    room_name,
-                    delta.as_ref(),
-                    time,
-                    |cid, uid| UserRoomOverlay {
-                        visual: self.take_client_room_visual_update(cid, uid, room_name),
-                        flags: Some(serialize_room_flags_for_user(&world, room_name, Some(uid)))
-                            .filter(|f| !f.is_empty()),
-                        private_says: self
-                            .take_client_private_says_update(&world, cid, uid, room_name),
-                    },
-                    |cid, uid| self.initial_room_frame(&world, cid, uid, room_name),
-                )
-            });
-            if room_emptied {
-                emptied.push(room_name);
-            }
+            self.publish_room_diff(room_name, time, &badges);
         }
+        let world = self.world();
         for room_name in observed_map2 {
             if let Some(room) = world.rooms.get(&room_name)
                 && let Ok(mut hub) = self.inner.hub.lock()
@@ -3103,8 +3088,36 @@ impl ServerState {
                 hub.publish_map2(room_name, &serialize_room_map2(room));
             }
         }
-        if !emptied.is_empty() {
-            self.evict_room_caches(&emptied);
+    }
+
+    fn publish_room_diff(&self, room_name: RoomName, time: u32, badges: &BTreeMap<UserId, Value>) {
+        let Ok(mut hub) = self.inner.hub.lock() else {
+            return;
+        };
+        // Held until the frame is out: it must not undo a change the player was told is made.
+        let Ok(world) = self.inner.world.hold() else {
+            return;
+        };
+        let delta = self
+            .inner
+            .diffs
+            .lock()
+            .ok()
+            .and_then(|mut d| d.diff_and_advance_world_public(&world, room_name, badges));
+        let emptied = hub.publish_room_with_overlays(
+            room_name,
+            delta.as_ref(),
+            time,
+            |cid, uid| UserRoomOverlay {
+                visual: self.take_client_room_visual_update(cid, uid, room_name),
+                flags: Some(serialize_room_flags_for_user(&world, room_name, Some(uid)))
+                    .filter(|f| !f.is_empty()),
+                private_says: self.take_client_private_says_update(&world, cid, uid, room_name),
+            },
+            |cid, uid| self.initial_room_frame(&world, cid, uid, room_name),
+        );
+        if emptied {
+            self.evict_room_caches(&hub, &[room_name]);
         }
     }
 }
@@ -3970,6 +3983,72 @@ mod tests {
         });
         assert_eq!(state.authenticate(&token), Some(user));
         std::fs::remove_file(&db).unwrap();
+    }
+
+    fn world_of_two_rooms() -> (World, [RoomName; 2]) {
+        let mut world = World::new(1);
+        let rooms = ["W0N0", "E0N0"].map(|name| name.parse().unwrap());
+        for (room, first_id) in rooms.into_iter().zip([1, 1001]) {
+            let mut state =
+                overtick_types::RoomState::empty(room, overtick_types::Terrain::plain());
+            state.creeps.extend((0..40).map(|x| {
+                let (id, pos) = (ObjId::from_u64(first_id + u64::from(x)), Pos::new(x + 3, 5));
+                let body = [overtick_types::BodyPartType::Move];
+                overtick_types::Creep::new(id, "c", UserId(10), pos.unwrap(), &body)
+            }));
+            world.insert_room(state);
+        }
+        (world, rooms)
+    }
+
+    #[test]
+    fn nothing_is_published_before_the_first_frame_of_a_room() {
+        let (world, [room, _]) = world_of_two_rooms();
+        let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+        let (tx, _rx) = crate::hub::client_channel();
+        let may_publish = |_| state.inner.hub.try_lock().is_ok();
+        assert_eq!(state.open_room(1, None, room, "room:W0N0".into(), tx, may_publish), Ok(false));
+    }
+
+    #[test]
+    fn a_flag_that_was_removed_is_not_published_again() {
+        let user = UserId(1);
+        let (mut world, rooms) = world_of_two_rooms();
+        world.register_user(user, "alice");
+        let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+        let (tx, mut rx) = crate::hub::client_channel();
+        for room in rooms {
+            let channel = format!("room:{room}");
+            state.subscribe_room_for_user(1, Some(user), room, channel, tx.clone()).unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let wait = |ticks| {
+            let until = state.time() + ticks;
+            while state.time() < until {
+                assert!(!state.is_broken());
+                thread::yield_now();
+            }
+        };
+        let mut shown_again = 0;
+        thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    state.step_once();
+                }
+            });
+            for _ in 0..200 {
+                let (pos, red) = (Pos::new(5, 5).unwrap(), overtick_types::Color::Red);
+                state.create_flag_direct(user, rooms[1], pos, "GONE", red, red).unwrap();
+                wait(2);
+                state.remove_flag_direct(user, "GONE").unwrap();
+                while rx.try_recv().is_some() {}
+                wait(2);
+                shown_again +=
+                    std::iter::from_fn(|| rx.try_recv()).filter(|f| f.contains("GONE")).count();
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(shown_again, 0);
     }
 
     #[test]

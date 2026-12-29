@@ -2,6 +2,14 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.10 — Unreleased
+
+**Servers**
+
+- Placing a flag or a spawn, or respawning, no longer makes everyone wait until the Wasm bots of that
+  tick are done.
+- A client that opens a room no longer sometimes shows creeps that are gone until it is reloaded.
+
 ## 0.2.9 — 2026-12-29
 
 **Bots**

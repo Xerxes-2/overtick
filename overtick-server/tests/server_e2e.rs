@@ -3479,6 +3479,27 @@ fn bots_outside_v8_overlap() {
 }
 
 #[test]
+fn a_player_changes_the_world_while_a_bot_runs() {
+    let user = UserId(1);
+    let (world, room, ..) = make_server_world(user);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let met = std::sync::Arc::default();
+    let (tell, started) = mpsc::channel();
+    let (done, hear) = mpsc::channel();
+    let bot = Meeting { tell, hear, met: std::sync::Arc::clone(&met) };
+    state.seat_native_bot(user, "alice", Box::new(bot));
+    std::thread::scope(|s| {
+        s.spawn(|| state.step_once());
+        started.recv().unwrap();
+        let (pos, red) = (Pos::new(5, 5).unwrap(), overtick_types::Color::Red);
+        state.create_flag_direct(user, room, pos, "F", red, red).unwrap();
+        done.send(()).unwrap();
+    });
+    assert_eq!(met.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(state.with_world(|w| w.flags.len()), Some(1));
+}
+
+#[test]
 fn world_stands_still_until_its_start() {
     let alice = UserId(1);
     let (world, room, _) = make_server_world(alice);

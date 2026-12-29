@@ -726,7 +726,7 @@ async fn api_room_status(
 }
 
 async fn api_season12_scoreboard(State(state): State<ServerState>) -> Json<Value> {
-    let world = state.world_clone();
+    let world = state.world();
     let mut rows: Vec<(u64, String, String)> = world
         .season12_scores
         .iter()
@@ -964,7 +964,7 @@ async fn api_world_start_room(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let world = state.world_clone();
+    let world = state.world();
     let owned = world
         .rooms
         .values()
@@ -1095,7 +1095,7 @@ async fn api_market_orders(
     State(state): State<ServerState>,
     Query(q): Query<MarketQuery>,
 ) -> Json<Value> {
-    let world = state.world_clone();
+    let world = state.world();
     let tick_ms = state.last_tick_duration_ms();
     let list: Vec<Value> = world
         .orders
@@ -1219,7 +1219,7 @@ async fn api_set_memory_segment(
 }
 
 async fn api_market_orders_index(State(state): State<ServerState>) -> Json<Value> {
-    let world = state.world_clone();
+    let world = state.world();
     let mut counts: std::collections::BTreeMap<String, (u32, u32)> =
         std::collections::BTreeMap::new();
     for o in world.orders.values().filter(|o| o.active) {
@@ -1250,7 +1250,7 @@ async fn api_market_my_orders(
     let Some(uid) = extract_auth_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
-    let world = state.world_clone();
+    let world = state.world();
     let tick_ms = state.last_tick_duration_ms();
     let list: Vec<Value> = world
         .orders
@@ -1489,21 +1489,12 @@ fn handle_subscribe(
     if let Some(room_str) = channel.strip_prefix("room:")
         && let Some(room) = parse_channel_room(room_str)
     {
-        match state.subscribe_room_for_user(
-            client_id,
-            authed_user,
-            room,
-            channel.to_owned(),
-            tx.clone(),
-        ) {
-            Ok(snapshot) => {
-                tx.send(json!([channel, snapshot]).encode());
-            }
-            Err("subscribe limit reached") => {
-                let err_ch = format!("err@{channel}");
-                tx.send(json!([err_ch, "subscribe limit reached"]).encode());
-            }
-            Err(_) => {}
+        let send = |frame| tx.send(json!([channel, frame]).encode());
+        let opened =
+            state.open_room(client_id, authed_user, room, channel.to_owned(), tx.clone(), send);
+        if opened == Err("subscribe limit reached") {
+            let err_ch = format!("err@{channel}");
+            tx.send(json!([err_ch, "subscribe limit reached"]).encode());
         }
         return;
     }
