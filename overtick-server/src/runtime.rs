@@ -533,6 +533,7 @@ struct ServerInner {
     save_failing: AtomicBool,
     registration_open: AtomicBool,
     paused: AtomicBool,
+    next_seed: Mutex<Option<u64>>,
     tick_interval_us: AtomicU64,
     store: Option<Mutex<WorldStore>>,
 }
@@ -600,6 +601,7 @@ impl ServerState {
             inner: Arc::new(ServerInner {
                 registration_open: AtomicBool::new(!config.closed_registration),
                 paused: AtomicBool::new(false),
+                next_seed: Mutex::new(None),
                 tick_interval_us: AtomicU64::new(200_000),
                 config,
                 wasm_engine,
@@ -3647,6 +3649,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].1.segments[&1], "kept");
+    }
+
+    #[test]
+    fn a_new_world_is_not_overwritten_by_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("overtick-over-{}", std::process::id()));
+        let (db, history) = (dir.join("world.redb"), dir.join("history"));
+        std::fs::create_dir(&dir).unwrap();
+        let open = || {
+            let config = HistoryConfig { dir: history.clone(), keep_ticks: None };
+            let config = ServerConfig { history: Some(config), ..ServerConfig::default() };
+            ServerState::new(World::new(50), Some(WorldStore::open(&db).unwrap()), config).unwrap()
+        };
+        let state = open();
+        let (alice, _) = state.register_or_signin("alice").unwrap();
+        std::fs::remove_dir(&history).unwrap();
+        assert!(state.start_over(World::new(1)).is_err(), "no replays to set aside");
+        assert!(!dir.join("world-1.redb").exists());
+
+        let state = open();
+        assert_eq!(state.time(), 50);
+        state.start_over(World::new(1)).unwrap();
+        assert!(state.register_or_signin("late").is_err());
+        assert!(state.flush_snapshot().is_err());
+        let state = open();
+        assert_eq!((state.time(), state.find_user("alice")), (1, Some(alice)));
+        assert_eq!(state.find_user("late"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

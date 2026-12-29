@@ -2,6 +2,7 @@
 #![allow(clippy::expect_used)]
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -13,7 +14,7 @@ use std::{
 };
 
 use overtick_engine::{RoomState, World};
-use overtick_server::{ServerConfig, ServerState, WorldStore};
+use overtick_server::{JsModule, MemoryEdit, ServerConfig, ServerState, WorldStore};
 use overtick_types::{Terrain, UserId};
 
 const FRIEND: UserId = UserId(7);
@@ -38,6 +39,11 @@ fn saved_state(db: &Path, world: World) -> ServerState {
 }
 
 fn serve(test: &str) -> Server {
+    serve_with(test, |_| {}, &[])
+}
+
+/// The server works in its directory, so `flags` can name what is there.
+fn serve_with(test: &str, prepare: impl FnOnce(&ServerState), flags: &[&str]) -> Server {
     let dir = std::env::temp_dir().join(format!("overtick-{test}-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("a directory");
     let mut world = World::new(1);
@@ -47,6 +53,7 @@ fn serve(test: &str) -> Server {
     world.register_user(UserId(8), "");
     let state = saved_state(&dir.join("world.redb"), world);
     state.set_user_password(FRIEND, "secret").expect("a password");
+    prepare(&state);
     state.flush_snapshot().expect("a saved world");
     drop(state);
 
@@ -54,6 +61,8 @@ fn serve(test: &str) -> Server {
     let mut child = Command::new(env!("CARGO_BIN_EXE_overtick"))
         .args(["serve", "--tick-ms", "20", "--bind", &addr.to_string(), "--db"])
         .arg(dir.join("world.redb"))
+        .args(flags)
+        .current_dir(&dir)
         .stdout(Stdio::piped())
         .spawn()
         .expect("overtick serve starts");
@@ -220,6 +229,66 @@ fn the_world_is_managed_while_the_server_runs() {
     assert!(register("stranger").contains("registration is closed"));
     server.ok(&["registration", "open"]);
     assert!(register("guest").contains("\"token\""));
+}
+
+#[test]
+fn a_new_world_keeps_the_players_and_archives_the_old_one() {
+    let prepare = |state: &ServerState| {
+        let code = [("main".to_owned(), JsModule::Text("module.exports.loop = () => {}".into()))];
+        state.upload_user_js_bundle(FRIEND, &BTreeMap::from(code)).expect("code");
+        state.queue_memory_edit(FRIEND, MemoryEdit::Raw(b"{\"old\":1}".to_vec())).expect("memory");
+        state.set_user_segment(FRIEND, 3, Some("old".to_owned())).expect("a segment");
+        state.step_once();
+    };
+    let flags = ["--sector", "--history-dir", "history"];
+    let mut server = serve_with("admin-new-world", prepare, &flags);
+    let token = server.ok(&["token", "friend"]);
+    let has_rooms = |s: &Server| s.http("GET", "/api/game/world-size", "", "").contains(":20");
+    let memory = |s: &Server| {
+        let header = format!("X-Token: {token}\r\n");
+        s.http("GET", "/api/user/memory", &header, "")
+            + &s.http("GET", "/api/user/memory-segment?segment=3", &header, "")
+    };
+    assert!(!has_rooms(&server) && memory(&server).contains("old"));
+    let since = Instant::now();
+    while server.tick() < 60 {
+        assert!(since.elapsed() < Duration::from_secs(20), "the world stands still");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    for round in 1..=2 {
+        let replays = server.dir.join("history");
+        fs::create_dir_all(replays.join("0")).expect("a directory");
+        fs::write(replays.join("0/20.rooms"), round.to_string()).expect("a replay");
+        server.ok(&["pause"]);
+        let ended_at = server.tick();
+        server.ok(&["new-world", "--seed", "5"]);
+        let since = Instant::now();
+        while !server.admin(&["status"]).stdout.starts_with(b"tick 1: paused") {
+            assert!(since.elapsed() < Duration::from_secs(30), "no new world");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(has_rooms(&server) && !memory(&server).contains("old"));
+        assert!(server.signs_in(&token) && server.password_works());
+        assert!(server.ok(&["players"]).contains("friend: GCL 1, code js"));
+
+        let name = format!("world-{round}");
+        let old = saved_state(&server.dir.join(format!("{name}.redb")), World::new(1));
+        assert_eq!((old.time(), old.raw_memory(FRIEND).is_empty()), (ended_at, round == 2));
+        let replay = fs::read_to_string(replays.join(name).join("0/20.rooms"));
+        assert_eq!(replay.expect("an archived replay"), round.to_string());
+        assert!(!replays.join("0").exists());
+
+        server.ok(&["tick-ms", "1"]);
+        server.ok(&["resume"]);
+        while server.tick() < 60 {
+            assert!(since.elapsed() < Duration::from_secs(60), "the new world stands still");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let pid = server.child.id().to_string();
+    assert!(Command::new("kill").arg(&pid).status().expect("kill runs").success());
+    assert!(server.child.wait().expect("a child").success());
 }
 
 #[test]

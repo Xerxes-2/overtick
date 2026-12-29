@@ -104,8 +104,9 @@ them when it stops. With `--history-dir` it keeps them all: expect about 1 GB a
 day on a 4x4 map with 20 player rooms at a tick a second, or limit them with
 `--history-ticks`: a day is 86400 ticks at that speed. It stops writing them
 while less than 1 GiB of the disk is free, and says so in the log. Give each
-world its own directory; `backup` does not copy it. On NixOS use one under
-`/var/lib/overtick`, such as `settings.history-dir = "/var/lib/overtick/history"`.
+world its own directory, as `new-world` does; `backup` does not copy it. On
+NixOS use one under `/var/lib/overtick`, such as
+`settings.history-dir = "/var/lib/overtick/history"`.
 
 ### 4. Let your friends in
 
@@ -143,10 +144,27 @@ sudo overtick admin --db /var/lib/overtick/world.redb status
 | `tick-ms N` | Another speed |
 | `registration closed`, `registration open` | Whether anyone new can make an account |
 | `respawn NAME` | Takes everything a player has out of the world |
+| `new-world` | Ends this world and starts another; see below |
 | `backup FILE` | Copies the world to a new file |
 
 A pause, a speed and the registration setting last until the server restarts;
 the flags of `serve` decide what it starts with.
+
+**A new world.** `new-world` generates another map with the map flags the server
+runs with; `--seed N` picks one again. Accounts, tokens, badges, messages and
+code stay. Everything else starts afresh at tick 1: rooms, GCL, power, credits,
+Memory and segments. Players are disconnected for a few seconds and then have to
+place a spawn. For a common start, `pause` first and `resume` once everybody has.
+
+The old world goes to `world-1.redb` beside `world.redb`, the next to
+`world-2.redb`, and its replays to `world-1` in the `--history-dir`, where
+`--history-ticks` does not delete them. Both stay until you delete them. To look
+at an old world, serve it on another port, held still by a start far away:
+
+```bash
+overtick serve --db world-1.redb --history-dir history/world-1 \
+    --start-at 2999-01-01T00:00Z --bind 0.0.0.0:21026
+```
 
 **Tokens.** A player who uploads code from outside the game needs one. They must
 have signed in once and picked a name. Send it privately: it controls the

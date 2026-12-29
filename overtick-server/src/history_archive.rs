@@ -77,6 +77,28 @@ impl HistoryArchive {
     }
 }
 
+/// Moves every replay to `dir/name`, for the ticks to start again. A server can then have that as
+/// its directory.
+pub(crate) fn set_aside(dir: &Path, name: &str) -> io::Result<()> {
+    let to = dir.join(name);
+    fs::create_dir(&to)?;
+    move_all(dir, &to)
+}
+
+/// Undoes [`set_aside`], also one that failed midway.
+pub(crate) fn put_back(dir: &Path, name: &str) -> io::Result<()> {
+    let from = dir.join(name);
+    move_all(&from, dir)?;
+    fs::remove_dir(from)
+}
+
+fn move_all(from: &Path, to: &Path) -> io::Result<()> {
+    for (number, path) in numbered(from, None)? {
+        fs::rename(path, to.join(number.to_string()))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn load(dir: &Path, base: u32, room: RoomName) -> Option<Vec<u8>> {
     let bytes = fs::read(chunk_path(dir, base)).ok()?;
     let mut rest = bytes.as_slice();

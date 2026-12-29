@@ -8,7 +8,7 @@ mod scenario;
 use std::{
     collections::BTreeMap,
     fs,
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -274,7 +274,64 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
         Some(l) => l.world.clone(),
         None => generate_serve_world(&cfg),
     };
-    let room_count = world.rooms.len();
+    let mut state = ServerState::new(world, store, server_config(&cfg))?;
+    if let Some(l) = &loaded {
+        seed_loaded_players(&state, l)?;
+    }
+    seed_load_user(&state, &cfg)?;
+    print_banner(&cfg, &state);
+    let mut tick = Duration::from_millis(cfg.tick_ms);
+    loop {
+        let listener = listener.try_clone().map_err(ServerError::from)?;
+        run_world(&cfg, state.clone(), listener, tick)?;
+        let Some(seed) = state.next_seed() else {
+            return Ok(());
+        };
+        cfg.seed = seed;
+        tick = state.tick_interval();
+        state = start_over(&cfg, state)?;
+    }
+}
+
+fn run_world(
+    cfg: &ServeArgs,
+    state: ServerState,
+    listener: TcpListener,
+    tick: Duration,
+) -> Result<(), CliError> {
+    let rt = compio::runtime::Runtime::new().map_err(CliError::RuntimeInit)?;
+    rt.block_on(async {
+        if let Some(db) = &cfg.db_path {
+            match admin::listen(db).await {
+                Ok(listener) => {
+                    compio::runtime::spawn(admin::answer_all(listener, state.clone())).detach();
+                }
+                Err(e) => eprintln!("`overtick admin` will not work: {e}"),
+            }
+        }
+        overtick_server::serve(state, listener, tick).await
+    })?;
+    Ok(())
+}
+
+/// Whatever fails, the server goes on with the world that is in the database then.
+fn start_over(cfg: &ServeArgs, old: ServerState) -> Result<ServerState, CliError> {
+    match old.start_over(generate_serve_world(cfg)) {
+        Ok(archive) => {
+            eprintln!("a new world, --seed {}; the old one is {}", cfg.seed, archive.display());
+        }
+        Err(e) => eprintln!("THERE IS NO NEW WORLD, the old one goes on: {e}"),
+    }
+    let (paused, open) = (old.is_paused(), old.is_registration_open());
+    drop(old);
+    let store = cfg.db_path.as_deref().map(WorldStore::open).transpose()?;
+    let state = ServerState::new(World::new(1), store, server_config(cfg))?;
+    state.set_paused(paused);
+    state.set_registration_open(open);
+    Ok(state)
+}
+
+fn server_config(cfg: &ServeArgs) -> ServerConfig {
     let mut server_cfg = ServerConfig {
         enable_director: cfg.director,
         enable_season12: cfg.season12,
@@ -297,37 +354,27 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
     let memory = cfg.heap_mb as usize * 1024 * 1024;
     server_cfg.sandbox.max_memory_bytes = memory;
     server_cfg.v8_sandbox.max_heap_bytes = memory;
-    let steam = server_cfg.steam.is_some();
-    let state = ServerState::new(world, store, server_cfg)?;
-    if let Some(l) = &loaded {
-        seed_loaded_players(&state, l)?;
-    }
-    seed_load_user(&state, &cfg)?;
+    server_cfg
+}
+
+fn print_banner(cfg: &ServeArgs, state: &ServerState) {
     println!(
-        "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, season12={}, steam={steam})",
-        cfg.bind, cfg.tick_ms, room_count, cfg.director, cfg.season12
+        "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, season12={}, steam={})",
+        cfg.bind,
+        cfg.tick_ms,
+        state.with_world(|w| w.rooms.len()).unwrap_or(0),
+        cfg.director,
+        cfg.season12,
+        state.config().steam.is_some()
     );
     if !cfg.wasm_only && !cfg!(target_os = "linux") {
         eprintln!(
             "JavaScript bots are not locked in on this system: trust them, or use --wasm-only"
         );
     }
-    if let Some(start) = cfg.start_at.filter(|s| s.at > SystemTime::now()) {
+    if let Some(start) = cfg.start_at.as_ref().filter(|s| s.at > SystemTime::now()) {
         println!("the world stands still until {}", start.text);
     }
-    let rt = compio::runtime::Runtime::new().map_err(CliError::RuntimeInit)?;
-    rt.block_on(async {
-        if let Some(db) = &cfg.db_path {
-            match admin::listen(db).await {
-                Ok(listener) => {
-                    compio::runtime::spawn(admin::answer_all(listener, state.clone())).detach();
-                }
-                Err(e) => eprintln!("`overtick admin` will not work: {e}"),
-            }
-        }
-        overtick_server::serve(state, listener, Duration::from_millis(cfg.tick_ms)).await
-    })?;
-    Ok(())
 }
 
 #[cfg(unix)]

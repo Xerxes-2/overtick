@@ -4,7 +4,7 @@ use std::{
     fmt::Write as _,
     fs, io,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use clap::{Args, Subcommand, ValueEnum};
@@ -54,6 +54,12 @@ enum AdminCommand {
     },
     /// Let new players make an account or not, until a restart
     Registration { state: Registration },
+    /// Start a new world with the same players and code; the old one goes to a file beside `--db`
+    NewWorld {
+        /// The map, as `serve --seed` has it; without it a new one
+        #[arg(long)]
+        seed: Option<u64>,
+    },
     /// Save the world and copy it to a new FILE
     Backup { file: PathBuf },
 }
@@ -123,14 +129,31 @@ pub(crate) async fn answer_all(listener: AdminListener, state: ServerState) {
 
 async fn answer(mut stream: UnixStream, state: ServerState, dir: PathBuf) -> io::Result<()> {
     let mut request = receive(&mut stream).await?;
-    let reply: Reply = match simd_json::serde::from_slice(&mut request) {
+    let command = simd_json::serde::from_slice(&mut request);
+    let next_seed = match &command {
+        Ok(AdminCommand::NewWorld { seed }) => Some(seed.unwrap_or_else(any_seed)),
+        _ => None,
+    };
+    let reply: Reply = match command {
         // Off the network thread: commands wait for a running tick, and a backup for the disk.
-        Ok(command) => compio::runtime::spawn_blocking(move || execute(command, &state, &dir))
-            .await
-            .unwrap_or_else(|_| Err("the command crashed".to_owned())),
+        Ok(command) => {
+            let state = state.clone();
+            compio::runtime::spawn_blocking(move || execute(command, &state, &dir))
+                .await
+                .unwrap_or_else(|_| Err("the command crashed".to_owned()))
+        }
         Err(_) => Err("the server is of another version; restart it".to_owned()),
     };
-    send(&mut stream, &reply).await
+    send(&mut stream, &reply).await?;
+    // Last, since it ends the connections.
+    if let (Some(seed), true) = (next_seed, reply.is_ok()) {
+        state.end_world(seed);
+    }
+    Ok(())
+}
+
+fn any_seed() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 async fn receive(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
@@ -175,6 +198,12 @@ fn execute(command: AdminCommand, state: &ServerState, dir: &Path) -> Reply {
         AdminCommand::Registration { state: wanted } => {
             state.set_registration_open(matches!(wanted, Registration::Open));
             registration(state).to_owned()
+        }
+        AdminCommand::NewWorld { .. } => {
+            // With a disk that takes nothing, the server would stop instead.
+            state.flush_snapshot().map_err(|e| format!("this world cannot be saved: {e}"))?;
+            "a new world starts in a few seconds; the server's log says where the old one is"
+                .to_owned()
         }
         AdminCommand::Backup { .. } => {
             let copy = dir

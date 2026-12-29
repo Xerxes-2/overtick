@@ -85,7 +85,7 @@ pub(crate) struct NewAccount<'a> {
 
 pub(crate) struct WorldSave<'a> {
     pub world: &'a World,
-    /// `None` writes every room.
+    /// `None` writes every room, and forgets what memories and segments there were.
     pub dirty_rooms: Option<&'a BTreeSet<RoomName>>,
     pub memories: &'a BTreeMap<UserId, Vec<u8>>,
     pub segments: &'a BTreeMap<UserId, PersistedUserSegments>,
@@ -168,8 +168,9 @@ pub enum StorageError {
 /// auth tokens, and user Wasm / JS bot bundles.
 pub struct WorldStore {
     path: PathBuf,
-    /// `None` only after `reopen` failed.
+    /// `None` only after `reopen` failed or `close`.
     db: Option<Database>,
+    closed: bool,
 }
 
 impl fmt::Debug for WorldStore {
@@ -182,15 +183,24 @@ impl WorldStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref().to_owned();
         let db = Some(open_database(&path)?);
-        Ok(Self { path, db })
+        Ok(Self { path, db, closed: false })
     }
 
     /// After one I/O error `redb` refuses every later operation until the file is opened again.
     pub(crate) fn reopen(&mut self) -> Result<(), StorageError> {
         // Closes the old handle first: it holds the file lock.
         self.db = None;
+        if self.closed {
+            return Err(StorageError::Storage(redb::StorageError::DatabaseClosed));
+        }
         self.db = Some(open_database(&self.path)?);
         Ok(())
+    }
+
+    /// For good: whatever still holds this store cannot write to the file any more.
+    pub(crate) fn close(&mut self) {
+        self.db = None;
+        self.closed = true;
     }
 
     fn db(&self) -> Result<&Database, StorageError> {
@@ -216,13 +226,14 @@ impl WorldStore {
         tx.open_table(META_TABLE)?.insert(META_KEY, meta_bytes.as_slice())?;
         {
             let mut rtbl = tx.open_table(ROOMS_TABLE)?;
-            match save.dirty_rooms {
-                Some(dirty) => {
-                    for &gone in dirty.iter().filter(|r| !world.rooms.contains_key(r)) {
-                        rtbl.remove(pack_room_key(gone))?;
-                    }
+            if let Some(dirty) = save.dirty_rooms {
+                for &gone in dirty.iter().filter(|r| !world.rooms.contains_key(r)) {
+                    rtbl.remove(pack_room_key(gone))?;
                 }
-                None => rtbl.retain(|_, _| false)?,
+            } else {
+                rtbl.retain(|_, _| false)?;
+                tx.open_table(MEMORY_TABLE)?.retain(|_, _| false)?;
+                tx.open_table(SEGMENTS_TABLE)?.retain(|_, _| false)?;
             }
             for (key, bytes) in &rooms {
                 rtbl.insert(*key, bytes.as_slice())?;
@@ -487,6 +498,22 @@ impl WorldStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The accounts and their code stay.
+    pub(crate) fn replace_world(&self, world: &World) -> Result<(), StorageError> {
+        self.save_atomic(&WorldSave {
+            world,
+            dirty_rooms: None,
+            memories: &BTreeMap::new(),
+            segments: &BTreeMap::new(),
+            extras: None,
+            account: None,
+        })
     }
 
     /// Copies the file. Every write needs the `WorldStore`, so the caller holding it means none

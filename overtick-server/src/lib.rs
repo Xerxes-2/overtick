@@ -46,8 +46,9 @@ pub use crate::{
     steam::SteamConfig,
 };
 
-/// Runs the HTTP/SockJS server and background simulation tick thread until Ctrl-C or SIGTERM,
-/// keeping the single-threaded `compio` I/O loop unblocked during bot runs and snapshots.
+/// Runs the HTTP/SockJS server and background simulation tick thread until Ctrl-C, SIGTERM or
+/// [`ServerState::end_world`], keeping the single-threaded `compio` I/O loop unblocked during bot
+/// runs and snapshots.
 pub async fn serve(
     state: ServerState,
     listener: std::net::TcpListener,
@@ -67,6 +68,12 @@ pub async fn serve(
         run_ticks(&tick_state, &stop_flag);
     });
 
+    let world_ended = Arc::new(AtomicBool::new(false));
+    let ended = Arc::clone(&world_ended);
+    let ticks_ended = async move {
+        let _ = ticks_ended.await;
+        ended.store(true, Ordering::Relaxed);
+    };
     let served = serve_until_shutdown(listener, app, ticks_ended).await;
 
     stop.store(true, Ordering::Relaxed);
@@ -76,6 +83,10 @@ pub async fn serve(
     state.settle_memory_edits();
     let saved = state.flush_snapshot();
     state.finish_room_history();
+    // A signal came first: the process has to stop, not go on with another world.
+    if !world_ended.load(Ordering::Relaxed) {
+        state.keep_world();
+    }
     served?;
     if ticks_stopped {
         if let Err(e) = saved {
@@ -87,12 +98,12 @@ pub async fn serve(
     Ok(())
 }
 
-/// Ends early only when the state is broken: a supervisor can then restart the server.
+/// Ends early when the state is broken, for a supervisor to restart the server, or the world over.
 fn run_ticks(state: &ServerState, stop: &AtomicBool) {
     // Sleeping no longer than this lets a new interval, a pause or a stop take effect soon.
     const MAX_SLEEP: Duration = Duration::from_millis(250);
     let mut last = Instant::now();
-    while !stop.load(Ordering::Relaxed) && !state.is_broken() {
+    while !stop.load(Ordering::Relaxed) && !state.is_broken() && state.next_seed().is_none() {
         if let Some(wait) = state.frozen_for() {
             std::thread::sleep(wait);
             state.refresh_frozen();
