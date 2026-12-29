@@ -9,6 +9,9 @@ What a bot or a server owner has to change, newest first.
 - Players make and remove their own tokens in the official client. To get there, and to the rank
   pages, they enter `overtick` in the console of a room; the server answers it, not the bot.
   Tokens you gave out before this version are among the "Other sign-ins" there, and end with them.
+- With ticks shorter than 200 ms, the game gets 5 frames a second instead of one per tick, which it
+  could not keep up with, and the console output of the ticks between with the next one. Tools on
+  `/socket/websocket`, such as `overtick-blackbox`, still get every tick.
 
 ## 0.2.13 — 2026-12-30
 

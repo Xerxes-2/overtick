@@ -112,6 +112,7 @@ ordering:
 | Auth tokens page | MMO only; tokens can be limited to some endpoints | Full access only; lists the game's own sign-ins too, as one entry | `overtick-server/src/http_tokens.rs` |
 | Console command `overtick` | Runs in the bot | Answered by the server, with links to the client's pages that it hides on private servers | `overtick-server/src/http.rs` |
 | Room/map subscriptions | Require auth; limit per user; over-limit rooms chosen by shuffle each tick | Work without auth; limit per connection; oldest subscriptions keep streaming, later ones get `err@` until resumed | `overtick-server/src/hub.rs` |
+| Update throttle | Frames at most every 200 ms, console output at once | The same for SockJS, as the game connects, with the console output of the ticks between held for the next frame; a plain WebSocket at `/socket/websocket` gets every tick | `overtick-server/src/runtime/hubs.rs` |
 | Diff nested removals | Removed key dropped | Sent as `null` (our serializer omits zero subkeys official keeps, so dropping would leave stale client values) | `overtick-server/src/diff.rs` |
 | Leaderboards | Private backend answers with empty lists; the MMO ranks what a month added | Rank the GCL and GPL points of the whole world, its one season, though the client's page says monthly | `overtick-server/src/leaderboard.rs` |
 | `create-construction` | Returns site `_id` | `{ok:1}`; the site is created at the next tick | `overtick-server/src/http.rs` |

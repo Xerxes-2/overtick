@@ -1,5 +1,6 @@
 mod admin;
 mod code_queue;
+mod hubs;
 mod js_rests;
 mod segments;
 mod shared_world;
@@ -18,6 +19,8 @@ use std::{
 pub use admin::PlayerSummary;
 use code_queue::CodeQueues;
 pub use code_queue::CodeTurn;
+pub(crate) use hubs::FRAME_INTERVAL;
+use hubs::Hubs;
 use js_rests::JsRests;
 use overtick_engine::{
     ChainedMod, DirectorConfig, GlobalValidationCtx, IntentSink, RuleMod, Season12Mod,
@@ -270,6 +273,7 @@ struct UserTickLogs {
     errors: Vec<String>,
 }
 
+type CpuByUser = BTreeMap<UserId, (Option<f64>, usize)>;
 type RoomIntentsMap = BTreeMap<RoomName, Vec<(UserId, Intent)>>;
 type GlobalIntentsVec = Vec<(UserId, GlobalIntent)>;
 
@@ -278,7 +282,7 @@ struct BotTickBatch {
     room_intents: RoomIntentsMap,
     global_intents: GlobalIntentsVec,
     logs_by_user: BTreeMap<UserId, UserTickLogs>,
-    cpu_by_user: BTreeMap<UserId, (Option<f64>, usize)>,
+    cpu_by_user: CpuByUser,
     bucket_by_user: BTreeMap<UserId, f64>,
     visuals: BTreeMap<UserId, BTreeMap<String, String>>,
     map_visuals: BTreeMap<UserId, String>,
@@ -521,7 +525,7 @@ struct ServerInner {
     next_message_seq: AtomicU64,
     extras_dirty: AtomicBool,
     room_history: RoomHistory,
-    hub: Mutex<SubscriptionHub>,
+    hubs: Hubs,
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_console: Mutex<BTreeMap<UserId, Vec<String>>>,
     js_rests: Mutex<JsRests>,
@@ -639,7 +643,7 @@ impl ServerState {
                 next_message_seq: AtomicU64::new(extras.next_message_seq.max(1)),
                 extras_dirty: AtomicBool::new(false),
                 room_history,
-                hub: Mutex::new(SubscriptionHub::default()),
+                hubs: Hubs::default(),
                 recent_logs: Mutex::new(BTreeMap::new()),
                 pending_console: Mutex::new(BTreeMap::new()),
                 js_rests: Mutex::default(),
@@ -698,7 +702,6 @@ impl ServerState {
         snapshot: World,
         visuals: BTreeMap<UserId, BTreeMap<String, String>>,
     ) {
-        let time = snapshot.time;
         if let Ok(mut world) = self.inner.world.change() {
             let mut touched: BTreeSet<RoomName> = world.rooms.keys().copied().collect();
             touched.extend(snapshot.rooms.keys().copied());
@@ -712,7 +715,9 @@ impl ServerState {
         {
             *rv = visuals;
         }
-        self.publish_observed_room_diffs(time);
+        for hub in [&self.inner.hubs.tools, &self.inner.hubs.game] {
+            self.publish_observed_room_diffs(hub);
+        }
     }
 
     pub fn seat_native_bot(
@@ -901,7 +906,7 @@ impl ServerState {
         if let Some(h) = hash {
             let _ = payload.insert("hash", h);
         }
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        for mut hub in self.inner.hubs.each() {
             hub.publish_code(user, &payload);
         }
     }
@@ -1051,7 +1056,7 @@ impl ServerState {
             branches.active_branch = branch.to_owned();
         }
         self.commit_branches(user, branches, (!sim).then_some(&modules))?;
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        for mut hub in self.inner.hubs.each() {
             hub.publish_active_branch(user, branch, if sim { "activeSim" } else { "activeWorld" });
         }
         Ok(())
@@ -1357,8 +1362,8 @@ impl ServerState {
             ("rank/power", "power ranks"),
         ];
         let links = links.map(|(page, name)| format!("<a href='#!/{page}'>{name}</a>")).join(" | ");
-        if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.publish_console(user, &[], &[links], &[]);
+        for mut hub in self.inner.hubs.each() {
+            hub.publish_console(user, &[], std::slice::from_ref(&links), &[]);
         }
     }
 
@@ -1444,13 +1449,13 @@ impl ServerState {
     }
 
     pub fn set_client_user(&self, client_id: u64, user: Option<UserId>) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.set_client_user(client_id, user);
         }
     }
 
     pub fn clear_client_user_subs(&self, client_id: u64) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_user_channels(client_id);
         }
     }
@@ -1756,11 +1761,17 @@ impl ServerState {
 
     #[must_use]
     pub fn tracked_diff_rooms(&self) -> usize {
-        self.inner.hub.lock().map_or(0, |h| h.sent.tracked_rooms())
+        self.inner.hubs.each().map(|hub| hub.sent.tracked_rooms()).sum()
     }
 
     pub fn alloc_client_id(&self) -> u64 {
-        self.inner.hub.lock().map_or(0, |mut h| h.alloc_client_id())
+        self.alloc_socket_id(false)
+    }
+
+    /// Of all clients, only the game speaks SockJS.
+    pub(crate) fn alloc_socket_id(&self, sockjs: bool) -> u64 {
+        let hub = if sockjs { &self.inner.hubs.game } else { &self.inner.hubs.tools };
+        hub.lock().map_or(0, |mut h| h.alloc_client_id())
     }
 
     pub fn subscribe_room(&self, client_id: u64, room: RoomName, tx: ClientTx) -> Option<Value> {
@@ -1801,19 +1812,27 @@ impl ServerState {
         if self.with_world(|w| w.rooms.contains_key(&room)) != Some(true) {
             return Err("room not found");
         }
-        let mut hub = self.inner.hub.lock().map_err(|_| "server unavailable")?;
+        let mut hub = self.inner.hubs.of(client_id).lock().map_err(|_| "server unavailable")?;
+        let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
+        let world = self.inner.world.hold().map_err(|_| "server unavailable")?;
+        // The next diff is for all who watch, so they have to start from the same state.
+        let has_objects = |d: &Value| d.get_object("objects").is_some_and(|o| !o.is_empty());
+        if hub.is_watched(room)
+            && let Some(delta) = hub.sent.room_diff(&world, room, &badges).filter(has_objects)
+        {
+            self.publish_room_diff(&mut hub, &world, room, Some(&delta), &badges);
+        }
         if !hub.subscribe_room(client_id, authed_user, room, channel, tx) {
             return Err("subscribe limit reached");
         }
-        let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
         hub.sent
-            .first_room_frame(&self.world(), client_id, authed_user, room, &badges)
+            .first_room_frame(&world, client_id, authed_user, room, &badges)
             .map(first)
             .ok_or("room not found")
     }
 
     pub fn unsubscribe_room(&self, client_id: u64, room: RoomName) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_room(client_id, room);
         }
     }
@@ -1864,7 +1883,7 @@ impl ServerState {
         channel: String,
         tx: ClientTx,
     ) -> Option<Value> {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_map2(client_id, room, channel, tx);
         }
         let world = self.inner.world.now().ok()?;
@@ -1873,19 +1892,19 @@ impl ServerState {
     }
 
     pub fn unsubscribe_map2(&self, client_id: u64, room: RoomName) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_map2(client_id, room);
         }
     }
 
     pub fn subscribe_console(&self, client_id: u64, user: UserId, tx: ClientTx) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_console(client_id, user, tx);
         }
     }
 
     pub fn unsubscribe_console(&self, client_id: u64, user: UserId) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_console(client_id, user);
         }
     }
@@ -1897,55 +1916,55 @@ impl ServerState {
             let channel = format!("user:{}/cpu", crate::diff::format_user_id(user));
             tx.send(simd_json::json!([channel, { "cpu": 0, "memory": mem_len }]).encode());
         }
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_cpu(client_id, user, tx);
         }
     }
 
     pub fn unsubscribe_cpu(&self, client_id: u64, user: UserId) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_cpu(client_id, user);
         }
     }
 
     pub fn subscribe_code(&self, client_id: u64, user: UserId, tx: ClientTx) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_code(client_id, user, tx);
         }
     }
 
     pub fn unsubscribe_code(&self, client_id: u64, user: UserId) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_code(client_id, user);
         }
     }
 
     pub fn subscribe_branch(&self, client_id: u64, user: UserId, tx: ClientTx) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_branch(client_id, user, tx);
         }
     }
 
     pub fn unsubscribe_branch(&self, client_id: u64, user: UserId) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_branch(client_id, user);
         }
     }
 
     pub fn subscribe_new_message(&self, client_id: u64, user: UserId, tx: ClientTx) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_new_message(client_id, user, tx);
         }
     }
 
     pub fn unsubscribe_new_message(&self, client_id: u64, user: UserId) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_new_message(client_id, user);
         }
     }
 
     pub fn subscribe_money(&self, client_id: u64, user: UserId, tx: ClientTx) -> f64 {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_money(client_id, user, tx);
         }
         self.with_world(|w| w.users.get(&user).map_or(0.0, |u| (u.credits_milli as f64) / 1000.0))
@@ -1953,7 +1972,7 @@ impl ServerState {
     }
 
     pub fn unsubscribe_money(&self, client_id: u64, user: UserId) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_money(client_id, user);
         }
     }
@@ -1965,14 +1984,15 @@ impl ServerState {
         channel: String,
         tx: ClientTx,
     ) -> Option<String> {
-        let mut hub = self.inner.hub.lock().ok()?;
+        let mut hub = self.inner.hubs.of(client_id).lock().ok()?;
         hub.subscribe_map_visual(client_id, user, channel, tx);
-        let cur = self.inner.map_visuals.read().ok()?.get(&user).cloned()?;
+        // An empty one is left to the next frame, as others may still be shown the last.
+        let cur = self.inner.map_visuals.read().ok()?.get(&user).filter(|v| !v.is_empty())?.clone();
         hub.sent.map_visual_update(user, &cur).then_some(cur)
     }
 
     pub fn unsubscribe_map_visual(&self, client_id: u64, user: UserId) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_map_visual(client_id, user);
         }
     }
@@ -1985,19 +2005,19 @@ impl ServerState {
         channel: String,
         tx: ClientTx,
     ) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_memory(client_id, user, path, channel, tx);
         }
     }
 
     pub fn subscribe_resources(&self, client_id: u64, user: UserId, tx: ClientTx) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_resources(client_id, user, tx);
         }
     }
 
     pub fn unsubscribe_resources(&self, client_id: u64, user: UserId) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_resources(client_id, user);
         }
     }
@@ -2009,25 +2029,25 @@ impl ServerState {
         respondent: UserId,
         tx: ClientTx,
     ) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_respondent(client_id, user, respondent, tx);
         }
     }
 
     pub fn unsubscribe_respondent(&self, client_id: u64, user: UserId, respondent: UserId) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_respondent(client_id, user, respondent);
         }
     }
 
     pub fn unsubscribe_memory(&self, client_id: u64, user: UserId, channel: &str) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.unsubscribe_memory(client_id, user, channel);
         }
     }
 
     pub fn disconnect_client(&self, client_id: u64) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.remove_client(client_id);
         }
     }
@@ -2169,12 +2189,9 @@ impl ServerState {
             *mvis = batch.map_visuals;
         }
         self.publish_logs(batch.logs_by_user);
-        self.publish_cpu_stats(batch.cpu_by_user);
-        self.publish_observed_money();
-        self.publish_observed_resources();
-        self.publish_observed_memories();
-        self.publish_observed_room_diffs(new_time);
-        self.publish_observed_map_visuals();
+        self.inner.hubs.publish_cpu(batch.cpu_by_user);
+        self.publish_state(&self.inner.hubs.tools);
+        self.catch_up_the_game();
 
         let interval = self.inner.config.snapshot_interval;
         if interval > 0 && new_time.is_multiple_of(interval) {
@@ -2191,7 +2208,8 @@ impl ServerState {
     pub(crate) fn refresh_frozen(&self) {
         let time = self.time();
         self.settle_memory_edits();
-        self.publish_observed_room_diffs(time);
+        self.publish_observed_room_diffs(&self.inner.hubs.tools);
+        self.publish_to_game();
         if self.has_unsaved_changes() {
             self.save_periodically(time);
         }
@@ -2206,7 +2224,7 @@ impl ServerState {
             || inner.segments.is_poisoned()
             || inner.user_branches.is_poisoned()
             || inner.accounts.is_poisoned()
-            || inner.hub.is_poisoned()
+            || inner.hubs.is_poisoned()
             || inner.tokens.is_poisoned()
             || inner.store.as_ref().is_some_and(Mutex::is_poisoned)
     }
@@ -2610,7 +2628,7 @@ impl ServerState {
             drop_oldest_messages(&mut list, sender);
         }
         self.mark_unsaved();
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        for mut hub in self.inner.hubs.each() {
             let incoming = simd_json::json!({ "message": msg.client_json(recipient) });
             let outgoing = simd_json::json!({ "message": msg.client_json(sender) });
             hub.publish_respondent_message(sender, recipient, &outgoing);
@@ -2667,7 +2685,7 @@ impl ServerState {
         let Some(sender) = sender else {
             return false;
         };
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        for mut hub in self.inner.hubs.each() {
             let read = simd_json::json!({ "message": { "_id": id, "unread": false } });
             hub.publish_respondent_message(user, sender, &read);
             hub.publish_respondent_message(sender, user, &read);
@@ -2687,27 +2705,27 @@ impl ServerState {
         }))
     }
 
-    fn publish_observed_memories(&self) {
-        let users = self.inner.hub.lock().map_or_default(|h| h.observed_memory_users());
+    fn publish_observed_memories(&self, hub: &Mutex<SubscriptionHub>) {
+        let users = hub.lock().map_or_default(|h| h.observed_memory_users());
         for uid in users {
             let raw = self.raw_memory(uid);
             if !raw.is_empty()
-                && let Ok(mut hub) = self.inner.hub.lock()
+                && let Ok(mut hub) = hub.lock()
             {
                 hub.publish_memory(uid, &raw);
             }
         }
     }
 
-    fn publish_observed_resources(&self) {
-        let users = self.inner.hub.lock().map_or_default(|h| h.observed_resource_users());
+    fn publish_observed_resources(&self, hub: &Mutex<SubscriptionHub>) {
+        let users = hub.lock().map_or_default(|h| h.observed_resource_users());
         if users.is_empty() {
             return;
         }
         let Ok(world) = self.inner.world.now() else {
             return;
         };
-        let Ok(mut hub) = self.inner.hub.lock() else {
+        let Ok(mut hub) = hub.lock() else {
             return;
         };
         for uid in users {
@@ -2723,12 +2741,24 @@ impl ServerState {
         }
     }
 
-    fn publish_cpu_stats(&self, cpu_by_user: BTreeMap<UserId, (Option<f64>, usize)>) {
-        if let Ok(mut hub) = self.inner.hub.lock() {
-            for (user, (cpu, memory)) in cpu_by_user {
-                hub.publish_cpu(user, cpu, memory);
-            }
+    fn publish_state(&self, hub: &Mutex<SubscriptionHub>) {
+        self.publish_observed_money(hub);
+        self.publish_observed_resources(hub);
+        self.publish_observed_memories(hub);
+        self.publish_observed_room_diffs(hub);
+        self.publish_observed_map_visuals(hub);
+    }
+
+    /// Between ticks too: the next one may take long.
+    pub(crate) fn catch_up_the_game(&self) {
+        if self.inner.hubs.game_is_due(Instant::now()) {
+            self.publish_to_game();
         }
+    }
+
+    pub(crate) fn publish_to_game(&self) {
+        self.inner.hubs.release_held(Instant::now());
+        self.publish_state(&self.inner.hubs.game);
     }
 
     fn merged_visual_for(&self, user: UserId, room: RoomName) -> String {
@@ -2752,8 +2782,8 @@ impl ServerState {
         parts.join("\n")
     }
 
-    fn publish_observed_map_visuals(&self) {
-        let Ok(mut hub) = self.inner.hub.lock() else {
+    fn publish_observed_map_visuals(&self, hub: &Mutex<SubscriptionHub>) {
+        let Ok(mut hub) = hub.lock() else {
             return;
         };
         let Ok(visuals) = self.inner.map_visuals.read() else {
@@ -2781,25 +2811,23 @@ impl ServerState {
                     entry.drain(..drain);
                 }
             }
-            if let Ok(mut hub) = self.inner.hub.lock() {
-                hub.publish_console(user, &batch.logs, &batch.results, &batch.errors);
-            }
+            self.inner.hubs.publish_logs(user, batch);
         }
     }
 
-    fn publish_observed_money(&self) {
+    fn publish_observed_money(&self, hub: &Mutex<SubscriptionHub>) {
         let Ok(world) = self.inner.world.now() else {
             return;
         };
-        if let Ok(mut hub) = self.inner.hub.lock() {
+        if let Ok(mut hub) = hub.lock() {
             for (&uid, u) in &world.users {
                 hub.publish_money(uid, (u.credits_milli as f64) / 1000.0);
             }
         }
     }
 
-    fn publish_observed_room_diffs(&self, time: u32) {
-        let (observed, observed_map2) = self.inner.hub.lock().map_or_else(
+    fn publish_observed_room_diffs(&self, hub: &Mutex<SubscriptionHub>) {
+        let (observed, observed_map2) = hub.lock().map_or_else(
             |_| (Vec::new(), Vec::new()),
             |mut h| {
                 h.enforce_room_limits();
@@ -2811,42 +2839,47 @@ impl ServerState {
         }
         let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
         for room_name in observed {
-            self.publish_room_diff(room_name, time, &badges);
+            if let Ok(mut hub) = hub.lock()
+                // Held until the frame is out: it must not undo a change the player was told is made.
+                && let Ok(world) = self.inner.world.hold()
+            {
+                let delta = hub.sent.room_diff(&world, room_name, &badges);
+                self.publish_room_diff(&mut hub, &world, room_name, delta.as_ref(), &badges);
+            }
         }
         let world = self.world();
         for room_name in observed_map2 {
             if let Some(room) = world.rooms.get(&room_name)
-                && let Ok(mut hub) = self.inner.hub.lock()
+                && let Ok(mut hub) = hub.lock()
             {
                 hub.publish_map2(room_name, &serialize_room_map2(room));
             }
         }
     }
 
-    fn publish_room_diff(&self, room_name: RoomName, time: u32, badges: &BTreeMap<UserId, Value>) {
-        let Ok(mut hub) = self.inner.hub.lock() else {
-            return;
-        };
-        // Held until the frame is out: it must not undo a change the player was told is made.
-        let Ok(world) = self.inner.world.hold() else {
-            return;
-        };
-        let delta = hub.sent.room_diff(&world, room_name, badges);
+    fn publish_room_diff(
+        &self,
+        hub: &mut SubscriptionHub,
+        world: &World,
+        room_name: RoomName,
+        delta: Option<&Value>,
+        badges: &BTreeMap<UserId, Value>,
+    ) {
         hub.publish_room_with_overlays(
             room_name,
-            delta.as_ref(),
-            time,
+            delta,
+            world.time,
             |sent, client, user| UserRoomOverlay {
                 visual: sent.room_visual_update(
                     client,
                     room_name,
                     self.merged_visual_for(user, room_name),
                 ),
-                flags: Some(serialize_room_flags_for_user(&world, room_name, Some(user)))
+                flags: Some(serialize_room_flags_for_user(world, room_name, Some(user)))
                     .filter(|f| !f.is_empty()),
-                private_says: sent.private_says_update(&world, client, user, room_name),
+                private_says: sent.private_says_update(world, client, user, room_name),
             },
-            |sent, client, user| sent.first_room_frame(&world, client, user, room_name, badges),
+            |sent, client, user| sent.first_room_frame(world, client, user, room_name, badges),
         );
     }
 }
@@ -3741,8 +3774,70 @@ mod tests {
         let (world, [room, _]) = world_of_two_rooms();
         let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
         let (tx, _rx) = crate::hub::client_channel();
-        let may_publish = |_| state.inner.hub.try_lock().is_ok();
+        let may_publish = |_| state.inner.hubs.tools.try_lock().is_ok();
         assert_eq!(state.open_room(1, None, room, "room:W0N0".into(), tx, may_publish), Ok(false));
+    }
+
+    fn frames_of(rx: &mut crate::hub::ClientRx) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv()).collect()
+    }
+
+    /// Of a room and `user`'s console; `sockjs` as the game connects.
+    fn watch(
+        state: &ServerState,
+        user: UserId,
+        room: RoomName,
+        sockjs: bool,
+    ) -> crate::hub::ClientRx {
+        let (tx, rx) = crate::hub::client_channel();
+        let id = state.alloc_socket_id(sockjs);
+        let channel = format!("room:{room}");
+        state.subscribe_room_for_user(id, Some(user), room, channel, tx.clone()).unwrap();
+        state.subscribe_console(id, user, tx);
+        rx
+    }
+
+    fn shows(frames: &[String], time: u32) -> bool {
+        frames.iter().any(|f| f.contains(&format!("\"gameTime\":{time}")))
+    }
+
+    #[test]
+    fn the_game_gets_fewer_frames_but_all_logs_and_the_last_state() {
+        let user = UserId(1);
+        let (mut world, [room, _]) = world_of_two_rooms();
+        world.register_user(user, "alice");
+        let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+        let [mut tool, mut game] = [false, true].map(|sockjs| watch(&state, user, room, sockjs));
+        let mut last = 0;
+        for i in 0..50 {
+            let logs = UserTickLogs { logs: vec![format!("line {i}")], ..UserTickLogs::default() };
+            state.publish_logs([(user, logs)].into());
+            last = state.step_once();
+        }
+        // No more ticks end, as when the next one takes long.
+        thread::sleep(FRAME_INTERVAL);
+        state.catch_up_the_game();
+        let [tool, game] = [frames_of(&mut tool), frames_of(&mut game)];
+        let rooms = |frames: &[String]| frames.iter().filter(|f| f.starts_with("[\"room:")).count();
+        assert!(rooms(&tool) >= 50 && rooms(&game) < 50, "{} {}", rooms(&tool), rooms(&game));
+        assert!(shows(&game, last), "{game:?}");
+        for frames in [tool.concat(), game.concat()] {
+            assert!((0..50).all(|i| frames.contains(&format!("\"line {i}\""))), "{frames}");
+        }
+    }
+
+    #[test]
+    fn who_watches_a_room_already_catches_up_when_another_opens_it() {
+        let user = UserId(1);
+        let (mut world, [room, _]) = world_of_two_rooms();
+        world.register_user(user, "alice");
+        let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+        let mut early = watch(&state, user, room, true);
+        state.publish_to_game();
+        let skipped = state.step_once();
+        assert!(!shows(&frames_of(&mut early), skipped));
+        let _late = watch(&state, user, room, true);
+        assert!(shows(&frames_of(&mut early), skipped));
     }
 
     #[test]

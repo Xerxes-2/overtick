@@ -114,6 +114,7 @@ fn run_ticks(state: &ServerState, stop: &AtomicBool) {
         let interval = state.tick_interval();
         let left = interval.saturating_sub(last.elapsed());
         if !left.is_zero() {
+            state.catch_up_the_game();
             std::thread::sleep(left.min(MAX_SLEEP));
             continue;
         }
@@ -122,6 +123,7 @@ fn run_ticks(state: &ServerState, stop: &AtomicBool) {
         last += interval;
         last = Instant::now().checked_sub(interval).map_or(last, |i| i.max(last));
     }
+    state.publish_to_game();
 }
 
 /// Runs the HTTP/SockJS server without an internal tick loop (driven externally via

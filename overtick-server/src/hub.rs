@@ -18,6 +18,8 @@ use crate::{diff::format_user_id, sent_frames::SentFrames};
 /// A client that leaves more than this unread is dropped.
 const MAX_UNREAD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MEMORY_SUBS_PER_CLIENT: usize = 100;
+/// The ids of game clients start here, so that an id tells which hub has the client.
+pub(crate) const FIRST_GAME_CLIENT: u64 = 1 << 63;
 
 /// The frames on their way to one client.
 #[must_use]
@@ -115,6 +117,10 @@ pub struct SubscriptionHub {
 }
 
 impl SubscriptionHub {
+    pub(crate) fn for_the_game() -> Self {
+        Self { next_id: FIRST_GAME_CLIENT, ..Self::default() }
+    }
+
     pub fn alloc_client_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -345,6 +351,10 @@ impl SubscriptionHub {
         self.sent.keep_map_visuals(|user| self.map_visual_subs.contains_key(user));
     }
 
+    pub(crate) fn is_watched(&self, room: RoomName) -> bool {
+        self.room_subs.contains_key(&room)
+    }
+
     #[must_use]
     pub fn observed_rooms(&self) -> Vec<RoomName> {
         self.room_subs.keys().copied().collect()
@@ -472,7 +482,8 @@ impl SubscriptionHub {
         results: &[String],
         errors: &[String],
     ) {
-        if logs.is_empty() && results.is_empty() && errors.is_empty() {
+        let is_silent = logs.is_empty() && results.is_empty() && errors.is_empty();
+        if is_silent || !self.console_subs.contains_key(&user) {
             return;
         }
         let mut payload =
@@ -483,6 +494,12 @@ impl SubscriptionHub {
         let channel = format!("user:{}/console", format_user_id(user));
         let msg = json!([channel, payload]).encode();
         broadcast_user_sub(&mut self.console_subs, user, &msg);
+    }
+
+    pub(crate) fn publish_cpu_of_all(&mut self, users: &BTreeMap<UserId, (Option<f64>, usize)>) {
+        for (&user, &(cpu, memory)) in users {
+            self.publish_cpu(user, cpu, memory);
+        }
     }
 
     /// `cpu == None` reports official `cpu: 'error'` (CPU limit reached).

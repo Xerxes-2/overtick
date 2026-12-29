@@ -26,7 +26,7 @@ use crate::{
     http_game::{blocking, code_change, respond, respond_blocking},
     http_tokens::mount_token_routes,
     hub::{ClientTx, client_channel},
-    runtime::{CodeTurn, MemoryEdit, ServerError, ServerState},
+    runtime::{CodeTurn, FRAME_INTERVAL, MemoryEdit, ServerError, ServerState},
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -204,7 +204,7 @@ async fn api_version(State(state): State<ServerState>) -> Json<Value> {
             "welcomeText": state.config().welcome_text,
             "customObjectTypes": {},
             "historyChunkSize": crate::history::HISTORY_CHUNK_SIZE,
-            "socketUpdateThrottle": 200,
+            "socketUpdateThrottle": FRAME_INTERVAL.as_millis() as u64,
             "shards": ["shard0"],
         }
     }))
@@ -1326,7 +1326,7 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
     if send_ws_handshake(&mut socket, sockjs).await.is_err() {
         return;
     }
-    let client_id = state.alloc_client_id();
+    let client_id = state.alloc_socket_id(sockjs);
     let (tx, mut rx) = client_channel();
     let mut conn = WsConnState::default();
 
