@@ -45,6 +45,6 @@ pub use validate::{
     validate_visible_intent, validation_ctx_for_world,
 };
 pub use worldgen::{
-    RoomKind, SectorConfig, classify_room, generate_sector_world, is_highway_corridor,
-    is_highway_crossroads,
+    RoomKind, SectorConfig, add_highway_lairs, classify_room, generate_sector_world,
+    is_highway_corridor, is_highway_crossroads,
 };

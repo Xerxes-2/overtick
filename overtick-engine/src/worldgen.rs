@@ -1,17 +1,21 @@
 mod terrain;
 
+use std::collections::BTreeSet;
+
 use overtick_types::{
     Direction, Mineral, ObjId, Pos, ResourceType, RoomName, Source, Store, Structure,
-    StructureData, Terrain, TileTerrain,
+    StructureData, StructureType, Terrain, TileTerrain,
     constants::{
         EXTRACTOR_HITS, MINERAL_DENSITY, MINERAL_DENSITY_PROBABILITY,
-        SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY, TERMINAL_NODE_HITS,
+        SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY,
+        TERMINAL_NODE_BLOCKER_CLEARANCE, TERMINAL_NODE_HITS,
     },
 };
 use rayon::prelude::*;
 
 use self::terrain::{Exits, highway_terrain, natural_terrain, plan_exits};
 use crate::{
+    director::room_object_positions,
     processor::terminal_nodes::find_terminal_node_position,
     state::{RoomIdGen, RoomState, World},
 };
@@ -225,9 +229,42 @@ fn populate_highway(
     } else if cfg.enable_highway_lairs
         && let Some(pos) = pick(&wall_faces(&room.terrain), rng)
     {
-        let data = StructureData::KeeperLair { next_spawn_time: None };
-        room.structures.push(natural_structure(id_gen.alloc(), pos, data));
+        room.structures.push(keeper_lair(id_gen.alloc(), pos));
     }
+}
+
+fn keeper_lair(id: ObjId, pos: Pos) -> Structure {
+    natural_structure(id, pos, StructureData::KeeperLair { next_spawn_time: None })
+}
+
+/// Gives the highways of a world made without `enable_highway_lairs` theirs, and returns the
+/// rooms that got one.
+pub fn add_highway_lairs(world: &mut World) -> BTreeSet<RoomName> {
+    let spots: Vec<(RoomName, Pos)> = world
+        .rooms
+        .values()
+        // Small worlds have homes of players at the coordinates of highways.
+        .filter(|r| is_highway_corridor(r.name) && r.controller().is_none())
+        .filter(|r| r.structures.iter().all(|s| s.structure_type() != StructureType::KeeperLair))
+        .filter_map(|room| {
+            let faces = wall_faces(&room.terrain);
+            let clear =
+                |face: &Pos, by| room_object_positions(room).all(|o| o.range_to(*face) >= by);
+            let free = [TERMINAL_NODE_BLOCKER_CLEARANCE, 1]
+                .map(|by| faces.iter().copied().filter(|f| clear(f, by)).collect::<Vec<_>>())
+                .into_iter()
+                .find(|free| !free.is_empty())?;
+            Some((room.name, pick(&free, &mut SplitMix64::new(room_seed(0, room.name)))?))
+        })
+        .collect();
+    for &(name, pos) in &spots {
+        let id = world.alloc_global_id(world.time);
+        if let Some(room) = world.rooms.get_mut(&name) {
+            room.structures.push(keeper_lair(id, pos));
+            world.active_rooms.insert(name);
+        }
+    }
+    spots.into_iter().map(|(name, _)| name).collect()
 }
 
 /// Tiles away from the exits whose whole 3x3 block is open.
@@ -337,8 +374,7 @@ fn populate_room(
         next_regeneration_time: None,
     });
     for pos in layout.lairs {
-        let data = StructureData::KeeperLair { next_spawn_time: None };
-        room.structures.push(natural_structure(id_gen.alloc(), pos, data));
+        room.structures.push(keeper_lair(id_gen.alloc(), pos));
     }
 }
 
@@ -630,6 +666,52 @@ mod tests {
             let faces = wall_faces(&room.terrain);
             assert!(lairs.iter().all(|p| faces.contains(p)), "{}", room.name);
         }
+    }
+
+    #[test]
+    fn a_world_made_without_highway_lairs_gets_them_once() {
+        let mut world = generate_sector_world(SectorConfig::default());
+        world.time = 5_000;
+        let corridors: BTreeSet<RoomName> =
+            world.rooms.keys().copied().filter(|&n| is_highway_corridor(n)).collect();
+        // All but one of the places in this room are taken.
+        let full = *corridors.first().unwrap();
+        let mut faces = wall_faces(&world.rooms[&full].terrain);
+        let node = world.rooms[&full].structures[0].pos;
+        faces.retain(|&p| p != node);
+        let free = faces.pop().unwrap();
+        for pos in faces {
+            let id = world.alloc_global_id(1);
+            let data = StructureData::TerminalNode { active: false };
+            let taken = natural_structure(id, pos, data);
+            world.rooms.get_mut(&full).unwrap().structures.push(taken);
+        }
+
+        let mut home = world.rooms[&"E1N1".parse().unwrap()].state.clone();
+        assert!(home.controller().is_some());
+        home.name = "E20N1".parse().unwrap();
+        let home_name = home.name;
+        world.insert_room(home);
+
+        world.active_rooms.clear();
+        assert_eq!(add_highway_lairs(&mut world), corridors);
+        assert_eq!(world.active_rooms, corridors);
+        assert_eq!(world.rooms[&full].structures.last().unwrap().pos, free);
+        for name in corridors.iter().filter(|&n| *n != full) {
+            let [node, lair] = [0, 1].map(|i| world.rooms[name].structures[i].pos);
+            assert!(node.range_to(lair) >= TERMINAL_NODE_BLOCKER_CLEARANCE, "{name}");
+        }
+        // A copy, so its ids are not its own.
+        world.rooms.remove(&home_name);
+        let ids = |r: &crate::Room| r.structures.iter().map(|s| s.id).collect::<Vec<_>>();
+        let ids: Vec<ObjId> = world.rooms.values().flat_map(ids).collect();
+        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
+
+        for _ in 0..301 {
+            world.step(&std::collections::BTreeMap::new());
+        }
+        assert!(corridors.iter().all(|n| world.rooms[n].creeps.len() == 1));
+        assert!(add_highway_lairs(&mut world).is_empty());
     }
 
     #[test]

@@ -75,7 +75,7 @@ any replaces the module's defaults, `sector`, `director` and `tick-ms = 1000`.
 | `--seed N` | Another number gives another map |
 | `--director` | Adds invaders, power banks and deposits |
 | `--tick-ms N` | Milliseconds per tick; the default is 200 |
-| `--season12` | Season 12 rules |
+| `--season12` | Season 12 rules. A world made without it gets the keeper lairs on its highways; they stay if you leave the flag out again |
 | `--closed-registration` | Nobody new can make an account; see step 4 |
 | `--wasm-only` | Runs only bots uploaded as a raw `.wasm`. JavaScript uploads and console commands are refused, but for the keyframe request of the blackbox; saved scripts stay, but do not run |
 | `--start-at TIME` | Holds the world still until then; see below |

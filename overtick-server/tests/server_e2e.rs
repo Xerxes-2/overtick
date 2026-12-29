@@ -12,7 +12,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use compio::io::{AsyncReadExt, AsyncWriteExt};
-use overtick_engine::{RoomState, World};
+use overtick_engine::{RoomState, SectorConfig, World, generate_sector_world};
 use overtick_server::{
     CodeTurn, MemoryEdit, ServerConfig, ServerState, SteamConfig, WorldStore, build_router,
     hub::{ClientRx, client_channel},
@@ -2049,6 +2049,24 @@ async fn audit_place_spawn_safety_steam_auth_history_messages_and_room_ui_intent
         ticks_obj[del_tick.as_str()][site2_id.as_str()].is_null(),
         "removed site must emit null diff"
     );
+}
+
+#[test]
+fn season12_gives_a_saved_world_its_highway_lairs() {
+    let db = std::env::temp_dir().join(format!("overtick-lairs-{}.redb", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let lairs_after_a_run = |enable_season12| {
+        let world = generate_sector_world(SectorConfig::default());
+        let config = ServerConfig { enable_season12, ..ServerConfig::default() };
+        let store = WorldStore::open(&db).unwrap();
+        ServerState::new(world, Some(store), config).unwrap().flush_snapshot().unwrap();
+        let saved = WorldStore::open(&db).unwrap().load_world().unwrap().unwrap();
+        let highways = saved.rooms.values().filter(|r| r.name.is_highway());
+        let structures = highways.flat_map(|r| r.structures.iter());
+        structures.filter(|s| matches!(s.data, StructureData::KeeperLair { .. })).count()
+    };
+    assert_eq!([false, true, true, false].map(lairs_after_a_run), [0, 18, 18, 18]);
+    let _ = std::fs::remove_file(&db);
 }
 
 #[test]

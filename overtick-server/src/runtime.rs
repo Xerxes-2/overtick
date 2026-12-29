@@ -24,8 +24,8 @@ use hubs::Hubs;
 use js_rests::JsRests;
 use overtick_engine::{
     ChainedMod, DirectorConfig, GlobalValidationCtx, IntentSink, RuleMod, Season12Mod,
-    UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot, validate_global_intent,
-    validate_visible_intent, validation_ctx_for_world,
+    UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot, add_highway_lairs,
+    validate_global_intent, validate_visible_intent, validation_ctx_for_world,
 };
 use overtick_rules::has_open_exit_border;
 use overtick_runtime_v8::{
@@ -607,6 +607,10 @@ impl ServerState {
             seed_all_v8_segments(&bots, &segments);
         }
 
+        // Season 12 can be turned on for a world that was made without it.
+        let changed_rooms =
+            if config.enable_season12 { add_highway_lairs(&mut world) } else { BTreeSet::new() };
+
         let room_history = RoomHistory::start(config.history.clone())?;
         Ok(Self {
             inner: Arc::new(ServerInner {
@@ -651,7 +655,7 @@ impl ServerState {
                 player_count: AtomicUsize::new(0),
                 pending_ui_intents: Mutex::new(BTreeMap::new()),
                 pending_ui_globals: Mutex::new(Vec::new()),
-                dirty_rooms: Mutex::new(BTreeSet::new()),
+                dirty_rooms: Mutex::new(changed_rooms),
                 dirty_memories: Mutex::new(BTreeSet::new()),
                 last_tick_ms: AtomicU64::new(200),
                 last_tick_at: Mutex::new(None),

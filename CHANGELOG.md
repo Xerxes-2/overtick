@@ -2,6 +2,12 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- `--season12` on a saved world that was made without it adds the keeper lairs of the highways.
+
 ## 0.2.15 — 2026-12-30
 
 **Servers**
