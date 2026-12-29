@@ -22,6 +22,8 @@ What a bot or a server owner has to change, newest first.
 
 **Servers**
 
+- JavaScript bots have the official `console.addVisual`. `bridge.js` draws and records the blackbox
+  with it, so such bots showed no visuals and were never recorded.
 - A server with many busy rooms takes about a third less CPU: replays are written from what changed
   in a room instead of all that is in it.
 

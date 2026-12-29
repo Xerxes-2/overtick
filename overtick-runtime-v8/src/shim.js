@@ -2193,6 +2193,8 @@ globalThis.console = {
   logUnsafe(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
   warn(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
   error(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
+  // How code that bypasses `RoomVisual` draws, `bridge.js` among it.
+  addVisual(roomName, data) { addVisual(roomName, data); },
 };
 
 const __modules = Object.create(null);
@@ -2277,29 +2279,30 @@ class RoomTerrain {
 globalThis.RoomTerrain = RoomTerrain;
 Room.Terrain = RoomTerrain;
 
-const __visualStore = Object.create(null);
-const __visualSize = Object.create(null);
-let __mapVisualStore = [];
-let __mapVisualSize = 0;
+// The room '' is drawn in every room, and 'map' is the world map.
+let __visuals = Object.create(null);
+
+function addVisual(roomName, data) {
+  if (!data) return;
+  const k = roomName || '';
+  const limit = k === 'map' ? 1000 : 500;
+  const text = typeof data === 'string' ? data : `${JSON.stringify(data)}\n`;
+  const drawn = __visuals[k] || '';
+  if (drawn.length + text.length > limit * 1024) {
+    throw new Error(
+      k === 'map'
+        ? `MapVisual size has exceeded ${limit} KB limit`
+        : `RoomVisual size in room ${k} has exceeded ${limit} KB limit`,
+    );
+  }
+  __visuals[k] = drawn + text;
+}
+
 class RoomVisual {
   constructor(roomName) {
     this.roomName = roomName === undefined ? undefined : String(roomName);
   }
-  _key() {
-    return this.roomName || '';
-  }
-  _push(obj) {
-    const k = this._key();
-    const line = JSON.stringify(obj);
-    const nextSize = (__visualSize[k] || 0) + line.length + 1;
-    if (nextSize > 500 * 1024) {
-      throw new Error('RoomVisual size has exceeded 500 KB limit');
-    }
-    if (!__visualStore[k]) __visualStore[k] = [];
-    __visualStore[k].push(line);
-    __visualSize[k] = nextSize;
-    return this;
-  }
+  _push(obj) { addVisual(this.roomName, obj); return this; }
   circle(x, y, style) {
     if (x && typeof x === 'object') return this._push({ t: 'c', x: x.x, y: x.y, s: y });
     return this._push({ t: 'c', x, y, s: style });
@@ -2323,42 +2326,15 @@ class RoomVisual {
     if (x && typeof x === 'object') return this._push({ t: 't', text: String(text), x: x.x, y: x.y, s: y });
     return this._push({ t: 't', text: String(text), x, y, s: style });
   }
-  clear() { const k = this._key(); __visualStore[k] = []; __visualSize[k] = 0; return this; }
-  export() {
-    const list = __visualStore[this._key()];
-    return list && list.length ? `${list.join('\n')}\n` : undefined;
-  }
-  import(val) {
-    if (typeof val === 'string' && val.length) {
-      const k = this._key();
-      const lines = val.split('\n').filter((l) => l.length > 0);
-      if (!lines.length) return this;
-      const added = lines.reduce((acc, l) => acc + l.length + 1, 0);
-      const nextSize = (__visualSize[k] || 0) + added;
-      if (nextSize > 500 * 1024) {
-        throw new Error('RoomVisual size has exceeded 500 KB limit');
-      }
-      if (!__visualStore[k]) __visualStore[k] = [];
-      for (const line of lines) __visualStore[k].push(line);
-      __visualSize[k] = nextSize;
-    }
-    return this;
-  }
-  getSize() { return __visualSize[this._key()] || 0; }
+  clear() { __visuals[this.roomName || ''] = ''; return this; }
+  export() { return __visuals[this.roomName || '']; }
+  import(data) { addVisual(this.roomName, `${data}`); return this; }
+  getSize() { return (__visuals[this.roomName || ''] || '').length; }
 }
 globalThis.RoomVisual = RoomVisual;
 
 const MapVisual = {
-  _push(obj) {
-    const line = JSON.stringify(obj);
-    const nextSize = __mapVisualSize + line.length + 1;
-    if (nextSize > 1000 * 1024) {
-      throw new Error('MapVisual size has exceeded 1000 KB limit');
-    }
-    __mapVisualStore.push(line);
-    __mapVisualSize = nextSize;
-    return this;
-  },
+  _push(obj) { addVisual('map', obj); return this; },
   circle(pos, style) {
     if (!(pos instanceof RoomPosition)) throw new Error('Invalid pos, RoomPosition expected');
     return this._push({ t: 'c', x: pos.x, y: pos.y, n: pos.roomName, s: style || {} });
@@ -2391,23 +2367,10 @@ const MapVisual = {
     if (!(pos instanceof RoomPosition)) throw new Error('Invalid pos, RoomPosition expected');
     return this._push({ t: 't', text: String(text), x: pos.x, y: pos.y, n: pos.roomName, s: style || {} });
   },
-  clear() { __mapVisualStore = []; __mapVisualSize = 0; return this; },
-  export() { return __mapVisualStore.length ? `${__mapVisualStore.join('\n')}\n` : undefined; },
-  import(val) {
-    if (typeof val === 'string' && val.length) {
-      const lines = val.split('\n').filter((l) => l.length > 0);
-      if (!lines.length) return this;
-      const added = lines.reduce((acc, l) => acc + l.length + 1, 0);
-      const nextSize = __mapVisualSize + added;
-      if (nextSize > 1000 * 1024) {
-        throw new Error('MapVisual size has exceeded 1000 KB limit');
-      }
-      for (const line of lines) __mapVisualStore.push(line);
-      __mapVisualSize = nextSize;
-    }
-    return this;
-  },
-  getSize() { return __mapVisualSize; },
+  clear() { __visuals.map = ''; return this; },
+  export() { return __visuals.map; },
+  import(data) { addVisual('map', `${data}`); return this; },
+  getSize() { return (__visuals.map || '').length; },
 };
 
 function parseRoomXY(roomName) {
@@ -2923,12 +2886,7 @@ function runTick(snapshotJson, consoleJson) {
   const constructionSites = {};
   const flags = {};
   const powerCreeps = {};
-  for (const k of Object.keys(__visualStore)) {
-    delete __visualStore[k];
-    delete __visualSize[k];
-  }
-  __mapVisualStore = [];
-  __mapVisualSize = 0;
+  __visuals = Object.create(null);
 
   let notifyCount = 0;
   const cpuInfo = JSON.parse(host.cpu_info());
@@ -3138,18 +3096,10 @@ function runTick(snapshotJson, consoleJson) {
 // Runs after the loop even if it threw or timed out (runtime.js:246-269);
 // a throw here discards the whole tick.
 function finishTick() {
-  const visOut = {};
-  for (const [rn, list] of Object.entries(__visualStore)) {
-    if (Array.isArray(list) && list.length > 0) {
-      visOut[rn] = list.join('\n');
-    }
-  }
-  if (Object.keys(visOut).length > 0) {
-    host.save_visuals(JSON.stringify(visOut));
-  }
-  if (__mapVisualStore.length > 0) {
-    host.save_map_visual(__mapVisualStore.join('\n'));
-  }
+  const { map, ...rooms } = __visuals;
+  const drawn = Object.entries(rooms).filter(([, text]) => text);
+  if (drawn.length > 0) host.save_visuals(JSON.stringify(Object.fromEntries(drawn)));
+  if (map) host.save_map_visual(map);
   if (globalThis.RawMemory._parsed) {
     host.set_raw_memory(JSON.stringify(globalThis.RawMemory._parsed), true);
   }

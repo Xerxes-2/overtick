@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, path::Path, process::Command, sync::OnceLock, time::Instant};
 
-use overtick_engine::{RoomState, SimRunner, World};
+use overtick_engine::{RoomState, SimRunner, World, WorldSnapshot};
 use overtick_runtime_v8::{V8BotInstance, V8Error, V8SandboxConfig, V8TickOutcome};
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine};
 use overtick_sdk::{
@@ -15,6 +15,10 @@ use overtick_sdk::{
             decode_custom_resources, decode_own_order, decode_tick_frame, decode_tick_frame_cached,
         },
         intent::encode_tick_batch,
+        record::{
+            RECORD_FLAG_COLD_START, RECORD_FLAG_KEYFRAME, RECORD_FLAG_MEM_ELIDED,
+            RECORD_FLAG_PANICKED, parse_visual_line,
+        },
     },
 };
 use overtick_types::{
@@ -580,6 +584,33 @@ fn tri_target_same_wasm_runs_on_native_wasmtime_and_official_js_bridge() {
             _ => panic!("expected controller"),
         }
     }
+}
+
+#[test]
+fn bridge_js_records_every_tick_and_the_one_the_bot_dies_in() {
+    let (user, home) = (UserId(1), "W0N0".parse::<RoomName>().unwrap());
+    let mut world = World::new(100);
+    world.insert_room(make_colony_room(home, 100, user));
+    let mut bot = bridge_bot(BRIDGE_MAIN, V8SandboxConfig::default());
+    let mut recorded = Vec::new();
+    for time in 101..=106 {
+        world.time = time;
+        if time == 104 {
+            let at = Pos::new(5, 5).unwrap();
+            let bomb = Creep::new(ObjId::from_u64(900), "boom", user, at, &[BodyPartType::Move]);
+            world.rooms.get_mut(&home).unwrap().creeps.push(bomb);
+        }
+        let snapshot = WorldSnapshot::for_user_with_memory(&world, user, b"record");
+        let output = bot.run_snapshot(&snapshot).unwrap().output;
+        let drawn = output.visuals.get("W0N0").map_or("", String::as_str);
+        recorded.extend(drawn.lines().filter_map(parse_visual_line).map(|l| (l.tick, l.flags)));
+        world.rooms.get_mut(&home).unwrap().creeps.clear();
+    }
+    let first = RECORD_FLAG_KEYFRAME | RECORD_FLAG_COLD_START;
+    let mut plain = recorded.clone();
+    plain.iter_mut().for_each(|(_, flags)| *flags &= !RECORD_FLAG_MEM_ELIDED);
+    let died = (104, RECORD_FLAG_PANICKED);
+    assert_eq!(plain, [(101, first), (102, 0), (103, 0), died, (105, first), (106, 0)]);
 }
 
 /// Logs each frame bridge.js hands the guest and the payload it serves on `channel` that tick,
@@ -2473,7 +2504,16 @@ fn js_deep_audit_criticals_and_highs_parity() {
       const nonEmptyExp = room.visual.export();
       const h23Ok = emptyExp === undefined && typeof nonEmptyExp === 'string' && nonEmptyExp.endsWith('\n');
 
-      console.log(JSON.stringify({ c1Ok, c2Ok, c3Ok, h13Ok, h14Ok, h18Ok, h20Val, h23Ok }));
+      // `console.addVisual` draws where `RoomVisual` and `Game.map.visual` do.
+      const drawnBefore = room.visual.getSize();
+      console.addVisual(room.name, '{"t":"raw"}\n');
+      console.addVisual(room.name, { t: 'obj' });
+      console.addVisual('map', { t: 'map' });
+      const added = '{"t":"raw"}\n{"t":"obj"}\n';
+      const addVisualOk = room.visual.getSize() === drawnBefore + added.length &&
+        room.visual.export().endsWith(added) && Game.map.visual.export().endsWith('{"t":"map"}\n');
+
+      console.log(JSON.stringify({ c1Ok, c2Ok, c3Ok, h13Ok, h14Ok, h18Ok, h20Val, h23Ok, addVisualOk }));
     };
     "#;
     let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
@@ -2494,6 +2534,7 @@ fn js_deep_audit_criticals_and_highs_parity() {
             "h18Ok": true,
             "h20Val": "persist-me",
             "h23Ok": true,
+            "addVisualOk": true,
         })
     );
 
