@@ -15,6 +15,8 @@ pub type ObjectMap = BTreeMap<String, Value>;
 #[derive(Debug, Default)]
 pub struct RoomDiffTracker {
     baselines: BTreeMap<RoomName, ObjectMap>,
+    /// Sent again only when they change, as badges can be larger than all else in a frame.
+    users: BTreeMap<RoomName, Map>,
 }
 
 impl RoomDiffTracker {
@@ -37,6 +39,8 @@ impl RoomDiffTracker {
     ) -> Option<Value> {
         let room = world.rooms.get(&room_name)?;
         self.baselines.entry(room_name).or_insert_with(|| serialize_room_objects_public(room));
+        // The newcomer may get a newer badge than the others were sent.
+        self.users.remove(&room_name);
         let viewer_objs = serialize_room_objects_for_viewer(room, viewer);
         let mut frame = json!({
             "objects": Value::from(map_to_json_obj(&viewer_objs)),
@@ -67,8 +71,12 @@ impl RoomDiffTracker {
         if patch.is_empty() && !room_has_active_timers(room, world.time) {
             return None;
         }
-        let users =
-            (!patch.is_empty()).then(|| collect_room_users_with_badges(world, room, badges));
+        let users = (!patch.is_empty())
+            .then(|| collect_room_users_with_badges(world, room, badges))
+            .filter(|users| self.users.get(&room_name) != Some(users));
+        if let Some(users) = &users {
+            self.users.insert(room_name, users.clone());
+        }
         Some(build_room_frame(patch, world.time, users))
     }
 
@@ -91,6 +99,7 @@ impl RoomDiffTracker {
     /// Evicts cached JSON state immediately when the last observer unsubscribes.
     pub fn evict(&mut self, room: RoomName) {
         self.baselines.remove(&room);
+        self.users.remove(&room);
     }
 
     #[must_use]
@@ -562,6 +571,11 @@ fn hsl_to_hex(hue_deg: u32) -> String {
 
 #[must_use]
 pub fn default_user_badge(uid: UserId) -> Value {
+    match uid {
+        UserId::INVADER => return crate::badge::invader_badge(),
+        UserId::SOURCE_KEEPER => return Value::null(),
+        _ => {}
+    }
     let hue = (uid.0.wrapping_mul(53) % 360) as u32;
     json!({
         "type": (uid.0 % 24) + 1,
@@ -1153,6 +1167,17 @@ mod tests {
         world.time = 52;
         let delta = tracker.diff_and_advance_world_public(&world, rname, &badges).unwrap();
         assert_eq!(delta["objects"][cid.to_string().as_str()]["actionLog"]["attacked"]["x"], 11);
+        assert_eq!(delta["users"]["2"]["username"], "Invader");
+
+        world.rooms.get_mut(&rname).unwrap().creeps[0].hits -= 1;
+        world.time = 53;
+        let delta = tracker.diff_and_advance_world_public(&world, rname, &badges).unwrap();
+        assert!(delta.get("users").is_none(), "{delta}");
+
+        let _newcomer = tracker.snapshot_for_viewer(&world, rname, None, &badges).unwrap();
+        world.rooms.get_mut(&rname).unwrap().creeps[0].hits -= 1;
+        let delta = tracker.diff_and_advance_world_public(&world, rname, &badges).unwrap();
+        assert!(delta.get("users").is_some(), "{delta}");
     }
 
     #[test]

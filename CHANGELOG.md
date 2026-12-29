@@ -8,6 +8,7 @@ What a bot or a server owner has to change, newest first.
 
 - Controller signs show the date they were made, not one in 1970. Older ones keep theirs until the
   controller is signed again.
+- Invaders have their badge from the official server, and own the rooms they hold in the overview.
 
 ## 0.2.14 — 2026-12-30
 

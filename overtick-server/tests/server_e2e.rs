@@ -2497,12 +2497,15 @@ async fn power_creep_invader_notify_and_global_intent_endpoints() {
         assert_eq!(set.get("ok").is_some(), ok, "{set}");
     }
 
-    let (st, _) = http_call(
-        app.clone(),
-        Request::builder().uri("/api/user/badge-svg?username=nobody").body(Body::empty()).unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
+    for (name, status) in [
+        ("nobody", StatusCode::NOT_FOUND),
+        ("Invader", StatusCode::OK),
+        ("Source%20Keeper", StatusCode::OK),
+    ] {
+        let uri = format!("/api/user/badge-svg?username={name}&border=1");
+        let head = Request::head(uri).body(Body::empty()).unwrap();
+        assert_eq!(http_call(app.clone(), head).await.0, status, "{name}");
+    }
 }
 
 #[compio::test]
@@ -3043,7 +3046,13 @@ async fn post_anon(app: &axum::Router, uri: &str, body: &Value) -> Value {
 #[compio::test]
 async fn http_backend_parity_rooms_names_queries_and_registration() {
     let alice = UserId(10);
-    let (world, ..) = make_server_world(alice);
+    let (mut world, ..) = make_server_world(alice);
+    let mut stronghold = world.rooms[&"W0N0".parse().unwrap()].state.clone();
+    stronghold.name = "E5N5".parse().unwrap();
+    for structure in &mut stronghold.structures {
+        structure.owner = Some(UserId::INVADER);
+    }
+    world.insert_room(stronghold);
     let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
     let app = build_router(state.clone());
 
@@ -3071,6 +3080,8 @@ async fn http_backend_parity_rooms_names_queries_and_registration() {
     assert_eq!((ov["ok"].as_u64(), ov["owner"].is_null()), (Some(1), true));
     let ov = get_json(&app, "/api/game/room-overview?room=W0N0").await;
     assert_eq!(ov["owner"], json!({ "username": "alice", "badge": state.user_badge(alice) }));
+    let ov = get_json(&app, "/api/game/room-overview?room=E5N5").await;
+    assert_eq!(ov["owner"]["username"], "Invader");
     assert_eq!(get_json(&app, "/api/game/room-status").await["room"], json!({}));
 
     // Registration: official username regex, no e-mail fallback, built-in names reserved.

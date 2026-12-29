@@ -5,6 +5,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
+use overtick_engine::World;
 use overtick_types::{
     Color, ControllerAction, CreepAction, Intent, ObjId, Pos, PowerCreepAccount, RoomAction,
     RoomName, StructureData, StructureType, UserId, constants::SYSTEM_USERNAME,
@@ -719,6 +720,12 @@ struct FindUserQuery {
     username: Option<String>,
 }
 
+fn user_id_by_name(world: &World, name: &str) -> Option<UserId> {
+    let name = name.trim();
+    let player = || world.users.values().find(|u| u.username.eq_ignore_ascii_case(name));
+    UserId::npc_by_username(name).or_else(|| player().map(|u| u.id))
+}
+
 async fn api_user_find(
     State(state): State<ServerState>,
     Query(q): Query<FindUserQuery>,
@@ -728,10 +735,7 @@ async fn api_user_find(
             let uid = if let Some(id_str) = q.id.as_deref() {
                 parse_user_id(id_str)
             } else if let Some(uname) = q.username.as_deref() {
-                let t = uname.trim();
-                UserId::npc_by_username(t).or_else(|| {
-                    world.users.values().find(|u| u.username.eq_ignore_ascii_case(t)).map(|u| u.id)
-                })
+                user_id_by_name(world, uname)
             } else {
                 None
             }?;
@@ -994,14 +998,7 @@ async fn api_badge_svg(
     Query(q): Query<BadgeSvgQuery>,
 ) -> impl IntoResponse {
     let username = q.username.unwrap_or_default();
-    let uid = state
-        .with_world(|w| {
-            w.users
-                .values()
-                .find(|u| u.username.eq_ignore_ascii_case(username.trim()))
-                .map(|u| u.id)
-        })
-        .flatten();
+    let uid = state.with_world(|world| user_id_by_name(world, &username)).flatten();
     let Some(uid) = uid else {
         return StatusCode::NOT_FOUND.into_response();
     };

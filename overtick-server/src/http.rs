@@ -762,8 +762,8 @@ async fn api_room_overview(
     let owner = state
         .with_world(|world| {
             let uid = world.rooms.get(&name?)?.controller()?.owner?;
-            let u = world.users.get(&uid)?;
-            Some(json!({ "username": u.username, "badge": state.user_badge(uid) }))
+            let username = user_name(world, uid)?;
+            Some(json!({ "username": username, "badge": state.user_badge(uid) }))
         })
         .flatten();
     Json(json!({ "ok": 1, "owner": owner, "stats": {}, "statsMax": {}, "totals": {} }))
@@ -887,6 +887,10 @@ fn attach_map_stat_controller(
     }
 }
 
+fn user_name(world: &overtick_engine::World, uid: UserId) -> Option<&str> {
+    uid.npc_username().or_else(|| world.users.get(&uid).map(|u| u.username.as_str()))
+}
+
 pub(crate) fn insert_map_stat_user(
     state: &ServerState,
     world: &overtick_engine::World,
@@ -897,9 +901,7 @@ pub(crate) fn insert_map_stat_user(
     if users_out.contains_key(&key) {
         return;
     }
-    let Some(username) =
-        uid.npc_username().or_else(|| world.users.get(&uid).map(|u| u.username.as_str()))
-    else {
+    let Some(username) = user_name(world, uid) else {
         return;
     };
     users_out.insert(
