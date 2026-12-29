@@ -2,13 +2,17 @@
 
 What a bot or a server owner has to change, newest first.
 
-## Unreleased
+## 0.2.15 — 2026-12-30
 
 **Servers**
 
 - Controller signs show the date they were made, not one in 1970. Older ones keep theirs until the
   controller is signed again.
 - Invaders have their badge from the official server, and own the rooms they hold in the overview.
+- A room frame on the socket has `users` only when they changed: your own tools have to keep those
+  they got before, as with the official server.
+- An `overtick admin` command given just as `new-world` starts the new one fails instead of never
+  ending.
 
 ## 0.2.14 — 2026-12-30
 
