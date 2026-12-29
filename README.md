@@ -138,9 +138,9 @@ code, backups and the NixOS module.
 ## Record and replay live games
 
 Turn on the SDK's `blackbox` feature and call `out.set_blackbox(..)` each tick,
-naming a `sink_room` whose visuals carry the recording. A tick that panics is
-recorded too; one that runs out of CPU or memory is not. Then collect it and work
-offline:
+naming a `sink_room` whose visuals carry the recording. Call it first: a tick that
+panics after it is recorded too, one that runs out of CPU or memory is not. Then
+collect it and work offline:
 
 ```bash
 # Record the live bot (token in SCREEPS_TOKEN)

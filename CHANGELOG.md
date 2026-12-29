@@ -15,8 +15,9 @@ What a bot or a server owner has to change, newest first.
 
 - `collect` spreads its terrain requests over the API's rate limit, waits when it is refused and
   fetches the rooms in sight first. It used up the limit of its token for every other tool.
-- `replay` and `diff` go on after a tick the recorded bot panicked in, and stop with a report, not
-  an error, where only the replayed one does. `inspect` marks such ticks.
+- `replay` and `diff` go on after a tick the recorded bot panicked in. Where only the replayed one
+  does, they leave out what follows up to the recorded bot's next start, say so and exit 1 (`diff`
+  with `--fail-on-diff`). `inspect` marks such ticks.
 - `diff --fail-on-diff` exits 1 if the two builds differ on any compared tick.
 - A command that fails exits 2, no longer 1: that now only means a difference in `replay` or `diff`.
 

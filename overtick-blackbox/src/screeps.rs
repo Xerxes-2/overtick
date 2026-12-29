@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     pin::pin,
     rc::Rc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use axum::http::{HeaderMap, StatusCode};
@@ -33,6 +33,8 @@ const ROOM_RESUB_AFTER: Duration = Duration::from_secs(20);
 const RETRY_PAUSE: Duration = Duration::from_secs(60);
 /// The official limits count by the hour, so a longer wait comes from a wrong clock.
 const MAX_WINDOW_SECS: u64 = 3600;
+/// Half of the 120 requests a minute that a token has for the whole official API.
+const MIN_PAUSE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct CollectorConfig {
@@ -318,9 +320,9 @@ async fn cache_missing_terrains(
             next.push_back(name);
         }
     }
-    let is_idle = next.is_empty() || queue.is_running.replace(true);
+    let has_work = !next.is_empty();
     queue.rooms.replace(next);
-    if is_idle {
+    if !has_work || queue.is_running.replace(true) {
         return;
     }
     let (client, cfg, store, queue) = (client.clone(), cfg.clone(), store.clone(), queue.clone());
@@ -342,7 +344,7 @@ async fn fetch_terrains(
             return;
         };
         // The one being fetched when a keyframe came is queued again.
-        if store.has_terrain(&name).await {
+        if queue.absent.borrow().contains(&name) || store.has_terrain(&name).await {
             continue;
         }
         let pause = match fetch_terrain(client, cfg, &name).await {
@@ -380,8 +382,13 @@ enum Answer {
 
 /// How long the limit's window still runs, and the requests left in it. A server without limits
 /// names neither.
-fn rate_limit(headers: &HeaderMap, now_secs: u64) -> Option<(Duration, u32)> {
-    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
+fn rate_limit(headers: &HeaderMap, local_secs: u64) -> Option<(Duration, u32)> {
+    let text = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
+    let number = |name: &str| text(name)?.parse::<u64>().ok();
+    // The reset is told by the server's clock, which the local one may be ahead of.
+    let date = text("date").and_then(|d| httpdate::parse_http_date(d).ok());
+    let server_secs = date.and_then(|d| Some(d.duration_since(UNIX_EPOCH).ok()?.as_secs()));
+    let now_secs = server_secs.unwrap_or(local_secs);
     let window = number("x-ratelimit-reset")?.saturating_sub(now_secs).min(MAX_WINDOW_SECS);
     let left = number("x-ratelimit-remaining").unwrap_or(0);
     // The second in which the window ends still belongs to it.
@@ -459,7 +466,8 @@ async fn fetch_terrain(
         .and_then(Value::as_str)
         .map(str::to_owned);
     // Spread over the window, so that other tools on the token find requests left at any time.
-    let pause = limit.map_or(Duration::ZERO, |(window, left)| window / left.max(1));
+    let pause =
+        limit.map_or(Duration::ZERO, |(window, left)| (window / left.max(1)).max(MIN_PAUSE));
     Ok(Answer::Terrain(terrain, pause))
 }
 
@@ -542,12 +550,15 @@ mod tests {
         assert_eq!(limit(&[("x-ratelimit-reset", "5")]), Some((Duration::from_secs(1), 0)));
         assert_eq!(limit(&[("x-ratelimit-reset", "9000000")]).unwrap().0.as_secs(), 3601);
         assert_eq!(limit(&[]), None);
+        let date = ("date", "Thu, 01 Jan 1970 00:10:00 GMT");
+        let by_server_clock = limit(&[date, ("x-ratelimit-reset", "660")]).unwrap();
+        assert_eq!(by_server_clock.0, Duration::from_secs(61));
     }
 
     type Asked = Arc<Mutex<Vec<(String, Instant)>>>;
 
-    /// Refuses the second request for a second, leaves five requests a second after it, and has no
-    /// terrain of E9N9.
+    /// Refuses the second request for two seconds by a clock far behind ours, and has no terrain of
+    /// E9N9.
     async fn serve_terrain(asked: Asked) -> String {
         let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -556,13 +567,16 @@ mod tests {
             asked.push((q["room"].clone(), Instant::now()));
             let status =
                 if asked.len() == 2 { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::OK };
-            let left = if asked.len() == 1 { "1000" } else { "5" };
             let body = match q["room"].as_str() {
                 "E9N9" => r#"{"ok":1,"terrain":[]}"#,
                 _ => r#"{"ok":1,"terrain":[{"terrain":"0"}]}"#,
             };
-            let reset = [("x-ratelimit-reset", "0"), ("x-ratelimit-remaining", left)];
-            std::future::ready((status, reset, body).into_response())
+            let limit = [
+                ("date", "Thu, 01 Jan 1970 00:10:00 GMT"),
+                ("x-ratelimit-reset", "601"),
+                ("x-ratelimit-remaining", "1000"),
+            ];
+            std::future::ready((status, limit, body).into_response())
         };
         let app = Router::new().route("/api/game/room-terrain", get(answer));
         compio::runtime::spawn(async move { cyper_axum::serve(listener, app).await }).detach();
@@ -589,24 +603,26 @@ mod tests {
             cache_missing_terrains(&client, &cfg, &store, rooms, &queue).await;
         };
 
-        want(&["E5N5", "E9N9", "E1N1"]).await;
+        want(&["E5N5", "E9N9"]).await;
         while asked.lock().unwrap().len() < 2 {
             compio::time::sleep(Duration::from_millis(10)).await;
         }
         // Another keyframe during the pause, with a room that came into sight.
-        want(&["E2N2", "E5N5", "E9N9", "E1N1"]).await;
+        want(&["E2N2", "E5N5", "E9N9"]).await;
         while queue.is_running.get() {
             compio::time::sleep(Duration::from_millis(10)).await;
         }
-        want(&["E2N2", "E5N5", "E9N9", "E1N1"]).await;
+        want(&["E2N2", "E5N5", "E9N9"]).await;
         assert!(!queue.is_running.get());
+        // Queued again while it was asked for.
+        queue.rooms.borrow_mut().push_back("E9N9".into());
+        fetch_terrains(&client, &cfg, &store, &queue).await;
 
         let asked = asked.lock().unwrap();
         let rooms: Vec<_> = asked.iter().map(|(room, _)| room.as_str()).collect();
-        assert_eq!(rooms, ["E5N5", "E9N9", "E2N2", "E9N9", "E1N1"]);
-        let waits: Vec<_> = asked.windows(2).map(|w| (w[1].1 - w[0].1).as_millis()).collect();
-        assert!(waits[0] < 200 && waits[1] >= 1000, "{waits:?}");
-        assert!(waits[2..].iter().all(|w| (200..1000).contains(w)), "{waits:?}");
+        assert_eq!(rooms, ["E5N5", "E9N9", "E2N2", "E9N9"]);
+        let waits: Vec<_> = asked.windows(2).map(|w| (w[1].1 - w[0].1).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 1]);
         std::fs::remove_dir_all(limits.dir).unwrap();
     }
 

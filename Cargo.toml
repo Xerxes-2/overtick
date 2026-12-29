@@ -56,6 +56,7 @@ futures-channel = "0.3"
 futures-util = "0.3"
 getrandom = "0.4"
 hex = "0.4"
+httpdate = "1"
 jiff = { version = "1", default-features = false, features = ["std"] }
 libc = "0.2"
 mimalloc = "3"

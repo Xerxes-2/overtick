@@ -4,14 +4,17 @@
 use std::{path::Path, process::Command, sync::Arc};
 
 use overtick_blackbox::{
+    inspect::TickFilter,
     reassemble::Reassembler,
-    replay::{ReplayOptions, replay_parquet},
+    replay::{DiffOptions, ReplayOptions, diff_parquet, replay_parquet},
     schema::{TickRow, encode_ticks_parquet},
 };
 use overtick_engine::{RoomState, World, WorldSnapshot};
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine};
 use overtick_types::{BodyPartType, Color, Creep, Flag, ObjId, Pos, RoomName, Terrain, UserId};
-use overtick_wire::record::{RECORD_FLAG_PANICKED, decode_record_packet, encode_record_packet};
+use overtick_wire::record::{
+    RECORD_FLAG_COLD_START, RECORD_FLAG_PANICKED, decode_record_packet, encode_record_packet,
+};
 
 #[test]
 fn replay_restarts_and_dies_with_the_bot_and_names_rooms_without_terrain() {
@@ -59,11 +62,13 @@ fn replay_restarts_and_dies_with_the_bot_and_names_rooms_without_terrain() {
     }
 
     let input = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replay.parquet");
-    let replay = |rows: &[_]| {
+    let replay_from = |rows: &[_], from| {
         std::fs::write(&input, encode_ticks_parquet(rows).unwrap()).unwrap();
-        let opts = ReplayOptions { capture_logs: true, ..ReplayOptions::default() };
+        let tick = TickFilter { from, ..TickFilter::default() };
+        let opts = ReplayOptions { tick, capture_logs: true, ..ReplayOptions::default() };
         replay_parquet(&wasm, &input, &opts).unwrap()
     };
+    let replay = |rows: &[_]| replay_from(rows, None);
     let whole = replay(&rows);
     assert_eq!((whole.ticks, whole.mismatches), (12, vec![]));
     assert_eq!(whole.without_terrain, []);
@@ -71,16 +76,43 @@ fn replay_restarts_and_dies_with_the_bot_and_names_rooms_without_terrain() {
     assert_eq!(died.iter().map(|d| d.hashes.tick).collect::<Vec<_>>(), [108]);
     assert!(died[0].logs[0].ends_with("boom after 5 ticks, 1 flags"), "{:?}", died[0].logs);
 
-    let mut packet = decode_record_packet(&rows[7].packet).unwrap();
-    assert!(packet.is_panicked());
-    packet.flags &= !RECORD_FLAG_PANICKED;
-    let mut survived = TickRow::clone(&rows[7]);
-    survived.packet.clear();
-    encode_record_packet(&packet, &mut survived.packet);
-    rows[7] = Arc::new(survived);
-    let stopped = replay(&rows);
-    assert_eq!((stopped.ticks, stopped.died_at, stopped.mismatches.len()), (8, Some(108), 1));
-
     let from_keyframe = replay(&rows[9..]);
     assert_eq!((from_keyframe.ticks, from_keyframe.without_terrain), (3, vec![home]));
+
+    // As if the recorded bot had lived through 108 and, at first, started again at 109.
+    assert!(clear_flags(&mut rows[7], RECORD_FLAG_PANICKED));
+    let restarted = replay(&rows);
+    assert_eq!((restarted.ticks, restarted.mismatches.len()), (12, 1));
+    assert_eq!((&restarted.deaths.ticks[..], restarted.deaths.skipped), (&[108][..], 0));
+
+    assert!(clear_flags(&mut rows[8], RECORD_FLAG_COLD_START));
+    for row in &mut rows[8..=9] {
+        // Else a replay from 110 starts at the keyframe there, not at 104.
+        Arc::make_mut(row).meta.is_keyframe = false;
+    }
+    let cut_short = replay_from(&rows, Some(110));
+    assert_eq!(cut_short.mismatches, [], "the death is in the ticks before the first asked for");
+    assert_eq!((&cut_short.deaths.ticks[..], cut_short.deaths.skipped), (&[108][..], 3));
+    let both = diff_parquet(&wasm, &wasm, &input, &DiffOptions::default()).unwrap();
+    assert_eq!((both.first_diff_tick, both.ticks_compared, both.deaths.skipped), (None, 8, 4));
+
+    let exit_code = |args: &[&str]| {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_overtick-blackbox"));
+        cli.args(args).arg("--input").arg(&input).output().unwrap().status.code()
+    };
+    let bot = wasm.to_str().unwrap();
+    assert_eq!(exit_code(&["replay", "--wasm", bot, "--from", "110"]), Some(1));
+    assert_eq!(exit_code(&["diff", "--base", bot, "--head", bot, "--fail-on-diff"]), Some(1));
+    assert_eq!(exit_code(&["diff", "--base", bot, "--head", bot]), Some(0));
+}
+
+/// Whether the record had them.
+fn clear_flags(row: &mut Arc<TickRow>, flags: u8) -> bool {
+    let row = Arc::make_mut(row);
+    let mut packet = decode_record_packet(&row.packet).unwrap();
+    let had = packet.flags & flags == flags;
+    packet.flags &= !flags;
+    row.packet.clear();
+    encode_record_packet(&packet, &mut row.packet);
+    had
 }

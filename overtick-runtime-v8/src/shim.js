@@ -2281,18 +2281,20 @@ Room.Terrain = RoomTerrain;
 
 // The room '' is drawn in every room, and 'map' is the world map.
 let __visuals = Object.create(null);
+const ROOM_VISUAL_MAX_LENGTH = host.visual_max_length(false);
+const MAP_VISUAL_MAX_LENGTH = host.visual_max_length(true);
 
 function addVisual(roomName, data) {
   if (!data) return;
   const k = roomName || '';
-  const limit = k === 'map' ? 1000 : 500;
+  const limit = k === 'map' ? MAP_VISUAL_MAX_LENGTH : ROOM_VISUAL_MAX_LENGTH;
   const text = typeof data === 'string' ? data : `${JSON.stringify(data)}\n`;
   const drawn = __visuals[k] || '';
-  if (drawn.length + text.length > limit * 1024) {
+  if (drawn.length + text.length > limit) {
     throw new Error(
       k === 'map'
-        ? `MapVisual size has exceeded ${limit} KB limit`
-        : `RoomVisual size in room ${k} has exceeded ${limit} KB limit`,
+        ? `MapVisual size has exceeded ${limit / 1024} KB limit`
+        : `RoomVisual size in room ${k} has exceeded ${limit / 1024} KB limit`,
     );
   }
   __visuals[k] = drawn + text;

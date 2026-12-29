@@ -47,9 +47,31 @@ impl TickHashes {
             && self.actual_panic == self.expected_panic
     }
 
-    /// The heap is gone, and what was recorded next still had it.
-    const fn ends_replay(self) -> bool {
+    const fn died_alone(self) -> bool {
         self.actual_panic && !self.expected_panic
+    }
+}
+
+/// Where a replayed bot died and the recorded one lived on. What was recorded next builds on a heap
+/// the replay no longer has, up to the recorded bot's own next start.
+#[derive(Debug, Default)]
+pub struct Deaths {
+    pub ticks: Vec<u32>,
+    /// Ticks asked for that were not replayed.
+    pub skipped: usize,
+    is_dead: bool,
+}
+
+impl Deaths {
+    fn skips(&mut self, pkt: &RecordPacket, filter: &TickFilter) -> bool {
+        self.is_dead &= !pkt.is_cold_start();
+        self.skipped += usize::from(self.is_dead && filter.contains_tick(pkt.tick));
+        self.is_dead
+    }
+
+    fn record(&mut self, tick: u32) {
+        self.ticks.push(tick);
+        self.is_dead = true;
     }
 }
 
@@ -58,8 +80,7 @@ pub struct ReplayReport {
     pub ticks: usize,
     pub mismatches: Vec<TickHashes>,
     pub details: Vec<TickReplayDetail>,
-    /// Where the bot died and the recorded one lived on, so that nothing after it is replayed.
-    pub died_at: Option<u32>,
+    pub deaths: Deaths,
     /// The bot saw plains there.
     pub without_terrain: Vec<RoomName>,
 }
@@ -106,8 +127,7 @@ pub struct DiffReport {
     pub head_live_mem_matches: usize,
     pub first_diff_tick: Option<u32>,
     pub diffs: Vec<TickDiff>,
-    /// Where a bot died and the recorded one lived on, so that nothing after it is compared.
-    pub died_at: Option<u32>,
+    pub deaths: Deaths,
     /// The bots saw plains there.
     pub without_terrain: Vec<RoomName>,
 }
@@ -354,6 +374,9 @@ pub fn replay_parquet(
 
     for row in &rows {
         let pkt = decode_record_packet(&row.packet)?;
+        if report.deaths.skips(&pkt, &opts.tick) {
+            continue;
+        }
         let run = runner.step_tick(&pkt)?;
         let hashes = run.hashes;
         report.record_hashes(hashes, &opts.tick);
@@ -369,9 +392,8 @@ pub fn replay_parquet(
         } else if opts.capture_logs && opts.tick.contains_tick(pkt.tick) {
             report.details.push(build_replay_detail(run, None, opts));
         }
-        if hashes.ends_replay() {
-            report.died_at = Some(pkt.tick);
-            break;
+        if hashes.died_alone() {
+            report.deaths.record(pkt.tick);
         }
     }
     report.without_terrain = runner.without_terrain.into_iter().collect();
@@ -424,12 +446,15 @@ pub fn diff_parquet(
         head_live_mem_matches: 0,
         first_diff_tick: None,
         diffs: Vec::new(),
-        died_at: None,
+        deaths: Deaths::default(),
         without_terrain: Vec::new(),
     };
 
     for row in &rows {
         let pkt = decode_record_packet(&row.packet)?;
+        if report.deaths.skips(&pkt, &opts.tick) {
+            continue;
+        }
         let base_run = base.step_tick(&pkt)?;
         let head_run = head.step_tick(&pkt)?;
         report.ticks_replayed += 1;
@@ -449,9 +474,8 @@ pub fn diff_parquet(
             report.first_diff_tick.get_or_insert(pkt.tick);
             report.diffs.push(diff);
         }
-        if base_run.hashes.ends_replay() || head_run.hashes.ends_replay() {
-            report.died_at = Some(pkt.tick);
-            break;
+        if base_run.hashes.died_alone() || head_run.hashes.died_alone() {
+            report.deaths.record(pkt.tick);
         }
     }
     base.without_terrain.append(&mut head.without_terrain);

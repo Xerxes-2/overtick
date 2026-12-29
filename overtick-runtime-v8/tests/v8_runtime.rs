@@ -2512,8 +2512,14 @@ fn js_deep_audit_criticals_and_highs_parity() {
       const added = '{"t":"raw"}\n{"t":"obj"}\n';
       const addVisualOk = room.visual.getSize() === drawnBefore + added.length &&
         room.visual.export().endsWith(added) && Game.map.visual.export().endsWith('{"t":"map"}\n');
+      const refusal = (roomName, kb) => {
+        try { console.addVisual(roomName, 'x'.repeat(kb * 1024 + 1)); } catch (e) { return e.message; }
+      };
+      const refusedOk = refusal('W9N9', 499) === undefined &&
+        refusal('W9N8', 500) === 'RoomVisual size in room W9N8 has exceeded 500 KB limit' &&
+        refusal('map', 1000) === 'MapVisual size has exceeded 1000 KB limit';
 
-      console.log(JSON.stringify({ c1Ok, c2Ok, c3Ok, h13Ok, h14Ok, h18Ok, h20Val, h23Ok, addVisualOk }));
+      console.log(JSON.stringify({ c1Ok, c2Ok, c3Ok, h13Ok, h14Ok, h18Ok, h20Val, h23Ok, addVisualOk, refusedOk }));
     };
     "#;
     let mut bot = V8BotInstance::from_main_js(src, V8SandboxConfig::default()).unwrap();
@@ -2535,6 +2541,7 @@ fn js_deep_audit_criticals_and_highs_parity() {
             "h20Val": "persist-me",
             "h23Ok": true,
             "addVisualOk": true,
+            "refusedOk": true,
         })
     );
 

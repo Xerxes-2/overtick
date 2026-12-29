@@ -2568,6 +2568,7 @@ dependencies = [
  "cyper-axum",
  "flate2",
  "futures-util",
+ "httpdate",
  "libc",
  "overtick-engine",
  "overtick-runtime-wasm",

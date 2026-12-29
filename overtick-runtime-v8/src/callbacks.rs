@@ -12,8 +12,9 @@ use overtick_types::{
     BotOutput, ControllerAction, ErrorCode, GlobalIntent, Intent, ObjId, Pos, ROOM_SIZE,
     RoomAction, RoomName, RoomStatusKind, Terrain, TickSnapshot, TileTerrain, UserId,
     constants::{
-        MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK,
-        RAW_MEMORY_MAX_BYTES, validate_foreign_segment,
+        MAP_VISUAL_MAX_LENGTH, MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH,
+        MEMORY_SEGMENTS_PER_TICK, RAW_MEMORY_MAX_BYTES, ROOM_VISUAL_MAX_LENGTH,
+        validate_foreign_segment,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,7 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, host, "log", cb_log);
     bind_fn(scope, host, "console_result", cb_console_result);
     bind_fn(scope, host, "console_error", cb_console_error);
+    bind_fn(scope, host, "visual_max_length", cb_visual_max_length);
     bind_fn(scope, host, "save_visuals", cb_save_visuals);
     bind_fn(scope, host, "save_map_visual", cb_save_map_visual);
     bind_fn(scope, host, "begin_instance", cb_begin_instance);
@@ -1069,6 +1071,16 @@ fn cb_world_size(
     rv.set_uint32(size);
 }
 
+fn cb_visual_max_length(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let is_map = args.get(0).boolean_value(scope);
+    let limit = if is_map { MAP_VISUAL_MAX_LENGTH } else { ROOM_VISUAL_MAX_LENGTH };
+    rv.set_double(limit as f64);
+}
+
 fn cb_save_visuals(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
@@ -1079,7 +1091,7 @@ fn cb_save_visuals(
         && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
     {
         for (room, payload) in map {
-            if payload.encode_utf16().count() <= 500 * 1024 {
+            if payload.encode_utf16().count() <= ROOM_VISUAL_MAX_LENGTH {
                 active.out.visuals.insert(room, payload);
             }
         }
@@ -1092,7 +1104,7 @@ fn cb_save_map_visual(
     _rv: v8::ReturnValue<'_>,
 ) {
     let payload = args.get(0).to_rust_string_lossy(scope);
-    if payload.encode_utf16().count() <= 1000 * 1024
+    if payload.encode_utf16().count() <= MAP_VISUAL_MAX_LENGTH
         && let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
     {
         active.out.map_visual = Some(payload);

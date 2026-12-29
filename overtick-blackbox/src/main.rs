@@ -166,7 +166,8 @@ enum Cmd {
         max_diffs: usize,
         #[arg(long)]
         only_intents: bool,
-        /// Exit with status 1 if base and head differ on any compared tick.
+        /// Exit with status 1 if base and head differ on any compared tick, or if one of them
+        /// died and left ticks out of the comparison.
         #[arg(long)]
         fail_on_diff: bool,
     },
@@ -358,9 +359,12 @@ fn panicked(bots: &[(&str, bool)]) -> String {
 }
 
 #[cfg(feature = "replay")]
-fn print_death(died_at: Option<u32>) {
-    if let Some(tick) = died_at {
-        println!("stopped at t{tick}: the bot died there and the recorded one did not");
+fn print_deaths(deaths: &overtick_blackbox::replay::Deaths) {
+    if !deaths.ticks.is_empty() {
+        println!(
+            "died where the recorded bot did not, at {:?}: {} ticks up to its next start left out",
+            deaths.ticks, deaths.skipped
+        );
     }
 }
 
@@ -385,11 +389,11 @@ fn run_replay(
             panicked(&[("live", m.expected_panic), ("here", m.actual_panic)])
         );
     }
-    print_death(report.died_at);
+    print_deaths(&report.deaths);
     for d in &report.details {
         print_replay_detail(d, opts.capture_intents, opts.capture_logs);
     }
-    if !allow_mismatch && !report.mismatches.is_empty() {
+    if !allow_mismatch && (!report.mismatches.is_empty() || report.deaths.skipped > 0) {
         std::process::exit(1);
     }
     Ok(())
@@ -453,7 +457,7 @@ fn run_diff(
         report.ticks_compared,
     );
     print_missing_terrain(&report.without_terrain);
-    print_death(report.died_at);
+    print_deaths(&report.deaths);
     for d in report.diffs.iter().take(max_diffs) {
         println!(
             "=== t{} out base={:016x} head={:016x} (live {:016x}) | mem base={:016x} head={:016x} (live {:016x}){} ===",
@@ -479,7 +483,7 @@ fn run_diff(
             println!("  + [global] {line}");
         }
     }
-    if fail_on_diff && report.first_diff_tick.is_some() {
+    if fail_on_diff && (report.first_diff_tick.is_some() || report.deaths.skipped > 0) {
         std::process::exit(1);
     }
     Ok(())
