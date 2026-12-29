@@ -2,6 +2,12 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.11 — Unreleased
+
+**Blackbox**
+
+- The Nix package of `overtick-blackbox` builds again: since 0.2.9 its tests failed in the sandbox.
+
 ## 0.2.10 — 2026-12-29
 
 **Servers**

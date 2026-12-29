@@ -64,6 +64,9 @@
           lockEntry = v: p: "name = \"${p.name}\"\nversion = \"${v}\"\n";
           common = args // {
             strictDeps = true;
+            # `scripts/check.sh` runs the tests; here they would compile everything a second time,
+            # and the sandbox has no CA certificates for them.
+            doCheck = false;
             cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ./Cargo.lock; };
           };
           # A release changes every version of ours, so the layer of dependencies sees none:
@@ -150,8 +153,6 @@
           pname = "overtick";
           cargoExtraArgs = "--locked -p overtick";
           env.RUSTY_V8_ARCHIVE = v8Archive pkgs;
-          # `scripts/check.sh` runs the tests; here they would compile everything a second time.
-          doCheck = false;
           meta = with pkgs.lib; {
             description = "Screeps private server and simulator";
             license = licenses.mit;
