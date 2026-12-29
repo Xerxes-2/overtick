@@ -10,6 +10,11 @@ What a bot or a server owner has to change, newest first.
   tick are done.
 - A client that opens a room no longer sometimes shows creeps that are gone until it is reloaded.
 
+**Tests and simulators**
+
+- In `overtick-server`, `SubscriptionHub::unsubscribe_room` and `remove_client` return nothing:
+  the hub forgets such rooms itself. `publish_room_with_overlays` is no longer public.
+
 ## 0.2.9 — 2026-12-29
 
 **Bots**

@@ -13,7 +13,7 @@ use futures_util::{FutureExt, Stream, StreamExt};
 use overtick_types::{RoomName, UserId};
 use simd_json::{OwnedValue as Value, json, prelude::*};
 
-use crate::diff::format_user_id;
+use crate::{diff::format_user_id, sent_frames::SentFrames};
 
 /// A client that leaves more than this unread is dropped.
 const MAX_UNREAD_BYTES: usize = 16 * 1024 * 1024;
@@ -111,6 +111,7 @@ pub struct SubscriptionHub {
     resource_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
     respondent_subs: BTreeMap<(UserId, UserId), Vec<(u64, ClientTx)>>,
     memory_subs: BTreeMap<UserId, Vec<MemorySub>>,
+    pub(crate) sent: SentFrames,
 }
 
 impl SubscriptionHub {
@@ -182,16 +183,15 @@ impl SubscriptionHub {
         }
     }
 
-    /// Returns `true` if the room now has zero observers and its diff baseline can be evicted.
-    pub fn unsubscribe_room(&mut self, client_id: u64, room: RoomName) -> bool {
+    pub fn unsubscribe_room(&mut self, client_id: u64, room: RoomName) {
+        self.sent.forget_client_room(client_id, room);
         if let Some(list) = self.room_subs.get_mut(&room) {
             list.retain(|s| s.client_id != client_id);
             if list.is_empty() {
                 self.room_subs.remove(&room);
-                return true;
+                self.sent.forget_room(room);
             }
         }
-        false
     }
 
     pub fn subscribe_console(&mut self, client_id: u64, user: UserId, tx: ClientTx) {
@@ -268,6 +268,7 @@ impl SubscriptionHub {
 
     pub fn unsubscribe_map_visual(&mut self, client_id: u64, user: UserId) {
         retain_subs(&mut self.map_visual_subs, user, |(id, ..)| *id != client_id);
+        self.sent.keep_map_visuals(|user| self.map_visual_subs.contains_key(user));
     }
 
     pub fn subscribe_memory(
@@ -307,6 +308,7 @@ impl SubscriptionHub {
 
     /// Updates the authenticated user on all active room subscriptions for `client_id`.
     pub fn set_client_user(&mut self, client_id: u64, user: Option<UserId>) {
+        self.sent.forget_client(client_id);
         for list in self.room_subs.values_mut() {
             for sub in list {
                 if sub.client_id == client_id {
@@ -316,18 +318,16 @@ impl SubscriptionHub {
         }
     }
 
-    /// Removes a disconnected client from all channels and returns rooms that became unobserved.
-    pub fn remove_client(&mut self, client_id: u64) -> Vec<RoomName> {
-        let mut emptied = Vec::new();
-        for (&room, list) in &mut self.room_subs {
+    /// Removes a disconnected client from all channels.
+    pub fn remove_client(&mut self, client_id: u64) {
+        self.sent.forget_client(client_id);
+        self.room_subs.retain(|&room, list| {
             list.retain(|s| s.client_id != client_id);
             if list.is_empty() {
-                emptied.push(room);
+                self.sent.forget_room(room);
             }
-        }
-        for &room in &emptied {
-            self.room_subs.remove(&room);
-        }
+            !list.is_empty()
+        });
         retain_non_empty_tuple(&mut self.map2_subs, client_id);
         retain_non_empty_tuple(&mut self.map_visual_subs, client_id);
         retain_non_empty_pair(&mut self.console_subs, client_id);
@@ -342,7 +342,7 @@ impl SubscriptionHub {
             list.retain(|s| s.client_id != client_id);
             !list.is_empty()
         });
-        emptied
+        self.sent.keep_map_visuals(|user| self.map_visual_subs.contains_key(user));
     }
 
     #[must_use]
@@ -375,17 +375,10 @@ impl SubscriptionHub {
 
 /// Per-user room overlay fields delivered privately to a single subscriber.
 #[derive(Debug, Default, Clone)]
-pub struct UserRoomOverlay {
-    pub visual: Option<String>,
-    pub flags: Option<String>,
-    pub private_says: BTreeMap<String, Value>,
-}
-
-impl UserRoomOverlay {
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.visual.is_none() && self.flags.is_none() && self.private_says.is_empty()
-    }
+pub(crate) struct UserRoomOverlay {
+    pub(crate) visual: Option<String>,
+    pub(crate) flags: Option<String>,
+    pub(crate) private_says: BTreeMap<String, Value>,
 }
 
 fn overlay_frame(base_frame: Option<&Value>, time: u32, overlay: UserRoomOverlay) -> Value {
@@ -435,38 +428,39 @@ fn apply_private_says(frame: &mut Value, private_says: &BTreeMap<String, Value>)
 impl SubscriptionHub {
     /// Publishes a room diff frame with per-subscriber visual, flag, and private `say` isolation;
     /// limited subscriptions get `err@`, resumed ones a full `snapshot_for` frame.
-    /// Returns `true` if all observers disconnected.
-    pub fn publish_room_with_overlays(
+    pub(crate) fn publish_room_with_overlays(
         &mut self,
         room: RoomName,
         base_frame: Option<&Value>,
         time: u32,
-        mut overlay_for_client: impl FnMut(u64, UserId) -> UserRoomOverlay,
-        mut snapshot_for: impl FnMut(u64, Option<UserId>) -> Option<Value>,
-    ) -> bool {
+        overlay_for_client: impl Fn(&mut SentFrames, u64, UserId) -> UserRoomOverlay,
+        snapshot_for: impl Fn(&mut SentFrames, u64, Option<UserId>) -> Option<Value>,
+    ) {
         let Some(list) = self.room_subs.get_mut(&room) else {
-            return true;
+            self.sent.forget_room(room);
+            return;
         };
         list.retain_mut(|sub| {
             let msg = if sub.limited {
                 json!([format!("err@{}", sub.channel), "subscribe limit reached"]).encode()
             } else if sub.resync {
-                let Some(frame) = snapshot_for(sub.client_id, sub.user) else {
+                let Some(frame) = snapshot_for(&mut self.sent, sub.client_id, sub.user) else {
                     return true;
                 };
                 sub.resync = false;
                 json!([&sub.channel, frame]).encode()
             } else {
-                let overlay = sub.user.map_or_default(|uid| overlay_for_client(sub.client_id, uid));
+                let overlay = sub
+                    .user
+                    .map_or_default(|uid| overlay_for_client(&mut self.sent, sub.client_id, uid));
                 json!([&sub.channel, overlay_frame(base_frame, time, overlay)]).encode()
             };
             sub.tx.send(msg)
         });
         if list.is_empty() {
             self.room_subs.remove(&room);
-            return true;
+            self.sent.forget_room(room);
         }
-        false
     }
 }
 
@@ -572,6 +566,7 @@ impl SubscriptionHub {
     pub fn unsubscribe_user_channels(&mut self, client_id: u64) {
         self.set_client_user(client_id, None);
         retain_non_empty_tuple(&mut self.map_visual_subs, client_id);
+        self.sent.keep_map_visuals(|user| self.map_visual_subs.contains_key(user));
         retain_non_empty_pair(&mut self.console_subs, client_id);
         retain_non_empty_pair(&mut self.cpu_subs, client_id);
         retain_non_empty_pair(&mut self.code_subs, client_id);
@@ -710,4 +705,26 @@ fn remove_user_sub<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, client_i
 
 fn broadcast_user_sub<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, user: K, msg: &str) {
     retain_subs(map, user, |(_, tx)| tx.send(msg.to_owned()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_signs_out_is_sent_everything_anew() {
+        let mut hub = SubscriptionHub::default();
+        let (user, room) = (UserId(10), "W1N1".parse().unwrap());
+        let (tx, _rx) = client_channel();
+        hub.subscribe_map_visual(1, user, String::new(), tx.clone());
+        hub.subscribe_map_visual(2, user, String::new(), tx);
+        hub.sent.map_visual_update(user, "a");
+        hub.sent.room_visual_update(1, room, "a".into());
+        hub.unsubscribe_user_channels(1);
+        assert_eq!(hub.sent.room_visual_update(1, room, String::new()), None);
+        assert!(hub.sent.map_visual_update(user, ""), "the other client still sees it");
+        hub.sent.map_visual_update(user, "a");
+        hub.unsubscribe_user_channels(2);
+        assert!(!hub.sent.map_visual_update(user, ""));
+    }
 }

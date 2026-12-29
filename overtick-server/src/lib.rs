@@ -13,6 +13,7 @@ pub mod hub;
 mod map_tiles;
 pub mod persistence;
 pub mod runtime;
+mod sent_frames;
 mod steam;
 
 use std::{

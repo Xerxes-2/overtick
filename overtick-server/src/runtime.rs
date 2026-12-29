@@ -43,8 +43,8 @@ use thiserror::Error;
 use crate::{
     auth,
     diff::{
-        RoomDiffTracker, collect_room_users_with_badges, private_says_for_user,
-        serialize_room_flags_for_user, serialize_room_map2, serialize_room_objects_for_viewer,
+        collect_room_users_with_badges, serialize_room_flags_for_user, serialize_room_map2,
+        serialize_room_objects_for_viewer,
     },
     history::{HISTORY_CHUNK_SIZE, RoomHistory},
     history_archive::HistoryConfig,
@@ -504,9 +504,6 @@ struct ServerInner {
     user_foreign_requests: RwLock<BTreeMap<UserId, (String, Option<u8>)>>,
     room_visuals: RwLock<BTreeMap<UserId, BTreeMap<String, String>>>,
     map_visuals: RwLock<BTreeMap<UserId, String>>,
-    last_client_room_visuals: Mutex<BTreeMap<(u64, RoomName), String>>,
-    last_client_private_says: Mutex<BTreeMap<(u64, RoomName), BTreeMap<String, Value>>>,
-    last_user_map_visuals: Mutex<BTreeMap<UserId, String>>,
     tokens: RwLock<BTreeMap<String, UserId>>,
     passwords: RwLock<BTreeMap<UserId, [u8; 48]>>,
     emails: RwLock<BTreeMap<String, UserId>>,
@@ -519,7 +516,6 @@ struct ServerInner {
     extras_dirty: AtomicBool,
     room_history: RoomHistory,
     hub: Mutex<SubscriptionHub>,
-    diffs: Mutex<RoomDiffTracker>,
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_console: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_memory_edits: Mutex<BTreeMap<UserId, PendingMemoryEdits>>,
@@ -639,9 +635,6 @@ impl ServerState {
                 user_foreign_requests: RwLock::new(user_foreign_requests),
                 room_visuals: RwLock::new(BTreeMap::new()),
                 map_visuals: RwLock::new(BTreeMap::new()),
-                last_client_room_visuals: Mutex::new(BTreeMap::new()),
-                last_client_private_says: Mutex::new(BTreeMap::new()),
-                last_user_map_visuals: Mutex::new(BTreeMap::new()),
                 tokens: RwLock::new(tokens),
                 passwords: RwLock::new(passwords),
                 emails: RwLock::new(emails),
@@ -656,7 +649,6 @@ impl ServerState {
                 extras_dirty: AtomicBool::new(false),
                 room_history,
                 hub: Mutex::new(SubscriptionHub::default()),
-                diffs: Mutex::new(RoomDiffTracker::default()),
                 recent_logs: Mutex::new(BTreeMap::new()),
                 pending_console: Mutex::new(BTreeMap::new()),
                 pending_memory_edits: Mutex::new(BTreeMap::new()),
@@ -1467,22 +1459,11 @@ impl ServerState {
         if let Ok(mut hub) = self.inner.hub.lock() {
             hub.set_client_user(client_id, user);
         }
-        self.clear_client_room_caches(client_id);
     }
 
     pub fn clear_client_user_subs(&self, client_id: u64) {
         if let Ok(mut hub) = self.inner.hub.lock() {
             hub.unsubscribe_user_channels(client_id);
-        }
-        self.clear_client_room_caches(client_id);
-    }
-
-    fn clear_client_room_caches(&self, client_id: u64) {
-        if let Ok(mut last) = self.inner.last_client_room_visuals.lock() {
-            last.retain(|&(cid, _), _| cid != client_id);
-        }
-        if let Ok(mut ls) = self.inner.last_client_private_says.lock() {
-            ls.retain(|&(cid, _), _| cid != client_id);
         }
     }
 
@@ -1787,7 +1768,7 @@ impl ServerState {
 
     #[must_use]
     pub fn tracked_diff_rooms(&self) -> usize {
-        self.inner.diffs.lock().map_or(0, |d| d.tracked_rooms())
+        self.inner.hub.lock().map_or(0, |h| h.sent.tracked_rooms())
     }
 
     pub fn alloc_client_id(&self) -> u64 {
@@ -1836,43 +1817,16 @@ impl ServerState {
         if !hub.subscribe_room(client_id, authed_user, room, channel, tx) {
             return Err("subscribe limit reached");
         }
-        self.initial_room_frame(&self.world(), client_id, authed_user, room)
+        let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
+        hub.sent
+            .first_room_frame(&self.world(), client_id, authed_user, room, &badges)
             .map(first)
             .ok_or("room not found")
     }
 
-    fn initial_room_frame(
-        &self,
-        world: &World,
-        client_id: u64,
-        user: Option<UserId>,
-        room: RoomName,
-    ) -> Option<Value> {
-        if let Ok(mut ls) = self.inner.last_client_private_says.lock() {
-            let says = user
-                .zip(world.rooms.get(&room))
-                .map_or_default(|(u, r)| private_says_for_user(r, u));
-            if says.is_empty() {
-                ls.remove(&(client_id, room));
-            } else {
-                ls.insert((client_id, room), says);
-            }
-        }
-        let badges = self.inner.user_badges.read().map_or_default(|b| b.clone());
-        self.inner.diffs.lock().ok()?.snapshot_for_viewer(world, room, user, &badges)
-    }
-
     pub fn unsubscribe_room(&self, client_id: u64, room: RoomName) {
-        if let Ok(mut last) = self.inner.last_client_room_visuals.lock() {
-            last.remove(&(client_id, room));
-        }
-        if let Ok(mut ls) = self.inner.last_client_private_says.lock() {
-            ls.remove(&(client_id, room));
-        }
-        if let Ok(mut hub) = self.inner.hub.lock()
-            && hub.unsubscribe_room(client_id, room)
-        {
-            self.evict_room_caches(&hub, &[room]);
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.unsubscribe_room(client_id, room);
         }
     }
 
@@ -2023,26 +1977,15 @@ impl ServerState {
         channel: String,
         tx: ClientTx,
     ) -> Option<String> {
-        if let Ok(mut hub) = self.inner.hub.lock() {
-            hub.subscribe_map_visual(client_id, user, channel, tx);
-        }
-        let cur = self.inner.map_visuals.read().ok().and_then(|m| m.get(&user).cloned())?;
-        if cur.is_empty() {
-            return None;
-        }
-        if let Ok(mut last) = self.inner.last_user_map_visuals.lock() {
-            last.insert(user, cur.clone());
-        }
-        Some(cur)
+        let mut hub = self.inner.hub.lock().ok()?;
+        hub.subscribe_map_visual(client_id, user, channel, tx);
+        let cur = self.inner.map_visuals.read().ok()?.get(&user).cloned()?;
+        hub.sent.map_visual_update(user, &cur).then_some(cur)
     }
 
     pub fn unsubscribe_map_visual(&self, client_id: u64, user: UserId) {
-        let still_observed = self.inner.hub.lock().is_ok_and(|mut hub| {
+        if let Ok(mut hub) = self.inner.hub.lock() {
             hub.unsubscribe_map_visual(client_id, user);
-            hub.observed_map_visual_users().contains(&user)
-        });
-        if !still_observed && let Ok(mut last) = self.inner.last_user_map_visuals.lock() {
-            last.remove(&user);
         }
     }
 
@@ -2096,30 +2039,8 @@ impl ServerState {
     }
 
     pub fn disconnect_client(&self, client_id: u64) {
-        self.clear_client_room_caches(client_id);
-        let Ok(mut hub) = self.inner.hub.lock() else {
-            return;
-        };
-        let emptied = hub.remove_client(client_id);
-        self.evict_room_caches(&hub, &emptied);
-        if let Ok(mut last_mv) = self.inner.last_user_map_visuals.lock() {
-            let observed = hub.observed_map_visual_users();
-            last_mv.retain(|u, _| observed.contains(u));
-        }
-    }
-
-    /// Under the hub's lock, or a client who subscribes meanwhile would lose what it builds on.
-    fn evict_room_caches(&self, _hub: &SubscriptionHub, rooms: &[RoomName]) {
-        if let Ok(mut diffs) = self.inner.diffs.lock() {
-            for &room in rooms {
-                diffs.evict(room);
-            }
-        }
-        if let Ok(mut last) = self.inner.last_client_room_visuals.lock() {
-            last.retain(|&(_, r), _| !rooms.contains(&r));
-        }
-        if let Ok(mut ls) = self.inner.last_client_private_says.lock() {
-            ls.retain(|&(_, r), _| !rooms.contains(&r));
+        if let Ok(mut hub) = self.inner.hub.lock() {
+            hub.remove_client(client_id);
         }
     }
 
@@ -2342,7 +2263,6 @@ impl ServerState {
             || inner.user_branches.is_poisoned()
             || inner.accounts.is_poisoned()
             || inner.hub.is_poisoned()
-            || inner.diffs.is_poisoned()
             || inner.tokens.is_poisoned()
             || inner.store.as_ref().is_some_and(Mutex::is_poisoned)
     }
@@ -2951,54 +2871,17 @@ impl ServerState {
         parts.join("\n")
     }
 
-    fn take_client_room_visual_update(
-        &self,
-        client_id: u64,
-        user: UserId,
-        room: RoomName,
-    ) -> Option<String> {
-        let cur = self.merged_visual_for(user, room);
-        let Ok(mut last) = self.inner.last_client_room_visuals.lock() else {
-            return (!cur.is_empty()).then_some(cur);
-        };
-        let prev_non_empty = last.get(&(client_id, room)).is_some_and(|s| !s.is_empty());
-        if cur.is_empty() && !prev_non_empty {
-            return None;
-        }
-        if cur.is_empty() {
-            last.remove(&(client_id, room));
-        } else {
-            last.insert((client_id, room), cur.clone());
-        }
-        Some(cur)
-    }
-
     fn publish_observed_map_visuals(&self) {
-        let users =
-            self.inner.hub.lock().map_or_else(|_| Vec::new(), |h| h.observed_map_visual_users());
-        if users.is_empty() {
-            return;
-        }
-        let Ok(mvis) = self.inner.map_visuals.read() else {
+        let Ok(mut hub) = self.inner.hub.lock() else {
             return;
         };
-        for uid in users {
-            let cur = mvis.get(&uid).map_or("", String::as_str);
-            let should_emit =
-                self.inner.last_user_map_visuals.lock().map_or(!cur.is_empty(), |mut last| {
-                    let prev_non_empty = last.get(&uid).is_some_and(|s| !s.is_empty());
-                    if cur.is_empty() && !prev_non_empty {
-                        return false;
-                    }
-                    if cur.is_empty() {
-                        last.remove(&uid);
-                    } else {
-                        last.insert(uid, cur.to_owned());
-                    }
-                    true
-                });
-            if should_emit && let Ok(mut hub) = self.inner.hub.lock() {
-                hub.publish_map_visual(uid, cur);
+        let Ok(visuals) = self.inner.map_visuals.read() else {
+            return;
+        };
+        for user in hub.observed_map_visual_users() {
+            let visual = visuals.get(&user).map_or("", String::as_str);
+            if hub.sent.map_visual_update(user, visual) {
+                hub.publish_map_visual(user, visual);
             }
         }
     }
@@ -3021,37 +2904,6 @@ impl ServerState {
                 hub.publish_console(user, &batch.logs, &batch.results, &batch.errors);
             }
         }
-    }
-
-    fn take_client_private_says_update(
-        &self,
-        world: &World,
-        client_id: u64,
-        user: UserId,
-        room: RoomName,
-    ) -> BTreeMap<String, Value> {
-        let cur = world.rooms.get(&room).map_or_default(|r| private_says_for_user(r, user));
-        let Ok(mut last) = self.inner.last_client_private_says.lock() else {
-            return cur;
-        };
-        let prev = last.get(&(client_id, room)).cloned().unwrap_or_default();
-        let mut patch = BTreeMap::new();
-        for (id, val) in &cur {
-            if prev.get(id) != Some(val) {
-                patch.insert(id.clone(), val.clone());
-            }
-        }
-        for id in prev.keys() {
-            if !cur.contains_key(id) {
-                patch.insert(id.clone(), Value::Static(simd_json::StaticNode::Null));
-            }
-        }
-        if cur.is_empty() {
-            last.remove(&(client_id, room));
-        } else {
-            last.insert((client_id, room), cur);
-        }
-        patch
     }
 
     fn publish_observed_money(&self) {
@@ -3098,27 +2950,23 @@ impl ServerState {
         let Ok(world) = self.inner.world.hold() else {
             return;
         };
-        let delta = self
-            .inner
-            .diffs
-            .lock()
-            .ok()
-            .and_then(|mut d| d.diff_and_advance_world_public(&world, room_name, badges));
-        let emptied = hub.publish_room_with_overlays(
+        let delta = hub.sent.room_diff(&world, room_name, badges);
+        hub.publish_room_with_overlays(
             room_name,
             delta.as_ref(),
             time,
-            |cid, uid| UserRoomOverlay {
-                visual: self.take_client_room_visual_update(cid, uid, room_name),
-                flags: Some(serialize_room_flags_for_user(&world, room_name, Some(uid)))
+            |sent, client, user| UserRoomOverlay {
+                visual: sent.room_visual_update(
+                    client,
+                    room_name,
+                    self.merged_visual_for(user, room_name),
+                ),
+                flags: Some(serialize_room_flags_for_user(&world, room_name, Some(user)))
                     .filter(|f| !f.is_empty()),
-                private_says: self.take_client_private_says_update(&world, cid, uid, room_name),
+                private_says: sent.private_says_update(&world, client, user, room_name),
             },
-            |cid, uid| self.initial_room_frame(&world, cid, uid, room_name),
+            |sent, client, user| sent.first_room_frame(&world, client, user, room_name, badges),
         );
-        if emptied {
-            self.evict_room_caches(&hub, &[room_name]);
-        }
     }
 }
 
