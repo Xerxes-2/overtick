@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+  # Also what fills the caches that pull requests read.
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  reviewed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/reviewed.sh "$BASE" "$HEAD"
+
+  # A pull request is checked out merged with `main`.
+  check:
+    runs-on: ubuntu-latest
+    env:
+      # Else `target` outgrows the runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # `scripts/api-check.sh` compares with the last tag.
+          fetch-depth: 0
+      - uses: nixbuild/nix-quick-install-action@v36
+      - uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('oracle/flake.*', 'oracle/package-lock.json') }}
+      - run: |
+          rustup toolchain install
+          rustup toolchain install nightly --profile minimal --component rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/check.sh
+      # Cargo updates a stale Cargo.lock.
+      - run: git diff --exit-code

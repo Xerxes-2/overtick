@@ -170,4 +170,5 @@ cargo run --release -p overtick-blackbox --features replay -- diff \
 [CHANGELOG.md](CHANGELOG.md) says what to change when you upgrade.
 
 Contributing: [ARCHITECTURE.md](ARCHITECTURE.md) has the design, and
-`./scripts/check.sh` must pass. MIT licensed.
+[AGENTS.md](AGENTS.md#shipping-a-change) how a change is reviewed, checked and
+sent, with git or jj. MIT licensed.

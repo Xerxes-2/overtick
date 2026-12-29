@@ -37,7 +37,8 @@ sentence, one place for a fact to two, and short reports to long ones.
 
 ## Verification & Gates
 
-Run `./scripts/check.sh` before considering any change done. It enforces:
+`./scripts/check.sh` must pass before a change of code ships. It needs Nix
+(with flakes) and rustup (with a nightly toolchain), and enforces:
 1. Nightly `rustfmt --check` matching `rustfmt.toml`.
 2. `cargo clippy --workspace --all-targets -- -D warnings`.
 3. `cargo clippy` on the `wasm32-unknown-unknown` crates (see the script).
@@ -50,5 +51,31 @@ matching official `@screeps/engine` behavior.
 
 ## Version control
 
-Colocated **jj** + git: all mutations go through `jj` (always pass `--no-pager`
-and `-m` in non-interactive shells); git is read-only.
+Where `.jj/` exists, all mutations go through `jj` (always pass `--no-pager`, and
+`-m` in non-interactive shells) and git is read-only. A plain git clone uses git.
+
+### Shipping a change
+
+Bots and servers of others run on this code: nothing reaches `main` unreviewed.
+`BASE` is this repository's newest `main`, so fetch first: `origin/main`, or in a
+fork `upstream/main` (`main@origin`, `main@upstream` in jj). `REV` is the change
+to ship.
+
+1. Review the whole diff with your harness's `/code-review`, or with a fresh agent
+   if it has none, against this file and against the issue. Resolve every finding:
+   fix it, or say in the report why not.
+   - jj: `jj diff --from 'fork_point(BASE | REV)' --to REV`
+   - git: `git diff BASE...HEAD`, all committed
+2. One change per issue: a conventional-commit subject, a `Fixes #<n>` where there
+   is an issue, and the line `Reviewed: code-review (<harness>/<model>)`. Review
+   again what you edit later.
+3. Ship. The gate runs `check.sh`, so do not run it just before.
+   - With jj and push access: check that all of `jj log -r 'BASE..REV'` ships, then
+     `jj ship [-r REV]` (`scripts/ship.sh` has the alias to set).
+   - Else: rebase onto `BASE`, run `./scripts/gate.sh BASE` (its name in git), open
+     a pull request. No agent to review with? Leave the `Reviewed` line out; a
+     maintainer reviews.
+4. Merging a pull request: update its branch if it is behind `main`, review it
+   (`gh pr diff <n>`), and when CI's `check` is green, squash it with the author's
+   credit and your own `Reviewed` line.
+5. Release (tag, crates.io) only when asked.
