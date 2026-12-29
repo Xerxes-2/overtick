@@ -29,7 +29,9 @@ Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
 - `overtick-runtime-wasm` — Wasmtime sandbox (thread CPU time + epoch timeout,
   vision-isolated `overtick-wire` snapshots and channels).
 - `overtick-runtime-v8` — `rusty_v8` isolate for JS bots: `shim.js` is our own
-  build of the official game objects over the shared validation.
+  build of the official game objects over the shared validation. `serve` runs
+  each bot in a process of its own, locked with seccomp on Linux, and checks what
+  it sends as it does the calls of a `.wasm` bot.
 - `overtick-bridge-js/` — Zero-`wasm-bindgen` Official Screeps JS runtime
   hosting unified `overtick-wire` `.wasm` bots directly on V8.
 - `overtick-server` — Official HTTP/SockJS client protocol, on-demand JSON room

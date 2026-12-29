@@ -205,6 +205,12 @@ impl<'a> Reader<'a> {
         Self { data, pos: 0 }
     }
 
+    /// The part not read yet.
+    #[must_use]
+    pub fn rest(self) -> &'a [u8] {
+        &self.data[self.pos..]
+    }
+
     #[inline]
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
         if self.data.len() - self.pos < n {

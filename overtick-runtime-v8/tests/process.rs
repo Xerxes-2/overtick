@@ -1,0 +1,216 @@
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::{
+    fs,
+    process::Command,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use overtick_engine::{RoomState, World, WorldSnapshot};
+use overtick_runtime_v8::{
+    JsModule, V8BotInstance, V8SandboxConfig, V8TickOutcome, V8TickResult, WorkerCommand, serve_bot,
+};
+use overtick_types::{BodyPartType, Creep, ObjId, Pos, RoomName, Terrain, UserId};
+
+const USER: UserId = UserId(1);
+
+/// Not a test: the other tests start this binary again to be the process of a bot.
+#[test]
+#[ignore = "waits for a server on its standard input"]
+fn worker() {
+    serve_bot().unwrap();
+}
+
+fn command() -> WorkerCommand {
+    WorkerCommand {
+        program: std::env::current_exe().unwrap(),
+        args: ["--exact", "worker", "--ignored"].map(str::to_owned).to_vec(),
+    }
+}
+
+fn bot(main: &str, config: V8SandboxConfig, command: Option<WorkerCommand>) -> V8BotInstance {
+    let modules = [("main".to_owned(), JsModule::Text(main.to_owned()))].into();
+    V8BotInstance::launch(&modules, config, command).unwrap()
+}
+
+fn world() -> World {
+    let mut world = World::new(100);
+    world.register_user(USER, "alice");
+    let room: RoomName = "W1N1".parse().unwrap();
+    let mut state = RoomState::empty(room, Terrain::plain());
+    let at = Pos::new(25, 25).unwrap();
+    state.creeps.push(Creep::new(ObjId::from_u64(7), "walker", USER, at, &[BodyPartType::Move]));
+    world.insert_room(state);
+    world
+}
+
+/// All of a result but its CPU time.
+fn text_of(result: V8TickResult) -> String {
+    format!(
+        "{:?}",
+        V8TickResult { cpu_used: 0.0, cpu_bucket: 0.0, unbilled: Duration::ZERO, ..result }
+    )
+}
+
+/// The bot started with `marker`, among the processes that this one started: tests send it signals.
+fn process_of(marker: &str) -> u32 {
+    let own = format!("PPid:\t{}\n", std::process::id());
+    let is_bot = |pid: &u32| {
+        let is_child =
+            fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| s.contains(&own));
+        let line = fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        is_child && line.split('\0').any(|argument| argument == marker)
+    };
+    let names =
+        fs::read_dir("/proc").unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok());
+    let mut bots = names.filter_map(|name| name.parse().ok()).filter(is_bot);
+    let bot = bots.next().unwrap();
+    assert_eq!(bots.next(), None);
+    bot
+}
+
+/// `marker` runs no test: it only tells this bot from those of the other tests.
+fn marked_command(marker: &str) -> WorkerCommand {
+    let mut command = command();
+    command.args.extend(["--skip".to_owned(), marker.to_owned()]);
+    command
+}
+
+fn signal(pid: u32, name: &str) {
+    assert!(Command::new("kill").args([name, &pid.to_string()]).status().unwrap().success());
+}
+
+const BUSY_BOT: &str = r#"
+    global.age = 0;
+    module.exports.loop = function() {
+      const seen = [Memory.ticks, RawMemory.segments[3], InterShardMemory.getLocal()];
+      console.log(Game.time, ++global.age, JSON.stringify(seen), Game.cpu.bucket > 9000);
+      Memory.ticks = (Memory.ticks || 0) + 1;
+      RawMemory.setActiveSegments([3]);
+      RawMemory.segments[3] = '能量' + Game.time;
+      RawMemory.setPublicSegments([3]);
+      RawMemory.setDefaultPublicSegment(3);
+      RawMemory.setActiveForeignSegment('bob', 5);
+      InterShardMemory.setLocal('at ' + Game.time);
+      const creep = Game.creeps.walker;
+      console.log(creep.move(TOP), creep.say('hi'), creep.moveTo(3, 4), new Room.Terrain('W1N1').get(1, 1));
+      Game.rooms.W1N1.createFlag(4, 5, 'flag' + Game.time);
+      Game.rooms.W1N1.visual.circle(1, 2);
+      new RoomVisual().circle(3, 4);
+      Game.map.visual.text('x', creep.pos);
+      Game.market.createOrder({ type: ORDER_BUY, resourceType: 'pixel', price: 1, totalAmount: 1 });
+      if (Game.time === 102) throw new Error('at 102');
+      if (Game.time === 103) Game.cpu.halt();
+    };
+"#;
+
+#[test]
+fn a_bot_does_the_same_in_its_own_process() {
+    let mut world = world();
+    let mut here = bot(BUSY_BOT, V8SandboxConfig::default(), None);
+    let mut apart = bot(BUSY_BOT, V8SandboxConfig::default(), Some(command()));
+    let terrains = std::sync::Arc::new(WorldSnapshot::for_user(&world, USER).all_terrains());
+    let mut memory = Vec::new();
+    for time in 100..106 {
+        world.time = time;
+        let run = |bot: &mut V8BotInstance| {
+            let snapshot = WorldSnapshot::for_user(&world, USER).to_tick_snapshot();
+            let console = [format!("'typed ' + ({time} + 1)"), "nope()".to_owned()];
+            let terrains = Arc::clone(&terrains);
+            bot.run_owned_snapshot_full(snapshot, terrains, memory.clone(), &console, None).unwrap()
+        };
+        let expected = run(&mut here);
+        assert_eq!(text_of(run(&mut apart)), text_of(expected.clone()), "tick {time}");
+        assert!(!expected.output.logs.is_empty());
+        memory = expected.output.raw_memory.unwrap_or(memory);
+    }
+}
+
+#[test]
+fn every_thread_of_a_bot_is_locked() {
+    let _bot = bot(BUSY_BOT, V8SandboxConfig::default(), Some(marked_command("bare")));
+    let proc = format!("/proc/{}", process_of("bare"));
+    assert_eq!(fs::read(format!("{proc}/environ")).unwrap(), b"");
+    for thread in fs::read_dir(format!("{proc}/task")).unwrap() {
+        let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+        assert!(status.contains("\nSeccomp:\t2\n"), "{status}");
+    }
+}
+
+#[test]
+fn a_bot_whose_process_dies_loses_a_tick_and_its_global() {
+    let mut world = world();
+    let mut bot = bot(BUSY_BOT, V8SandboxConfig::default(), Some(marked_command("dies")));
+    assert_eq!(bot.run_tick(&world, USER).unwrap().outcome, V8TickOutcome::Ok);
+    signal(process_of("dies"), "-KILL");
+    world.time = 101;
+    let died = bot.run_tick(&world, USER).unwrap();
+    let V8TickOutcome::Exception(error) = died.outcome else { panic!("{:?}", died.outcome) };
+    assert!(error.contains("signal: 9"), "{error}");
+    assert!((died.cpu_bucket - 9520.0).abs() < 1.0, "{}", died.cpu_bucket);
+    world.time = 104;
+    let next = bot.run_tick(&world, USER).unwrap();
+    assert_eq!(next.outcome, V8TickOutcome::Ok);
+    assert_eq!(next.output.logs[0], r#"104 1 [null,"能量100","at 100"] true"#);
+}
+
+#[test]
+fn a_process_that_hangs_is_replaced() {
+    let mut world = world();
+    let config = V8SandboxConfig { timeout_ms: 50, ..V8SandboxConfig::default() };
+    let mut bot = bot(BUSY_BOT, config, Some(marked_command("hangs")));
+    let hung = process_of("hangs");
+    signal(hung, "-STOP");
+    let start = Instant::now();
+    let result = bot.run_tick(&world, USER).unwrap();
+    assert!(!result.unbilled.is_zero());
+    let outcome = result.outcome;
+    let V8TickOutcome::Exception(error) = outcome else { panic!("{outcome:?}") };
+    assert!(error.contains("did not answer in time"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert!(!fs::exists(format!("/proc/{hung}")).unwrap());
+    world.time = 101;
+    assert_eq!(bot.run_tick(&world, USER).unwrap().outcome, V8TickOutcome::Ok);
+}
+
+/// In a process of its own, so that this fails instead of never ending.
+#[test]
+fn a_loop_around_an_unrolled_loop_can_be_stopped() {
+    let main = "module.exports.loop = () => { for (;;) new Array(1000).fill(1.5); };";
+    let config = V8SandboxConfig { timeout_ms: 2000, ..V8SandboxConfig::default() };
+    let mut bot = bot(main, config, Some(command()));
+    assert_eq!(bot.run_tick(&world(), USER).unwrap().outcome, V8TickOutcome::TimedOut);
+}
+
+#[test]
+fn visuals_over_the_limit_are_dropped_alone() {
+    let draw = "module.exports.loop = () => { Memory.a = 1; const text = 'x'.repeat(400000);
+        for (let x = 0; x < 100; x++) new RoomVisual('W' + x + 'N1').text(text, 1, 1); };";
+    let mut bot = bot(draw, V8SandboxConfig::default(), Some(command()));
+    let result = bot.run_tick(&world(), USER).unwrap();
+    assert_eq!(result.outcome, V8TickOutcome::Ok);
+    assert_eq!(result.output.visuals.len(), (16 << 20) / 400_100);
+    assert_eq!(result.output.raw_memory.unwrap(), br#"{"a":1}"#);
+}
+
+#[test]
+fn a_bot_outlasts_the_signals_that_stop_the_server() {
+    let world = world();
+    let mut bot = bot(BUSY_BOT, V8SandboxConfig::default(), Some(marked_command("signals")));
+    for name in ["-INT", "-TERM"] {
+        signal(process_of("signals"), name);
+    }
+    assert_eq!(bot.run_tick(&world, USER).unwrap().outcome, V8TickOutcome::Ok);
+}
+
+#[test]
+fn a_program_that_is_no_bot_is_an_error() {
+    let modules = [("main".to_owned(), JsModule::Text(String::new()))].into();
+    for program in ["true", "/nonexistent"] {
+        let command = WorkerCommand { program: program.into(), args: Vec::new() };
+        let started = V8BotInstance::launch(&modules, V8SandboxConfig::default(), Some(command));
+        assert!(started.is_err(), "{program}");
+    }
+}

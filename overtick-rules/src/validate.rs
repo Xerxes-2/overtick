@@ -2004,21 +2004,12 @@ fn validate_spawn_creep(
 /// Official `calcEnergyAvailable` counts whoever's spawns and extensions; only the processor
 /// then keeps the spawn owner's.
 fn energy_structures_available(room: &RoomState, ids: &[ObjId]) -> u32 {
-    let mut seen = Vec::with_capacity(ids.len());
-    let mut total = 0u32;
-    for &id in ids {
-        if seen.contains(&id) {
-            continue;
-        }
-        seen.push(id);
-        if let Some(s) = room.structure(id)
-            && !s.off
-            && matches!(s.structure_type(), StructureType::Spawn | StructureType::Extension)
-        {
-            total += s.store.amount(ResourceType::Energy);
-        }
-    }
-    total
+    let ids: BTreeSet<_> = ids.iter().collect();
+    let holds_energy = |s: &&Structure| {
+        !s.off && matches!(s.structure_type(), StructureType::Spawn | StructureType::Extension)
+    };
+    let listed = room.structures.iter().filter(holds_energy).filter(|s| ids.contains(&s.id));
+    listed.map(|s| s.store.amount(ResourceType::Energy)).sum()
 }
 
 /// Per-tick global intent validation context (mirrors `game/market.js` & `game/power-creeps.js`).

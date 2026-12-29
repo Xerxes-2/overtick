@@ -12,11 +12,20 @@ overtick-engine.workspace = true
 overtick-pathfinder.workspace = true
 overtick-rules.workspace = true
 overtick-types.workspace = true
+overtick-wire.workspace = true
 serde.workspace = true
 simd-json.workspace = true
 thiserror.workspace = true
 v8.workspace = true
 wasmparser.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+signal-hook.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["process"] }
+seccompiler.workspace = true
 
 [dev-dependencies]
 overtick-runtime-wasm.workspace = true

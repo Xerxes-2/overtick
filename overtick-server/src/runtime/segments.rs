@@ -88,8 +88,19 @@ impl Segments {
     pub(super) fn apply(&mut self, calls: BTreeMap<UserId, SegmentCalls>) {
         for (user, calls) in calls {
             let own = self.players.entry(user).or_default();
-            let written = calls.written.into_iter();
-            own.segments.extend(written.filter(|&(id, _)| !self.http_writes.contains(&(user, id))));
+            let mut written = calls.written;
+            written.retain(|&id, data| {
+                !self.http_writes.contains(&(user, id)) && own.segments.get(&id) != Some(data)
+            });
+            // A loaded segment without data is written on every tick.
+            let is_only_written = calls.active.is_none()
+                && calls.public.is_none()
+                && calls.default_public.is_none()
+                && calls.foreign.is_none();
+            if is_only_written && written.is_empty() {
+                continue;
+            }
+            own.segments.extend(written);
             if let Some(ids) = calls.active {
                 own.active_segments = ids;
             }

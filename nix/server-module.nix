@@ -89,6 +89,8 @@ in
         RestartSec = "5s";
         # One per open connection; the usual 1024 is soon reached by clients that never close theirs.
         LimitNOFILE = 65536;
+        # Without memory, the system ends the process of a bot first, not a reason to stop them all.
+        OOMPolicy = "continue";
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "strict";

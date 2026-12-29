@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use overtick_types::{BotOutput, GlobalIntent, Intent, RoomName, UserId};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,13 @@ impl Default for V8SandboxConfig {
     }
 }
 
+/// Starts a process that calls [`serve_bot`](crate::serve_bot).
+#[derive(Debug, Clone)]
+pub struct WorkerCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum V8Error {
     #[error("v8 init error: {0}")]
@@ -54,6 +61,8 @@ pub enum V8Error {
     HeapExhausted,
     #[error("v8 snapshot encode error: {0}")]
     Encode(#[from] simd_json::Error),
+    #[error("{0}")]
+    Process(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,4 +83,6 @@ pub struct V8TickResult {
     pub output: BotOutput,
     pub console_results: Vec<String>,
     pub console_error: Option<String>,
+    /// What its process took beyond the CPU it lost, in time that the tick waited or in CPU.
+    pub unbilled: Duration,
 }

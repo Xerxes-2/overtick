@@ -23,7 +23,7 @@ use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError};
 use overtick_sdk::NativeBotAdapter;
 use overtick_server::{
     HistoryConfig, JsModule, MemoryEdit, ServerConfig, ServerError, ServerState, SteamConfig,
-    StorageError, WorldStore,
+    StorageError, WorkerCommand, WorldStore,
 };
 use overtick_types::{
     StructureData, UserId,
@@ -96,6 +96,10 @@ enum Command {
     Serve(ServeArgs),
     /// Manage a running server, from the machine it runs on.
     Admin(admin::AdminArgs),
+    /// Runs the JavaScript bot that `serve` sends to the standard input.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    JsBot,
 }
 
 #[derive(Args)]
@@ -207,6 +211,8 @@ fn main() -> ExitCode {
         }
         Command::Serve(cfg) => try_run_serve(cfg),
         Command::Admin(cfg) => admin::run(&cfg),
+        #[cfg(unix)]
+        Command::JsBot => overtick_server::serve_bot().map_err(|e| ServerError::from(e).into()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -267,6 +273,7 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
         enable_season12: cfg.season12,
         closed_registration: cfg.closed_registration,
         wasm_only: cfg.wasm_only,
+        js_process: js_process(),
         history: cfg
             .history_dir
             .clone()
@@ -293,6 +300,11 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
         "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, season12={}, steam={steam})",
         cfg.bind, cfg.tick_ms, room_count, cfg.director, cfg.season12
     );
+    if !cfg.wasm_only && !cfg!(target_os = "linux") {
+        eprintln!(
+            "JavaScript bots are not locked in on this system: trust them, or use --wasm-only"
+        );
+    }
     if let Some(start) = cfg.start_at.filter(|s| s.at > SystemTime::now()) {
         println!("the world stands still until {}", start.text);
     }
@@ -309,6 +321,21 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
         overtick_server::serve(state, cfg.bind, Duration::from_millis(cfg.tick_ms)).await
     })?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn js_process() -> Option<WorkerCommand> {
+    // On Linux an upgrade may replace the file while this server still runs the old one.
+    let mut program = PathBuf::from("/proc/self/exe");
+    if !program.exists() {
+        program = std::env::current_exe().unwrap_or(program);
+    }
+    Some(WorkerCommand { program, args: vec!["js-bot".to_owned()] })
+}
+
+#[cfg(not(unix))]
+fn js_process() -> Option<WorkerCommand> {
+    None
 }
 
 fn generate_serve_world(cfg: &ServeArgs) -> World {

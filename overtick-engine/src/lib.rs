@@ -23,7 +23,7 @@ pub use meter::{ChainedMod, CpuMeter, NoopMod, RuleMod, UnlimitedMeter};
 pub use overtick_types::BotOutput;
 pub use room::{LoggedAction, LoggedActionKind, NpcMoveMemory, NpcPath, NpcRoute, Room};
 pub use room_objects::{format_user_id, parse_user_id, room_objects};
-pub use runtime::{Bot, IntentSink, SimRunner, SinkOutput, WorldSnapshot};
+pub use runtime::{Bot, IntentSink, SimRunner, SinkOutput, WorldSnapshot, add_bot_output};
 pub use screeps_json::{
     LoadedScreepsWorld, WorldLoadError, action_log_entry, load_screeps_world_json,
     load_screeps_world_str,

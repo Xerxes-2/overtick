@@ -7,7 +7,11 @@ use overtick_rules::GlobalPushes;
 use overtick_types::{
     BotOutput, CpuInfo, Creep, ErrorCode, ForeignSegment, GlobalIntent, Intent, MarketOrder, ObjId,
     RoomName, ServerRules, Structure, StructureType, Terrain, TickSnapshot, UserId,
-    constants::{MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH, append_visual},
+    constants::{
+        MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH, append_visual, validate_active_segments,
+        validate_foreign_segment, validate_raw_memory, validate_segment_id, validate_segment_ids,
+        validate_segment_write,
+    },
 };
 
 use crate::{
@@ -405,6 +409,56 @@ pub struct SinkOutput {
     pub bot: BotOutput,
 }
 
+/// Adds to `to` what `out` holds within the limits; `loaded` are the active segments of the tick.
+pub fn add_bot_output(to: &mut BotOutput, loaded: &BTreeMap<u8, String>, out: BotOutput) {
+    if let Some(mem) = out.raw_memory
+        && validate_raw_memory(&mem).is_ok()
+    {
+        to.raw_memory = Some(mem);
+    }
+    for (id, data) in out.segments {
+        let occupied = loaded.keys().chain(to.segments.keys()).copied();
+        if validate_segment_write(id, &data, occupied).is_ok() {
+            to.segments.insert(id, data);
+        }
+    }
+    add_segment_settings(to, out.active_segments, out.public_segments, out.default_public_segment);
+    if let Some((name, id)) = out.foreign_request
+        && validate_foreign_segment(&name, id).is_ok()
+    {
+        to.foreign_request = Some((name, id));
+    }
+    for (room, data) in out.visuals {
+        // The visual of no room is that of every room.
+        if room.is_empty() || room.parse::<RoomName>().is_ok() {
+            let entry = to.visuals.entry(room).or_default();
+            let _ = append_visual(entry, &data, ROOM_VISUAL_MAX_LENGTH);
+        }
+    }
+    if let Some(data) = out.map_visual {
+        let entry = to.map_visual.get_or_insert_default();
+        let _ = append_visual(entry, &data, MAP_VISUAL_MAX_LENGTH);
+    }
+    to.logs.extend(out.logs);
+}
+
+fn add_segment_settings(
+    to: &mut BotOutput,
+    active: Option<Vec<u8>>,
+    public: Option<Vec<u8>>,
+    default_public: Option<Option<u8>>,
+) {
+    if active.as_ref().is_some_and(|ids| validate_active_segments(ids).is_ok()) {
+        to.active_segments = active;
+    }
+    if public.as_ref().is_some_and(|ids| validate_segment_ids(ids).is_ok()) {
+        to.public_segments = public;
+    }
+    if default_public.is_some_and(|id| validate_segment_id(id).is_ok()) {
+        to.default_public_segment = default_public;
+    }
+}
+
 /// Zero-copy intent sink for Native Rust bots: synchronously validates every
 /// intent via single-source `validate_intent` and meters `0.2 CPU` per accepted intent.
 pub struct IntentSink<'a> {
@@ -506,35 +560,7 @@ impl<'a> IntentSink<'a> {
 
     /// Feeds a sandbox's output through the same limits a native bot's calls meet.
     pub fn accept_bot_output(&mut self, out: BotOutput) {
-        if let Some(mem) = out.raw_memory {
-            let _ = self.set_raw_memory(mem);
-        }
-        for (id, data) in out.segments {
-            let _ = self.write_segment(id, data);
-        }
-        if let Some(ids) = out.active_segments {
-            let _ = self.set_active_segments(ids);
-        }
-        if let Some(ids) = out.public_segments {
-            let _ = self.set_public_segments(ids);
-        }
-        if let Some(id) = out.default_public_segment {
-            let _ = self.set_default_public_segment(id);
-        }
-        if let Some((u, id)) = out.foreign_request {
-            let _ = self.set_active_foreign_segment((!u.is_empty()).then_some(u), id);
-        }
-        for (room, data) in out.visuals {
-            if let Ok(rn) = room.parse() {
-                let _ = self.add_room_visual(rn, &data);
-            }
-        }
-        if let Some(mv) = out.map_visual {
-            let _ = self.add_map_visual(&mv);
-        }
-        for msg in out.logs {
-            self.log(msg);
-        }
+        add_bot_output(&mut self.output.bot, self.snapshot.segments(), out);
     }
 
     /// Merges intents already validated by a sandbox runtime without re-validating them.

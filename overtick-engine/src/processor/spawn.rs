@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use overtick_rules::active_effect;
 use overtick_types::{
     BodyPartType, Creep, Direction, ObjId, Pos, PowerId, ResourceType, SpawnAction, SpawningCreep,
@@ -358,18 +360,13 @@ fn drain_structures_by_distance(
 }
 
 fn charge_explicit(room: &mut RoomState, owner: UserId, mut cost: u32, explicit: &[ObjId]) -> bool {
-    let mut indices = Vec::with_capacity(explicit.len());
-    for &id in explicit {
-        if let Some(idx) = room.structures.iter().position(|s| {
-            s.id == id
-                && !s.off
-                && s.owner == Some(owner)
-                && matches!(s.structure_type(), StructureType::Spawn | StructureType::Extension)
-        }) && !indices.contains(&idx)
-        {
-            indices.push(idx);
-        }
-    }
+    let structures = room.structures.iter().enumerate().filter(|(_, s)| {
+        !s.off
+            && s.owner == Some(owner)
+            && matches!(s.structure_type(), StructureType::Spawn | StructureType::Extension)
+    });
+    let mut unlisted: BTreeMap<_, _> = structures.map(|(i, s)| (s.id, i)).collect();
+    let indices: Vec<_> = explicit.iter().filter_map(|id| unlisted.remove(id)).collect();
     let total: u32 =
         indices.iter().map(|&i| room.structures[i].store.amount(ResourceType::Energy)).sum();
     if total < cost {

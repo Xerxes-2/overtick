@@ -4,6 +4,35 @@ What a bot or a server owner has to change, newest first.
 
 ## 0.2.11 — Unreleased
 
+**Servers**
+
+- On Linux and macOS, `overtick serve` runs each JavaScript bot in a process of its own, which gets
+  no environment variables. A bot that crashes V8 loses a tick, its `global` and 500 CPU; it used to
+  stop the server. On Linux such a process can open no file, connection or program. It needs `/proc`
+  and seccomp: where a container forbids them, JavaScript uploads are refused with an error.
+- Such a process takes about 120 MB for a mid-size bot, on top of the server.
+- The limits of time and memory stop loops such as `for (;;) list.push(new Array(1000).fill(1.5))`.
+  V8 ignored them there, so that one bot could take all memory of the machine.
+- A bot whose process keeps holding up the server, or uses much more CPU than it is billed, rests for
+  5 minutes.
+- In your own systemd unit, set `OOMPolicy=continue`. Without memory the system ends a bot first, and
+  systemd would then stop the server.
+
+**JavaScript bots**
+
+- As on the official server, the methods of a `store` cannot be replaced, and setting a segment that
+  is not loaded to `undefined` throws.
+- The game objects cost less CPU: a mid-size [Hivemind](https://github.com/Mirroar/hivemind) is
+  billed about a quarter less, intents aside.
+- On a Linux server, `Date` gives local times in UTC, whatever its time zone.
+
+**Tests and simulators**
+
+- In `overtick-server`, `ServerConfig::js_process` starts those processes. It is `None` by default,
+  which runs JavaScript bots in your own process as before: one that crashes V8 ends it.
+- In `overtick-runtime-v8`, `V8BotWorker::spawn_bundle` takes that command too, and terrains go in
+  an `Arc`.
+
 **Blackbox**
 
 - The Nix package of `overtick-blackbox` builds again: since 0.2.9 its tests failed in the sandbox.

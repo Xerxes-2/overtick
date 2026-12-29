@@ -1143,7 +1143,9 @@ pub fn validate_active_segments(ids: &[u8]) -> Result<(), ErrorCode> {
 }
 
 pub fn validate_segment_ids(ids: &[u8]) -> Result<(), ErrorCode> {
-    if ids.iter().any(|&id| usize::from(id) >= MEMORY_SEGMENT_COUNT) {
+    if ids.len() > MEMORY_SEGMENT_COUNT
+        || ids.iter().any(|&id| usize::from(id) >= MEMORY_SEGMENT_COUNT)
+    {
         Err(ErrorCode::InvalidArgs)
     } else {
         Ok(())

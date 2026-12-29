@@ -946,7 +946,7 @@ fn bridge_js_keeps_console_memory_writes_after_a_spawn_and_memory_flush() {
         let result = bot
             .run_owned_snapshot_with_console(
                 snap.to_tick_snapshot(),
-                snap.all_terrains(),
+                std::sync::Arc::new(snap.all_terrains()),
                 br#"{"old":1}"#.to_vec(),
                 &[console.to_owned()],
             )
@@ -983,7 +983,7 @@ fn bridge_js_refuses_memory_that_is_not_utf8() {
         let result = bridge_bot(&main, V8SandboxConfig::default())
             .run_owned_snapshot_with_console(
                 snap.to_tick_snapshot(),
-                snap.all_terrains(),
+                std::sync::Arc::new(snap.all_terrains()),
                 b"old".to_vec(),
                 &[],
             )
@@ -1476,7 +1476,7 @@ fn js_prototypes_cost_matrix_lodash_constants_segments_and_console() {
     let r1 = bot
         .run_owned_snapshot_with_console(
             snap1.to_tick_snapshot(),
-            snap1.all_terrains(),
+            std::sync::Arc::new(snap1.all_terrains()),
             vec![],
             &["'console:' + (Game.time + 1)".to_owned()],
         )
@@ -3146,7 +3146,7 @@ fn console_formatting_and_commands_follow_engine_console() {
     let res = bot
         .run_owned_snapshot_with_console(
             snap.to_tick_snapshot(),
-            snap.all_terrains(),
+            std::sync::Arc::new(snap.all_terrains()),
             Vec::new(),
             &["({ a: 1 })".to_owned(), "[1, 2]".to_owned()],
         )
@@ -3162,7 +3162,7 @@ fn console_formatting_and_commands_follow_engine_console() {
     let res = throwing
         .run_owned_snapshot_with_console(
             snap.to_tick_snapshot(),
-            snap.all_terrains(),
+            std::sync::Arc::new(snap.all_terrains()),
             Vec::new(),
             &["1 + 1".to_owned()],
         )
@@ -4084,4 +4084,27 @@ module.exports.loop = () => {
     ] {
         assert!(shim.contains(&format!("\nconst {name} = {value};\n")), "{name}");
     }
+}
+
+#[test]
+fn stores_and_segments_have_the_corner_cases_of_the_official_ones() {
+    let main = r#"'use strict'; module.exports.loop = () => {
+      const store = new Store({ store: { energy: 5 }, storeCapacity: 50 });
+      Store.prototype.getUsedCapacity = () => 777;
+      store.getCapacity = () => 777;
+      const { getCapacity } = store;
+      console.log(['energy', 'H'].map(store.getUsedCapacity), getCapacity(), store.getFreeCapacity());
+      if (Game.time === 1) RawMemory.setActiveSegments([3]);
+      if (Game.time === 3) RawMemory.segments[5] = undefined;
+    };"#;
+    let mut bot = V8BotInstance::from_main_js(main, V8SandboxConfig::default()).unwrap();
+    let mut world = World::new(1);
+    world.register_user(UserId(1), "alice");
+    let mut run = |time| {
+        world.time = time;
+        bot.run_tick(&world, UserId(1)).unwrap()
+    };
+    assert_eq!(run(1).output.logs, ["5,0 50 45"]);
+    assert_eq!(run(2).output.segments, [(3, String::new())].into());
+    assert!(matches!(run(3).outcome, V8TickOutcome::Exception(_)));
 }

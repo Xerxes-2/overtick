@@ -75,6 +75,13 @@ any replaces the module's defaults, `sector`, `director` and `tick-ms = 1000`.
 | `--start-at TIME` | Holds the world still until then; see below |
 | `--history-dir DIR`, `--history-ticks N` | Keeps room replays on disk, all of them or the last `N` ticks; see below |
 
+**JavaScript bots** each run in a process of their own, of about 120 MB for a
+mid-size bot. On Linux it can open no file or connection, so a player who breaks
+out of V8 does not reach your tokens. That needs `/proc` and seccomp, which
+Docker and systemd allow by default. On macOS the process is not locked, and on
+Windows there is none: let only people you trust upload JavaScript there, or use
+`--wasm-only`.
+
 The map flags only apply to a new world: once the `--db` file holds one, that
 one continues.
 

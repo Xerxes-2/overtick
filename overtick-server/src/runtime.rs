@@ -1,5 +1,6 @@
 mod admin;
 mod code_queue;
+mod js_rests;
 mod segments;
 mod shared_world;
 
@@ -16,6 +17,7 @@ use std::{
 pub use admin::PlayerSummary;
 use code_queue::CodeQueues;
 pub use code_queue::CodeTurn;
+use js_rests::JsRests;
 use overtick_engine::{
     ChainedMod, DirectorConfig, GlobalValidationCtx, IntentSink, RuleMod, Season12Mod,
     UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot, validate_global_intent,
@@ -23,7 +25,8 @@ use overtick_engine::{
 };
 use overtick_rules::has_open_exit_border;
 use overtick_runtime_v8::{
-    ForeignSegment, JsModule, RunningTick, V8BotWorker, V8Error, V8SandboxConfig, V8TickResult,
+    ForeignSegment, JsModule, RunningTick, V8BotInstance, V8BotWorker, V8Error, V8SandboxConfig,
+    V8TickResult, WorkerCommand,
 };
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
@@ -155,6 +158,9 @@ impl UserMessage {
 pub struct ServerConfig {
     pub sandbox: SandboxConfig,
     pub v8_sandbox: V8SandboxConfig,
+    /// Runs every JavaScript bot in a process of its own (Unix only). `None` runs them in this one,
+    /// where a bot that breaks out of V8 has all that the server has.
+    pub js_process: Option<WorkerCommand>,
     /// Save an atomic `redb` world snapshot every `snapshot_interval` ticks (`0` disables periodic saves).
     pub snapshot_interval: u32,
     /// Enable the deterministic ecosystem spawner (`PowerBank`, `Deposit`, `InvaderCore`, `Invader`).
@@ -179,6 +185,7 @@ impl Default for ServerConfig {
         Self {
             sandbox: SandboxConfig::default(),
             v8_sandbox: V8SandboxConfig::default(),
+            js_process: None,
             snapshot_interval: 20,
             enable_director: false,
             enable_season12: false,
@@ -272,6 +279,7 @@ struct BotTickBatch {
     map_visuals: BTreeMap<UserId, String>,
     updated_memories: BTreeMap<UserId, Vec<u8>>,
     segment_calls: BTreeMap<UserId, SegmentCalls>,
+    unbilled: Vec<(UserId, Duration)>,
 }
 
 const TOO_MANY_INTENTS: ServerError = ServerError::Rejected("too many actions in one tick");
@@ -511,6 +519,7 @@ struct ServerInner {
     hub: Mutex<SubscriptionHub>,
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_console: Mutex<BTreeMap<UserId, Vec<String>>>,
+    js_rests: Mutex<JsRests>,
     pending_memory_edits: Mutex<BTreeMap<UserId, PendingMemoryEdits>>,
     /// As last counted.
     player_count: AtomicUsize,
@@ -624,6 +633,7 @@ impl ServerState {
                 hub: Mutex::new(SubscriptionHub::default()),
                 recent_logs: Mutex::new(BTreeMap::new()),
                 pending_console: Mutex::new(BTreeMap::new()),
+                js_rests: Mutex::default(),
                 pending_memory_edits: Mutex::new(BTreeMap::new()),
                 player_count: AtomicUsize::new(0),
                 pending_ui_intents: Mutex::new(BTreeMap::new()),
@@ -833,7 +843,11 @@ impl ServerState {
         }
         let worker = match run {
             Some(modules) if matches!(modules.get("main"), Some(JsModule::Text(_))) => {
-                Some(V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?)
+                Some(V8BotWorker::spawn_bundle(
+                    modules.clone(),
+                    self.inner.config.v8_sandbox,
+                    self.inner.config.js_process.clone(),
+                )?)
             }
             _ => None,
         };
@@ -2286,7 +2300,26 @@ impl ServerState {
         run_v8_bots(&bots, v8_inputs, &mut batch);
 
         self.drain_unseated_console(&bots, &mut batch);
+        if let Ok(mut rests) = self.inner.js_rests.lock() {
+            for &(user, unbilled) in &batch.unbilled {
+                let must_rest = rests.charge(user, unbilled, Instant::now());
+                if must_rest && let Some(SeatedBot::V8(worker)) = bots.get(&user) {
+                    worker.stop();
+                }
+            }
+        }
         batch
+    }
+
+    fn is_resting(&self, user: UserId, batch: &mut BotTickBatch) -> bool {
+        let rests = self.inner.js_rests.lock();
+        let Some(left) = rests.map_or_default(|rests| rests.left(user, Instant::now())) else {
+            return false;
+        };
+        let error = format!("The script held up the server and rests for {} s", left.as_secs() + 1);
+        let outcome = BotRunOutcome { errors: vec![error], ..BotRunOutcome::default() };
+        record_bot_outcome(batch, user, outcome);
+        true
     }
 
     fn collect_bot_inputs(
@@ -2305,6 +2338,7 @@ impl ServerState {
         };
         let unsynced = self.inner.segments.write().map_or_default(|mut s| s.take_unsynced());
         let mut local = Vec::new();
+        let mut terrains = None;
         for (&user, seated) in bots.iter_mut() {
             let SeatedBot::V8(worker) = seated else {
                 local.push((user, seated));
@@ -2316,13 +2350,18 @@ impl ServerState {
             if !updates.is_empty() {
                 worker.sync_segment_updates(updates, None);
             }
+            if self.is_resting(user, batch) {
+                continue;
+            }
             let mem = self.raw_memory(user);
             let snapshot =
                 WorldSnapshot::for_user_with_memory(&world, user, &mem).with_rules(&rules);
             v8_inputs.push(V8TickInput {
                 user,
                 tick_snap: snapshot.to_tick_snapshot(),
-                terrains: snapshot.all_terrains(),
+                terrains: Arc::clone(
+                    terrains.get_or_insert_with(|| Arc::new(snapshot.all_terrains())),
+                ),
                 cmds: self.take_console_queue(user),
                 foreign: self.resolve_foreign_segment(&world, user),
                 mem,
@@ -2391,7 +2430,7 @@ impl ServerState {
             keys.into_iter().filter_map(|u| pending.remove(&u).map(|c| (u, c))).collect()
         };
         for (user, cmds) in unseated {
-            if cmds.is_empty() || self.inner.config.wasm_only {
+            if cmds.is_empty() || self.inner.config.wasm_only || self.is_resting(user, batch) {
                 continue;
             }
             self.eval_unseated_console(user, cmds, batch);
@@ -2405,13 +2444,15 @@ impl ServerState {
         let mem = self.raw_memory(user);
         let snapshot = WorldSnapshot::for_user_with_memory(&world, user, &mem);
         let tick_snap = snapshot.to_tick_snapshot();
-        let terrains = snapshot.all_terrains();
+        let terrains = Arc::new(snapshot.all_terrains());
         let foreign = self.resolve_foreign_segment(&world, user);
         let bucket = world.users.get(&user).map_or(CPU_BUCKET_SIZE, UserState::cpu_bucket);
         drop(world);
-        let Ok(mut inst) = overtick_runtime_v8::V8BotInstance::from_main_js(
-            "module.exports.loop = function() {};",
+        let idle = JsModule::Text("module.exports.loop = function() {};".to_owned());
+        let Ok(mut inst) = V8BotInstance::launch(
+            &BTreeMap::from([("main".to_owned(), idle)]),
             self.inner.config.v8_sandbox,
+            self.inner.config.js_process.clone(),
         ) else {
             return;
         };
@@ -2432,6 +2473,7 @@ impl ServerState {
                 console_results: res.console_results,
                 errors,
                 cpu_used: res.cpu_used,
+                unbilled: Some(res.unbilled),
                 ..BotRunOutcome::default()
             };
             batch.bucket_by_user.insert(user, res.cpu_bucket);
@@ -3120,7 +3162,7 @@ fn reload_persisted_bots(
         if config.wasm_only {
             return;
         }
-        match V8BotWorker::spawn_bundle(modules, config.v8_sandbox) {
+        match V8BotWorker::spawn_bundle(modules, config.v8_sandbox, config.js_process.clone()) {
             Ok(inst) => {
                 if let Some(u) = world.users.get(&uid) {
                     inst.set_cpu_bucket(u.cpu_bucket());
@@ -3172,6 +3214,8 @@ struct BotRunOutcome {
     cpu_used: f64,
     cpu_bucket: Option<f64>,
     cpu_limit_hit: bool,
+    /// Of a JavaScript bot that ran.
+    unbilled: Option<Duration>,
 }
 
 fn merge_visuals(dest: &mut BTreeMap<String, String>, incoming: BTreeMap<String, String>) {
@@ -3191,7 +3235,7 @@ fn merge_visuals(dest: &mut BTreeMap<String, String>, incoming: BTreeMap<String,
 struct V8TickInput {
     user: UserId,
     tick_snap: overtick_types::TickSnapshot,
-    terrains: BTreeMap<RoomName, overtick_types::Terrain>,
+    terrains: Arc<BTreeMap<RoomName, overtick_types::Terrain>>,
     mem: Vec<u8>,
     cmds: Vec<String>,
     foreign: Option<ForeignSegment>,
@@ -3379,6 +3423,7 @@ fn record_bot_outcome(batch: &mut BotTickBatch, user: UserId, mut outcome: BotRu
         batch.room_intents.entry(room_name).or_default().extend(list);
     }
     batch.global_intents.extend(outcome.globals);
+    batch.unbilled.extend(outcome.unbilled.map(|unbilled| (user, unbilled)));
 }
 
 fn run_non_v8_bot(snapshot: &WorldSnapshot<'_>, seated: &mut SeatedBot) -> BotRunOutcome {
@@ -3532,6 +3577,7 @@ fn v8_result_to_outcome(result: Result<V8TickResult, V8Error>) -> BotRunOutcome 
                 cpu_used: res.cpu_used,
                 cpu_bucket: Some(res.cpu_bucket),
                 cpu_limit_hit,
+                unbilled: Some(res.unbilled),
             }
         }
         Err(e) => BotRunOutcome { errors: vec![e.to_string()], ..BotRunOutcome::default() },
@@ -3563,6 +3609,23 @@ mod tests {
         assert!(state.resolve_branch(user, Some("notes")).is_some());
         state.upload_user_wasm(user, BOT).unwrap();
         assert!(state.seated_wasm(user).is_some());
+    }
+
+    #[test]
+    fn a_new_upload_does_not_end_the_rest_of_a_bot() {
+        let state = ServerState::new(World::new(1), None, ServerConfig::default()).unwrap();
+        let (user, _) = state.register_or_signin("alice").unwrap();
+        let ran = || {
+            let code = "module.exports.loop = () => { Memory.ran = (Memory.ran || 0) + 1; }";
+            state.upload_user_js(user, &[("main".to_owned(), code.to_owned())].into()).unwrap();
+            state.step_once();
+            state.raw_memory(user)
+        };
+        let hour = Duration::from_secs(3600);
+        assert!(state.inner.js_rests.lock().unwrap().charge(user, hour, Instant::now()));
+        assert_eq!(ran(), b"");
+        *state.inner.js_rests.lock().unwrap() = JsRests::default();
+        assert_eq!(ran(), br#"{"ran":1}"#);
     }
 
     #[test]

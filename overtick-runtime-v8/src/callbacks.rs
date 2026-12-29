@@ -1,16 +1,12 @@
 use std::{cell::Cell, collections::BTreeMap, sync::Arc};
 
-use overtick_engine::{
-    GlobalValidationCtx, IntentValidationCtx, ThreadClock, validate_global_intent_snapshot,
-    validate_visible_intent,
-};
+use overtick_engine::ThreadClock;
 use overtick_pathfinder::{
     CostMatrix, Goal, RoomDecision, SearchAbort, SearchOpts, WorldPos, search_checked,
 };
-use overtick_rules::{IntentCpu, creep_action_name, intent_cpu_slot, power_creep_action_name};
 use overtick_types::{
     BotOutput, ErrorCode, GlobalIntent, Intent, ObjId, Pos, ROOM_SIZE, RoomName, RoomStatusKind,
-    Terrain, TickSnapshot, TileTerrain, UserId,
+    Terrain, TickSnapshot, TileTerrain,
     constants::{
         INTER_SHARD_MEMORY_MAX_LENGTH, MAP_VISUAL_MAX_LENGTH, MEMORY_SEGMENT_COUNT,
         MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK, RAW_MEMORY_MAX_BYTES,
@@ -21,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{ForeignSegment, V8SandboxConfig},
+    intents::IntentQueue,
     memory::{cb_begin_instance, cb_end_instance, cb_track_memory, wasm_bytes},
 };
 
@@ -33,12 +30,7 @@ pub(crate) struct ActiveV8Tick {
     pub segments: BTreeMap<u8, String>,
     pub foreign_segment: Option<ForeignSegment>,
     pub terrains: Arc<BTreeMap<RoomName, Terrain>>,
-    pub validation_ctx: IntentValidationCtx,
-    pub global_ctx: GlobalValidationCtx,
-    pub accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
-    pub global_accepted: Vec<(UserId, GlobalIntent)>,
-    pub accepted_count: u32,
-    pub intent_cpu: IntentCpu,
+    pub queue: IntentQueue,
     pub cpu_limit: f64,
     pub cpu_bucket: f64,
     pub tick_limit: f64,
@@ -55,12 +47,12 @@ impl ActiveV8Tick {
 
     /// `Game.cpu.getUsed()`: the running intent charge, refunds included (runtime.js).
     pub(crate) fn cpu_used(&self) -> f64 {
-        self.compute_ms() + self.intent_cpu.running()
+        self.compute_ms() + self.queue.cpu.running()
     }
 
     /// Bucket charge: intents still standing at tick end (make.js `intentsCount`).
     pub(crate) fn billed_cpu(&self) -> f64 {
-        self.compute_ms() + self.intent_cpu.billed()
+        self.compute_ms() + self.queue.cpu.billed()
     }
 }
 
@@ -134,7 +126,9 @@ fn cb_submit_intent(
     args: v8::FunctionCallbackArguments<'_>,
     rv: v8::ReturnValue<'_>,
 ) {
-    on_intent(scope, args, rv, submit_validated_intent);
+    on_intent(scope, args, rv, |active, room, intent| {
+        active.queue.submit(&active.snapshot, room, intent)
+    });
 }
 
 /// Validates an intent without queueing or billing it.
@@ -143,19 +137,8 @@ fn cb_check_intent(
     args: v8::FunctionCallbackArguments<'_>,
     rv: v8::ReturnValue<'_>,
 ) {
-    on_intent(scope, args, rv, |scope, room_name, intent| {
-        let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
-        let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
-        let room = active.snapshot.rooms.get(&room_name).ok_or(ErrorCode::NotFound)?;
-        validate_visible_intent(
-            room,
-            &active.snapshot.rooms,
-            active.snapshot.time,
-            active.snapshot.user,
-            &intent,
-            &active.validation_ctx,
-            active.snapshot.terminal_network.as_ref(),
-        )
+    on_intent(scope, args, rv, |active, room, intent| {
+        active.queue.check(&active.snapshot, room, &intent)
     });
 }
 
@@ -163,14 +146,16 @@ fn on_intent(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
-    handle: impl FnOnce(&mut v8::PinScope<'_, '_>, RoomName, Intent) -> Result<(), ErrorCode>,
+    handle: impl FnOnce(&mut ActiveV8Tick, RoomName, Intent) -> Result<(), ErrorCode>,
 ) {
     let room_str = args.get(0).to_rust_string_lossy(scope);
     let mut intent_bytes = args.get(1).to_rust_string_lossy(scope).into_bytes();
 
     let code =
         match (room_str.parse::<RoomName>(), simd_json::from_slice::<Intent>(&mut intent_bytes)) {
-            (Ok(room_name), Ok(intent)) => handle(scope, room_name, intent),
+            (Ok(room_name), Ok(intent)) => {
+                active_tick(scope).and_then(|active| handle(active, room_name, intent))
+            }
             _ => Err(ErrorCode::InvalidArgs),
         };
     let ret = match code {
@@ -180,35 +165,9 @@ fn on_intent(
     rv.set_int32(ret);
 }
 
-fn submit_validated_intent(
-    scope: &mut v8::PinScope<'_, '_>,
-    room_name: RoomName,
-    mut intent: Intent,
-) -> Result<(), ErrorCode> {
+fn active_tick<'s>(scope: &'s mut v8::PinScope<'_, '_>) -> Result<&'s mut ActiveV8Tick, ErrorCode> {
     let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
-    let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
-    let user = active.snapshot.user;
-    if let Some(room) = active.snapshot.rooms.get(&room_name) {
-        intent = active.validation_ctx.named_spawn_site(room, user, &intent).unwrap_or(intent);
-        validate_visible_intent(
-            room,
-            &active.snapshot.rooms,
-            active.snapshot.time,
-            user,
-            &intent,
-            &active.validation_ctx,
-            active.snapshot.terminal_network.as_ref(),
-        )?;
-        active.validation_ctx.record_accepted_intent(room, user, &intent);
-    } else {
-        let sites = &active.snapshot.my_construction_sites;
-        let sites = sites.iter().filter(|(room, _)| *room == room_name).map(|(_, site)| site);
-        overtick_rules::validate_blind_intent(user, &intent, sites)?;
-    }
-    active.accepted_count += 1;
-    active.intent_cpu.charge(&intent);
-    overtick_rules::push_accepted(&mut active.accepted, room_name, user, intent);
-    Ok(())
+    slot.active.as_mut().ok_or(ErrorCode::Busy)
 }
 
 /// Bills an official `intents.push` that has no engine intent (`Game.notify`, the second
@@ -219,7 +178,7 @@ fn cb_charge_intent(
     _rv: v8::ReturnValue<'_>,
 ) {
     if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) {
-        active.intent_cpu.charge_push();
+        active.queue.cpu.charge_push();
     }
 }
 
@@ -232,61 +191,12 @@ fn cb_cancel_order(
     let actor_str = args.get(1).to_rust_string_lossy(scope);
     let action_name = args.get(2).to_rust_string_lossy(scope);
     let removed = match (room_str.parse::<RoomName>(), actor_str.parse::<ObjId>()) {
-        (Ok(room_name), Ok(actor_id)) => {
-            cancel_actor_order(scope, room_name, actor_id, &action_name)
-        }
+        (Ok(room_name), Ok(actor_id)) => active_tick(scope).is_ok_and(|active| {
+            active.queue.cancel(&active.snapshot, room_name, actor_id, &action_name)
+        }),
         _ => false,
     };
     rv.set_int32(if removed { 0 } else { i32::from(ErrorCode::NotFound.as_i8()) });
-}
-
-fn cancel_actor_order(
-    scope: &mut v8::PinScope<'_, '_>,
-    room_name: RoomName,
-    actor_id: ObjId,
-    action_name: &str,
-) -> bool {
-    let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) else {
-        return false;
-    };
-    let Some(list) = active.accepted.get_mut(&room_name) else {
-        return false;
-    };
-    let mut removed = None;
-    list.retain(|(_, intent)| {
-        let hit = intent_matches_cancel(intent, actor_id, action_name);
-        if hit {
-            removed = intent_cpu_slot(intent);
-        }
-        !hit
-    });
-    if let Some((_, name)) = removed {
-        active.intent_cpu.refund(actor_id, name);
-        // Rebuild `validation_ctx` so reverted intents (e.g. `claimController`) free GCL/site slots.
-        let mut rebuilt = overtick_engine::IntentValidationCtx::from_snapshot(&active.snapshot);
-        for (&rname, intents) in &active.accepted {
-            if let Some(room) = active.snapshot.rooms.get(&rname) {
-                for &(user, ref intent) in intents {
-                    rebuilt.record_accepted_intent(room, user, intent);
-                }
-            }
-        }
-        active.validation_ctx = rebuilt;
-        return true;
-    }
-    false
-}
-
-fn intent_matches_cancel(intent: &Intent, actor_id: ObjId, action_name: &str) -> bool {
-    match intent {
-        Intent::Creep { actor, action } if *actor == actor_id => {
-            creep_action_name(action) == action_name
-        }
-        Intent::PowerCreep { actor, action } if *actor == actor_id => {
-            power_creep_action_name(action) == action_name
-        }
-        _ => false,
-    }
 }
 
 fn cb_submit_global_intent(
@@ -296,7 +206,8 @@ fn cb_submit_global_intent(
 ) {
     let mut intent_bytes = args.get(0).to_rust_string_lossy(scope).into_bytes();
     let code = match simd_json::from_slice::<GlobalIntent>(&mut intent_bytes) {
-        Ok(intent) => submit_validated_global_intent(scope, intent),
+        Ok(intent) => active_tick(scope)
+            .and_then(|active| active.queue.submit_global(&active.snapshot, intent)),
         Err(_) => Err(ErrorCode::InvalidArgs),
     };
     let ret = match code {
@@ -304,22 +215,6 @@ fn cb_submit_global_intent(
         Err(err) => i32::from(err.as_i8()),
     };
     rv.set_int32(ret);
-}
-
-fn submit_validated_global_intent(
-    scope: &mut v8::PinScope<'_, '_>,
-    intent: GlobalIntent,
-) -> Result<(), ErrorCode> {
-    let slot = scope.get_slot_mut::<V8HostSlot>().ok_or(ErrorCode::Busy)?;
-    let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
-    validate_global_intent_snapshot(&active.snapshot, &intent, &active.global_ctx)?;
-    let user = active.snapshot.user;
-    active.global_ctx.record(user, &intent);
-    active.accepted_count += 1;
-    if active.intent_cpu.charge_global(&intent) {
-        active.global_accepted.push((user, intent));
-    }
-    Ok(())
 }
 
 fn cb_has_terminal_connection(
@@ -881,8 +776,8 @@ fn cb_set_intershard_memory(
 const MAX_ERROR_BYTES: usize = 16 * 1024;
 
 /// The server keeps errors and sends them to the client: a bot may throw a string of any size.
-pub(crate) fn capped_error(mut text: String) -> String {
-    text.truncate(text.floor_char_boundary(MAX_ERROR_BYTES));
+pub(crate) fn capped_error(text: String) -> String {
+    let mut text = capped_message(text, MAX_ERROR_BYTES);
     text.shrink_to_fit();
     text
 }
@@ -984,7 +879,12 @@ fn cb_console_result(
     push_capped_message(scope, args.get(0).to_rust_string_lossy(scope), true);
 }
 
-fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, mut msg: String, is_result: bool) {
+pub(crate) fn capped_message(mut text: String, max_bytes: usize) -> String {
+    text.truncate(text.floor_char_boundary(max_bytes));
+    text
+}
+
+fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, msg: String, is_result: bool) {
     let Some(slot) = scope.get_slot_mut::<V8HostSlot>() else {
         return;
     };
@@ -997,8 +897,7 @@ fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, mut msg: String, is_res
     if dest.len() >= max_logs {
         return;
     }
-    msg.truncate(msg.floor_char_boundary(max_bytes));
-    dest.push(msg);
+    dest.push(capped_message(msg, max_bytes));
 }
 
 fn cb_room_exists(

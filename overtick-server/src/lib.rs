@@ -29,7 +29,9 @@ use std::{
 
 use compio::net::TcpListener;
 use futures_util::future::{Either, select};
-pub use overtick_runtime_v8::JsModule;
+#[cfg(unix)]
+pub use overtick_runtime_v8::serve_bot;
+pub use overtick_runtime_v8::{JsModule, WorkerCommand};
 
 pub use crate::{
     diff::{RoomDiffTracker, compute_object_diff, serialize_room_objects},
