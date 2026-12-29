@@ -19,7 +19,7 @@ code=
 while read -r file; do
   case "$file" in
     "" | *.md | LICENSE | */LICENSE | .github/* | .editorconfig | .gitignore) ;;
-    scripts/ship.sh | scripts/gate.sh | scripts/reviewed.sh | scripts/release-notes.sh)
+    scripts/ship.sh | scripts/gate.sh | scripts/reviewed.sh | scripts/pr.sh | scripts/release-notes.sh)
       [ ! -e "$file" ] || bash -n "$file"
       ;;
     *) code=1 ;;

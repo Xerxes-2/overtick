@@ -75,7 +75,8 @@ to ship.
    - Else: rebase onto `BASE`, run `./scripts/gate.sh BASE` (its name in git), open
      a pull request. No agent to review with? Leave the `Reviewed` line out; a
      maintainer reviews.
-4. Merging a pull request: update its branch if it is behind `main`, review it
-   (`gh pr diff <n>`), and when CI's `check` is green, squash it with the author's
-   credit and your own `Reviewed` line.
+4. Merging a pull request: `./scripts/pr.sh <n>` shows the diff to review and the
+   command that then runs the gate on it, merged with `main`. That one prints the
+   command to squash it, which needs your own `Reviewed` line. CI is one more look,
+   not a condition.
 5. Release (tag, crates.io) only when asked.
