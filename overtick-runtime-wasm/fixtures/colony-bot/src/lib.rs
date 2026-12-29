@@ -94,6 +94,14 @@ impl ScreepsBot for ColonyBot {
                 obs_json: String::new(),
                 keyframe_segments: Vec::new(),
             });
+            out.flush();
+            let has_bomb = home.my_creeps().any(|c| c.name() == "boom");
+            assert!(
+                !has_bomb,
+                "boom after {} ticks, {} flags",
+                self.ticks_run,
+                world.flags().len()
+            );
         }
 
         if self.ticks_run == 1 {

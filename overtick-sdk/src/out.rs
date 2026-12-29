@@ -129,6 +129,8 @@ impl<'a> TickOut<'a> {
         self.backend.host_ext_notify(tag, payload);
     }
 
+    /// Call it before anything that may panic: a tick that does is recorded where this or the last
+    /// tick said to.
     pub fn set_blackbox(&mut self, cfg: BlackboxConfig) {
         self.backend.set_blackbox(cfg);
     }

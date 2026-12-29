@@ -35,12 +35,21 @@ pub struct TickHashes {
     pub actual_out: u64,
     pub expected_mem: u64,
     pub actual_mem: u64,
+    pub expected_panic: bool,
+    pub actual_panic: bool,
 }
 
 impl TickHashes {
     #[must_use]
     pub const fn matches(self) -> bool {
-        self.actual_out == self.expected_out && self.actual_mem == self.expected_mem
+        self.actual_out == self.expected_out
+            && self.actual_mem == self.expected_mem
+            && self.actual_panic == self.expected_panic
+    }
+
+    /// The heap is gone, and what was recorded next still had it.
+    const fn ends_replay(self) -> bool {
+        self.actual_panic && !self.expected_panic
     }
 }
 
@@ -49,6 +58,8 @@ pub struct ReplayReport {
     pub ticks: usize,
     pub mismatches: Vec<TickHashes>,
     pub details: Vec<TickReplayDetail>,
+    /// Where the bot died and the recorded one lived on, so that nothing after it is replayed.
+    pub died_at: Option<u32>,
     /// The bot saw plains there.
     pub without_terrain: Vec<RoomName>,
 }
@@ -95,6 +106,8 @@ pub struct DiffReport {
     pub head_live_mem_matches: usize,
     pub first_diff_tick: Option<u32>,
     pub diffs: Vec<TickDiff>,
+    /// Where a bot died and the recorded one lived on, so that nothing after it is compared.
+    pub died_at: Option<u32>,
     /// The bots saw plains there.
     pub without_terrain: Vec<RoomName>,
 }
@@ -108,6 +121,9 @@ pub struct TickDiff {
     pub base_mem: u64,
     pub head_mem: u64,
     pub live_mem: u64,
+    pub base_panic: bool,
+    pub head_panic: bool,
+    pub live_panic: bool,
     pub base_only: Vec<String>,
     pub head_only: Vec<String>,
     pub base_global_only: Vec<String>,
@@ -230,6 +246,7 @@ struct WasmRunner {
     mem: Memory,
     alloc: TypedFunc<i32, i32>,
     tick_fn: TypedFunc<(i32, i32), i32>,
+    panicked: bool,
 }
 
 impl WasmRunner {
@@ -264,11 +281,11 @@ impl WasmRunner {
             .get_typed_func(&mut store, EXPORT_TICK)
             .map_err(|e| BlackboxError::Msg(format!("missing {EXPORT_TICK}: {e}")))?;
         let without_terrain = BTreeSet::new();
-        Ok(Self { pre, terrain_dir, without_terrain, store, mem, alloc, tick_fn })
+        Ok(Self { pre, terrain_dir, without_terrain, store, mem, alloc, tick_fn, panicked: false })
     }
 
     fn step_tick(&mut self, pkt: &RecordPacket) -> Result<TickRun, BlackboxError> {
-        if pkt.is_cold_start() {
+        if pkt.is_cold_start() || self.panicked {
             let without_terrain = std::mem::take(&mut self.without_terrain);
             *self = Self::start(self.pre.clone(), self.terrain_dir.clone())?;
             self.without_terrain = without_terrain;
@@ -281,14 +298,18 @@ impl WasmRunner {
         self.mem
             .write(&mut self.store, ptr as usize, &pkt.tick_frame)
             .map_err(|e| BlackboxError::Msg(format!("mem write: {e}")))?;
-        let rc = self
-            .tick_fn
-            .call(&mut self.store, (ptr, pkt.tick_frame.len() as i32))
-            .map_err(|e| BlackboxError::Msg(format!("tick {}: {e}", pkt.tick)))?;
-        if rc != 0 {
-            return Err(BlackboxError::Msg(format!("tick {} returned rc={rc}", pkt.tick)));
-        }
+        let rc = self.tick_fn.call(&mut self.store, (ptr, pkt.tick_frame.len() as i32));
         let host = self.store.data_mut();
+        match rc {
+            Ok(0) => {}
+            Ok(rc) => {
+                return Err(BlackboxError::Msg(format!("tick {} returned rc={rc}", pkt.tick)));
+            }
+            Err(e) => {
+                self.panicked = true;
+                host.logs.push(format!("the bot died: {}", e.root_cause()));
+            }
+        }
         let mem_bytes = host
             .written_mem
             .as_deref()
@@ -310,6 +331,8 @@ impl WasmRunner {
                 actual_out: host.out_hash,
                 expected_mem: pkt.mem_hash,
                 actual_mem,
+                expected_panic: pkt.is_panicked(),
+                actual_panic: self.panicked,
             },
             intents: std::mem::take(&mut host.intents),
             global_intents: std::mem::take(&mut host.global_intents),
@@ -332,7 +355,8 @@ pub fn replay_parquet(
     for row in &rows {
         let pkt = decode_record_packet(&row.packet)?;
         let run = runner.step_tick(&pkt)?;
-        report.record_hashes(run.hashes, &opts.tick);
+        let hashes = run.hashes;
+        report.record_hashes(hashes, &opts.tick);
         if opts.capture_intents {
             let maybe_detail = decoder.decode_with_labels(&pkt, |_, labels| {
                 opts.tick
@@ -344,6 +368,10 @@ pub fn replay_parquet(
             }
         } else if opts.capture_logs && opts.tick.contains_tick(pkt.tick) {
             report.details.push(build_replay_detail(run, None, opts));
+        }
+        if hashes.ends_replay() {
+            report.died_at = Some(pkt.tick);
+            break;
         }
     }
     report.without_terrain = runner.without_terrain.into_iter().collect();
@@ -396,6 +424,7 @@ pub fn diff_parquet(
         head_live_mem_matches: 0,
         first_diff_tick: None,
         diffs: Vec::new(),
+        died_at: None,
         without_terrain: Vec::new(),
     };
 
@@ -419,6 +448,10 @@ pub fn diff_parquet(
         if let Some(diff) = maybe_diff {
             report.first_diff_tick.get_or_insert(pkt.tick);
             report.diffs.push(diff);
+        }
+        if base_run.hashes.ends_replay() || head_run.hashes.ends_replay() {
+            report.died_at = Some(pkt.tick);
+            break;
         }
     }
     base.without_terrain.append(&mut head.without_terrain);
@@ -454,7 +487,8 @@ fn compare_tick_runs(
         && !filtered
         && (base_run.hashes.actual_out != head_run.hashes.actual_out
             || base_run.hashes.actual_mem != head_run.hashes.actual_mem);
-    (intent_diff || hash_diff).then_some(TickDiff {
+    let panic_diff = base_run.hashes.actual_panic != head_run.hashes.actual_panic;
+    (intent_diff || hash_diff || panic_diff).then_some(TickDiff {
         tick: pkt.tick,
         base_out: base_run.hashes.actual_out,
         head_out: head_run.hashes.actual_out,
@@ -462,6 +496,9 @@ fn compare_tick_runs(
         base_mem: base_run.hashes.actual_mem,
         head_mem: head_run.hashes.actual_mem,
         live_mem: pkt.mem_hash,
+        base_panic: base_run.hashes.actual_panic,
+        head_panic: head_run.hashes.actual_panic,
+        live_panic: pkt.is_panicked(),
         base_only,
         head_only,
         base_global_only,
@@ -689,6 +726,8 @@ mod tests {
             actual_out: 1,
             expected_mem: 0,
             actual_mem: 0,
+            expected_panic: false,
+            actual_panic: false,
         };
         let selected = TickHashes { tick: 104, actual_out: 0, actual_mem: 1, ..warmup };
 

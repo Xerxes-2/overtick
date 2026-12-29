@@ -352,6 +352,19 @@ fn print_missing_terrain(rooms: &[RoomName]) {
 }
 
 #[cfg(feature = "replay")]
+fn panicked(bots: &[(&str, bool)]) -> String {
+    let dead: Vec<_> = bots.iter().filter(|(_, died)| *died).map(|(name, _)| *name).collect();
+    if dead.is_empty() { String::new() } else { format!(" PANICKED: {}", dead.join(", ")) }
+}
+
+#[cfg(feature = "replay")]
+fn print_death(died_at: Option<u32>) {
+    if let Some(tick) = died_at {
+        println!("stopped at t{tick}: the bot died there and the recorded one did not");
+    }
+}
+
+#[cfg(feature = "replay")]
 fn run_replay(
     wasm: &Path,
     input: &Path,
@@ -363,10 +376,16 @@ fn run_replay(
     print_missing_terrain(&report.without_terrain);
     for m in report.mismatches.iter().take(10) {
         println!(
-            "  DIFFER t{}: out {:016x} != {:016x}, mem {:016x} != {:016x}",
-            m.tick, m.expected_out, m.actual_out, m.expected_mem, m.actual_mem
+            "  DIFFER t{}: out {:016x} != {:016x}, mem {:016x} != {:016x}{}",
+            m.tick,
+            m.expected_out,
+            m.actual_out,
+            m.expected_mem,
+            m.actual_mem,
+            panicked(&[("live", m.expected_panic), ("here", m.actual_panic)])
         );
     }
+    print_death(report.died_at);
     for d in &report.details {
         print_replay_detail(d, opts.capture_intents, opts.capture_logs);
     }
@@ -385,8 +404,13 @@ fn print_replay_detail(
     let h = d.hashes;
     let mark = if h.matches() { "OK" } else { "DIFF" };
     println!(
-        "=== t{} [{mark}] out={:016x} (live {:016x}) mem={:016x} (live {:016x}) ===",
-        h.tick, h.actual_out, h.expected_out, h.actual_mem, h.expected_mem
+        "=== t{} [{mark}] out={:016x} (live {:016x}) mem={:016x} (live {:016x}){} ===",
+        h.tick,
+        h.actual_out,
+        h.expected_out,
+        h.actual_mem,
+        h.expected_mem,
+        panicked(&[("live", h.expected_panic), ("here", h.actual_panic)])
     );
     if show_intents {
         for line in &d.intents {
@@ -429,10 +453,18 @@ fn run_diff(
         report.ticks_compared,
     );
     print_missing_terrain(&report.without_terrain);
+    print_death(report.died_at);
     for d in report.diffs.iter().take(max_diffs) {
         println!(
-            "=== t{} out base={:016x} head={:016x} (live {:016x}) | mem base={:016x} head={:016x} (live {:016x}) ===",
-            d.tick, d.base_out, d.head_out, d.live_out, d.base_mem, d.head_mem, d.live_mem
+            "=== t{} out base={:016x} head={:016x} (live {:016x}) | mem base={:016x} head={:016x} (live {:016x}){} ===",
+            d.tick,
+            d.base_out,
+            d.head_out,
+            d.live_out,
+            d.base_mem,
+            d.head_mem,
+            d.live_mem,
+            panicked(&[("base", d.base_panic), ("head", d.head_panic), ("live", d.live_panic)])
         );
         for line in &d.base_only {
             println!("  - {line}");

@@ -5,6 +5,7 @@ pub(crate) mod guest {
         borrow::Cow,
         cell::{OnceCell, RefCell},
         collections::BTreeMap,
+        rc::Rc,
         sync::Once,
     };
 
@@ -23,8 +24,6 @@ pub(crate) mod guest {
             validate_segment_ids, validate_segment_write,
         },
     };
-    #[cfg(feature = "blackbox")]
-    use overtick_wire::record::HostExtRecord;
     use overtick_wire::{
         CHANNEL_COUNT, ChannelId, FrameCache, HOST_EXT_KEYFRAME_FLAG, HOST_EXT_ROOM_STATUS,
         TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK, TickBatch, TickFrame,
@@ -44,11 +43,13 @@ pub(crate) mod guest {
     use smol_str::SmolStr;
 
     #[cfg(feature = "blackbox")]
+    use crate::BlackboxConfig;
+    #[cfg(feature = "blackbox")]
     use crate::blackbox::capture::{
         CaptureState, TickCapture, encode_control_payload, encode_emit_payload,
     };
     use crate::{
-        BlackboxConfig, ScreepsBot, TickOut, WorldView,
+        ScreepsBot, TickOut, WorldView,
         out::WriteBackend,
         view::{ReadBackend, VisibleRoomsRef},
     };
@@ -76,7 +77,7 @@ pub(crate) mod guest {
     #[derive(Default)]
     struct ChannelCache {
         revs: [u64; CHANNEL_COUNT],
-        raw_memory: Option<Vec<u8>>,
+        raw_memory: Option<Rc<Vec<u8>>>,
         orders: Option<Vec<MarketOrder>>,
         market_history: Option<Vec<MarketHistoryEntry>>,
         transactions: Option<Vec<MarketTransaction>>,
@@ -192,15 +193,9 @@ pub(crate) mod guest {
         frame: TickFrame,
         is_keyframe: bool,
         is_cold_start: bool,
-        #[cfg(feature = "blackbox")]
-        capturing: bool,
-        #[cfg(feature = "blackbox")]
-        fetched_channels: RefCell<Vec<(ChannelId, Vec<u8>)>>,
-        #[cfg(feature = "blackbox")]
-        fetched_exts: RefCell<Vec<HostExtRecord>>,
         terrains: RefCell<BTreeMap<RoomName, Option<Terrain>>>,
         queried_status: RefCell<BTreeMap<RoomName, Option<RoomStatusInfo>>>,
-        raw_memory: OnceCell<Vec<u8>>,
+        raw_memory: OnceCell<Rc<Vec<u8>>>,
         orders: OnceCell<Vec<MarketOrder>>,
         market_history: OnceCell<Vec<MarketHistoryEntry>>,
         transactions: OnceCell<Vec<MarketTransaction>>,
@@ -222,7 +217,6 @@ pub(crate) mod guest {
             terrains: BTreeMap<RoomName, Option<Terrain>>,
             cache: &mut ChannelCache,
             kf_flags: KeyframeFlags,
-            #[cfg(feature = "blackbox")] capturing: bool,
         ) -> Self {
             let revs = frame.header.channel_revs;
             let r = |ch: ChannelId| (cache.revs[ch.index()], revs[ch.index()]);
@@ -258,12 +252,6 @@ pub(crate) mod guest {
                 frame,
                 is_keyframe: kf_flags.keyframe,
                 is_cold_start: kf_flags.cold_start,
-                #[cfg(feature = "blackbox")]
-                capturing,
-                #[cfg(feature = "blackbox")]
-                fetched_channels: RefCell::new(Vec::new()),
-                #[cfg(feature = "blackbox")]
-                fetched_exts: RefCell::new(Vec::new()),
                 terrains: RefCell::new(terrains),
                 queried_status: RefCell::new(BTreeMap::new()),
                 raw_memory,
@@ -286,9 +274,7 @@ pub(crate) mod guest {
         fn fetch_channel(&self, ch: ChannelId) -> Vec<u8> {
             let bytes = fetch_channel_bytes(ch);
             #[cfg(feature = "blackbox")]
-            if self.capturing {
-                self.fetched_channels.borrow_mut().push((ch, bytes.clone()));
-            }
+            capture(|cap| cap.channels.push((ch, bytes.clone())));
             bytes
         }
 
@@ -371,18 +357,14 @@ pub(crate) mod guest {
         fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool {
             let ans = host_has_terminal_connection(from, to);
             #[cfg(feature = "blackbox")]
-            if self.capturing {
+            capture(|cap| {
                 let mut inp = [0u8; 8];
                 inp[0..2].copy_from_slice(&from.wx.to_le_bytes());
                 inp[2..4].copy_from_slice(&from.wy.to_le_bytes());
                 inp[4..6].copy_from_slice(&to.wx.to_le_bytes());
                 inp[6..8].copy_from_slice(&to.wy.to_le_bytes());
-                self.fetched_exts.borrow_mut().push((
-                    HOST_EXT_TERMINAL_CONN,
-                    inp.to_vec(),
-                    vec![u8::from(ans)],
-                ));
-            }
+                cap.host_exts.push((HOST_EXT_TERMINAL_CONN, inp.to_vec(), vec![u8::from(ans)]));
+            });
             ans
         }
 
@@ -481,7 +463,7 @@ pub(crate) mod guest {
         }
 
         fn raw_memory(&self) -> &[u8] {
-            self.raw_memory.get_or_init(|| self.fetch_channel(ChannelId::RawMemory))
+            self.raw_memory.get_or_init(|| Rc::new(self.fetch_channel(ChannelId::RawMemory)))
         }
 
         fn segments(&self) -> &BTreeMap<u8, String> {
@@ -533,9 +515,7 @@ pub(crate) mod guest {
             }
             out.truncate(n as usize);
             #[cfg(feature = "blackbox")]
-            if self.capturing {
-                self.fetched_exts.borrow_mut().push((tag, input.to_vec(), out.clone()));
-            }
+            capture(|cap| cap.host_exts.push((tag, input.to_vec(), out.clone())));
             Some(out)
         }
 
@@ -563,9 +543,6 @@ pub(crate) mod guest {
         global_ctx: GlobalValidationCtx,
         out_buf: Vec<u8>,
         refusal_buf: Vec<u8>,
-        blackbox_cfg: Option<BlackboxConfig>,
-        #[cfg(feature = "blackbox")]
-        capture: TickCapture,
     }
 
     impl<'a> WasmWriteBackend<'a> {
@@ -583,9 +560,6 @@ pub(crate) mod guest {
                 global_ctx: GlobalValidationCtx::default(),
                 out_buf,
                 refusal_buf,
-                blackbox_cfg: None,
-                #[cfg(feature = "blackbox")]
-                capture: TickCapture::default(),
             }
         }
 
@@ -632,9 +606,7 @@ pub(crate) mod guest {
             self.pushed_count = 0;
             let refusal_slice = usize::try_from(n).ok().and_then(|n| self.refusal_buf.get(..n));
             #[cfg(feature = "blackbox")]
-            if self.read.is_some_and(|r| r.capturing) {
-                self.capture.record_flush(&self.batch, refusal_slice.unwrap_or(&[]));
-            }
+            capture(|cap| cap.record_flush(&self.batch, refusal_slice.unwrap_or(&[])));
             self.batch.clear();
             let decoded = refusal_slice.and_then(|bytes| decode_refusals(bytes).ok());
             let Some(mut refusals) = decoded else {
@@ -724,10 +696,6 @@ pub(crate) mod guest {
 
         fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
             validate_raw_memory(bytes)?;
-            #[cfg(feature = "blackbox")]
-            if self.read.is_some_and(|r| r.capturing) {
-                self.capture.written_mem = Some(bytes.to_vec());
-            }
             self.batch.updated_raw_memory = Some(bytes.to_vec());
             Ok(())
         }
@@ -806,77 +774,91 @@ pub(crate) mod guest {
             }
         }
 
+        #[cfg(feature = "blackbox")]
         fn set_blackbox(&mut self, cfg: BlackboxConfig) {
-            self.blackbox_cfg = Some(cfg);
+            with_running_tick(|cap| cap.cfg = Some(cfg));
+        }
+    }
+
+    /// The panic hook may run over a borrow of the guest's state, and must not panic itself.
+    #[cfg(feature = "blackbox")]
+    fn with_running_tick(f: impl FnOnce(&mut TickCapture)) {
+        GUEST.with(|cell| {
+            if let Ok(mut st) = cell.try_borrow_mut()
+                && let Some(cap) = st.blackbox.tick.as_mut()
+            {
+                f(cap);
+            }
+        });
+    }
+
+    #[cfg(feature = "blackbox")]
+    fn capture(add: impl FnOnce(&mut TickCapture)) {
+        with_running_tick(|cap| {
+            if cap.on {
+                add(cap);
+            }
+        });
+    }
+
+    #[cfg(feature = "blackbox")]
+    fn emit_payload(payload: &[u8]) {
+        unsafe {
+            let (at, len) = (payload.as_ptr() as usize as i32, payload.len() as i32);
+            let _ = host_ext(HOST_EXT_RECORD_EMIT, at, len, 0, 0);
         }
     }
 
     #[cfg(feature = "blackbox")]
-    fn emit_blackbox(
-        st: &mut GuestState,
-        cfg: Option<BlackboxConfig>,
-        tick: u32,
-        kf_flags: KeyframeFlags,
-        capturing: bool,
-        mut cap: TickCapture,
-        raw_mem: &[u8],
-    ) {
-        let Some(cfg) = cfg else {
-            if st.blackbox.active {
-                st.blackbox.active = false;
+    fn emit_blackbox(st: &mut GuestState, mut cap: TickCapture) {
+        let sink = st.blackbox.sink.take();
+        let was_active = sink.is_some();
+        let Some(cfg) = cap.cfg.take().or_else(|| sink.filter(|_| cap.panicked)) else {
+            if was_active {
                 st.blackbox.last_written_memory = None;
-                let payload = encode_control_payload(0, false);
-                unsafe {
-                    let _ = host_ext(
-                        HOST_EXT_RECORD_EMIT,
-                        payload.as_ptr() as usize as i32,
-                        payload.len() as i32,
-                        0,
-                        0,
-                    );
-                }
+                emit_payload(&encode_control_payload(0, false));
             }
             return;
         };
-        st.blackbox.active = true;
-        let payload = if capturing {
-            if kf_flags.keyframe && !cap.channels.iter().any(|(c, _)| *c == ChannelId::RoomStatus) {
-                cap.channels
-                    .push((ChannelId::RoomStatus, fetch_channel_bytes(ChannelId::RoomStatus)));
-            }
-            let keyframe_every = cfg.keyframe_every;
-            let record = encode_emit_payload(
-                cfg,
-                tick,
-                kf_flags,
-                &st.inbound_buf,
-                std::mem::take(&mut cap),
-                raw_mem,
-                st.blackbox.last_written_memory.as_deref(),
-            );
-            if let Some((out, next_mem)) = record {
-                if let Some(m) = next_mem {
-                    st.blackbox.last_written_memory = Some(m);
-                }
-                out
-            } else {
-                log_str(&format!("blackbox: tick {tick} is too large to record"));
-                // What follows cannot build on it.
-                st.blackbox.last_written_memory = None;
-                encode_control_payload(keyframe_every, !kf_flags.keyframe)
-            }
-        } else {
-            encode_control_payload(cfg.keyframe_every, true)
-        };
-        unsafe {
-            let _ = host_ext(
-                HOST_EXT_RECORD_EMIT,
-                payload.as_ptr() as usize as i32,
-                payload.len() as i32,
-                0,
-                0,
-            );
+        let keyframe_every = cfg.keyframe_every;
+        st.blackbox.sink = Some(BlackboxConfig {
+            sink_room: cfg.sink_room,
+            keyframe_every,
+            obs_json: String::new(),
+            keyframe_segments: Vec::new(),
+        });
+        if !cap.on {
+            emit_payload(&encode_control_payload(keyframe_every, true));
+            return;
         }
+        let (tick, is_keyframe) = (cap.time, cap.kf_flags.keyframe);
+        if is_keyframe && !cap.channels.iter().any(|(c, _)| *c == ChannelId::RoomStatus) {
+            cap.channels.push((ChannelId::RoomStatus, fetch_channel_bytes(ChannelId::RoomStatus)));
+        }
+        let prev_written = st.blackbox.last_written_memory.as_deref();
+        if let Some((out, next_mem)) = encode_emit_payload(cfg, &st.inbound_buf, cap, prev_written)
+        {
+            if next_mem.is_some() {
+                st.blackbox.last_written_memory = next_mem;
+            }
+            emit_payload(&out);
+        } else {
+            log_str(&format!("blackbox: tick {tick} is too large to record"));
+            // What follows cannot build on it.
+            st.blackbox.last_written_memory = None;
+            emit_payload(&encode_control_payload(keyframe_every, !is_keyframe));
+        }
+    }
+
+    #[cfg(feature = "blackbox")]
+    fn record_panicked_tick() {
+        GUEST.with(|cell| {
+            if let Ok(mut st) = cell.try_borrow_mut()
+                && let Some(cap) = st.blackbox.tick.take()
+            {
+                emit_blackbox(&mut st, TickCapture { panicked: true, ..cap });
+            }
+        });
     }
 
     fn log_str(message: &str) {
@@ -894,6 +876,8 @@ pub(crate) mod guest {
                 let mut write_be = WasmWriteBackend::new(None, Vec::new(), Vec::new());
                 B::on_panic(info, &mut TickOut::new(&mut write_be));
                 let _ = write_be.flush_now();
+                #[cfg(feature = "blackbox")]
+                record_panicked_tick();
             }));
         });
         B::before_decode();
@@ -946,21 +930,19 @@ pub(crate) mod guest {
         }
 
         let kf_flags = query_keyframe_flags();
+        let read_be = WasmReadBackend::new(frame, terrains, &mut channels, kf_flags);
         #[cfg(feature = "blackbox")]
-        let capturing = GUEST.with(|cell| {
-            let st = cell.borrow();
-            st.blackbox.active || kf_flags.cold_start
+        GUEST.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.blackbox.tick = Some(TickCapture {
+                time: read_be.time(),
+                kf_flags,
+                on: st.blackbox.sink.is_some() || kf_flags.cold_start,
+                held_memory: read_be.raw_memory.get().cloned(),
+                ..TickCapture::default()
+            });
         });
-        let tick = frame.header.time;
-        let read_be = WasmReadBackend::new(
-            frame,
-            terrains,
-            &mut channels,
-            kf_flags,
-            #[cfg(feature = "blackbox")]
-            capturing,
-        );
-        let (out_buf, refusal_buf, bb_cfg, _bb_cap) = {
+        let (out_buf, refusal_buf) = {
             let mut write_be = WasmWriteBackend::new(Some(&read_be), out_buf, refusal_buf);
             {
                 let world = WorldView::new(&read_be);
@@ -968,22 +950,8 @@ pub(crate) mod guest {
                 bot.tick(&world, &mut out);
             }
             let _ = write_be.flush_now();
-            #[cfg(feature = "blackbox")]
-            let cap = write_be.capture;
-            #[cfg(not(feature = "blackbox"))]
-            let cap = ();
-            (write_be.out_buf, write_be.refusal_buf, write_be.blackbox_cfg, cap)
+            (write_be.out_buf, write_be.refusal_buf)
         };
-        #[cfg(feature = "blackbox")]
-        let (bb_raw_mem, bb_cap) = {
-            let mut cap = _bb_cap;
-            cap.channels = read_be.fetched_channels.take();
-            cap.host_exts = read_be.fetched_exts.take();
-            let raw_mem = read_be.raw_memory.get().cloned().unwrap_or_default();
-            (raw_mem, cap)
-        };
-        #[cfg(not(feature = "blackbox"))]
-        let _ = (tick, bb_cfg);
         GUEST.with(|cell| {
             let mut st = cell.borrow_mut();
             st.channels = channels;
@@ -991,7 +959,9 @@ pub(crate) mod guest {
             st.out_buf = out_buf;
             st.refusal_buf = refusal_buf;
             #[cfg(feature = "blackbox")]
-            emit_blackbox(&mut st, bb_cfg, tick, kf_flags, capturing, bb_cap, &bb_raw_mem);
+            if let Some(cap) = st.blackbox.tick.take() {
+                emit_blackbox(&mut st, cap);
+            }
         });
         TICK_OK
     }

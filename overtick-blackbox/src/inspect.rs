@@ -56,6 +56,7 @@ pub struct InspectFilter {
 pub struct TickInspection {
     pub tick: u32,
     pub is_keyframe: bool,
+    pub is_panicked: bool,
     pub cpu: Option<f64>,
     pub bucket: Option<i32>,
     pub fault_count: u16,
@@ -672,7 +673,7 @@ pub fn inspect_parquet(
             filter
                 .tick
                 .contains_tick(pkt.tick)
-                .then(|| build_tick_inspection(&row.meta, frame, labels, tick_mem, filter))
+                .then(|| build_tick_inspection(&row.meta, &pkt, frame, labels, tick_mem, filter))
         })?;
         if let Some(insp) = maybe_insp {
             out.push(insp);
@@ -695,6 +696,7 @@ fn extract_tick_memory(pkt: &RecordPacket) -> Result<Option<String>, BlackboxErr
 
 fn build_tick_inspection(
     meta: &crate::schema::TickSummary,
+    pkt: &RecordPacket,
     frame: &TickFrame,
     labels: &EntityLabels,
     memory: Option<String>,
@@ -725,6 +727,7 @@ fn build_tick_inspection(
     TickInspection {
         tick: meta.tick,
         is_keyframe: meta.is_keyframe,
+        is_panicked: pkt.is_panicked(),
         cpu: meta.cpu,
         bucket: meta.bucket,
         fault_count: meta.fault_count,
@@ -871,9 +874,10 @@ pub fn render_inspection(insp: &TickInspection) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "=== t{} {} cpu={:.2} bucket={} rooms={} faults={} ref={} out={} mem={} ===",
+        "=== t{} {}{} cpu={:.2} bucket={} rooms={} faults={} ref={} out={} mem={} ===",
         insp.tick,
         if insp.is_keyframe { "KF" } else { "  " },
+        if insp.is_panicked { " PANICKED" } else { "" },
         insp.cpu.unwrap_or(0.0),
         insp.bucket.unwrap_or(0),
         insp.room_count,

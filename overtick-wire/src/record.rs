@@ -8,6 +8,7 @@ pub const RECORD_MAGIC: u32 = 0x4F54_5202;
 pub const RECORD_FLAG_KEYFRAME: u8 = 1;
 pub const RECORD_FLAG_COLD_START: u8 = 2;
 pub const RECORD_FLAG_MEM_ELIDED: u8 = 4;
+pub const RECORD_FLAG_PANICKED: u8 = 8;
 
 /// Console expression that makes the next tick a keyframe.
 pub const KEYFRAME_EXPRESSION: &str = "globalThis.__otKeyframe = true;";
@@ -68,6 +69,11 @@ impl RecordPacket {
     #[must_use]
     pub const fn is_mem_elided(&self) -> bool {
         (self.flags & RECORD_FLAG_MEM_ELIDED) != 0
+    }
+
+    #[must_use]
+    pub const fn is_panicked(&self) -> bool {
+        (self.flags & RECORD_FLAG_PANICKED) != 0
     }
 }
 

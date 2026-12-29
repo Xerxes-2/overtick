@@ -8,11 +8,15 @@ What a bot or a server owner has to change, newest first.
 
 - `bridge.js` gives a power creep's tombstone the levels of its powers, which were always empty.
   Copy the new file into your bot.
+- The blackbox records the tick a bot panics in, once the bot is built with the new SDK. Call
+  `set_blackbox` first in the tick. A panic hook of your own replaces this.
 
 **Blackbox**
 
 - `collect` spreads its terrain requests over the API's rate limit, waits when it is refused and
   fetches the rooms in sight first. It used up the limit of its token for every other tool.
+- `replay` and `diff` go on after a tick the recorded bot panicked in, and stop with a report, not
+  an error, where only the replayed one does. `inspect` marks such ticks.
 - `diff --fail-on-diff` exits 1 if the two builds differ on any compared tick.
 - A command that fails exits 2, no longer 1: that now only means a difference in `replay` or `diff`.
 

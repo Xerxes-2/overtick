@@ -40,7 +40,7 @@ pub trait ScreepsBot {
     /// What the tick already flushed stands; what it only queued is gone. `out` starts empty,
     /// skips local validation and is flushed on return. The bot itself is still borrowed by the
     /// tick that panicked, so anything to save has to be in a `static`. A hook the bot sets
-    /// replaces this one.
+    /// replaces this one, which also records the tick for the `blackbox`.
     fn on_panic(info: &std::panic::PanicHookInfo<'_>, out: &mut TickOut<'_>)
     where
         Self: Sized,

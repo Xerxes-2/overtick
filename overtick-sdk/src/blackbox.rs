@@ -10,7 +10,7 @@ pub struct BlackboxConfig {
 
 #[cfg(all(feature = "blackbox", target_arch = "wasm32"))]
 pub(crate) mod capture {
-    use std::io::Write;
+    use std::{io::Write, rc::Rc};
 
     use base64::{Engine, engine::general_purpose::STANDARD};
     use flate2::{Compression, write::DeflateEncoder};
@@ -19,8 +19,8 @@ pub(crate) mod capture {
         ChannelId,
         codec::Writer,
         record::{
-            HostExtRecord, KeyframeFlags, RecordPacket, combine_hash, encode_record_packet,
-            fnv1a64, format_visual_lines, hash_batch_decisions,
+            HostExtRecord, KeyframeFlags, RECORD_FLAG_PANICKED, RecordPacket, combine_hash,
+            encode_record_packet, fnv1a64, format_visual_lines, hash_batch_decisions,
         },
     };
 
@@ -28,12 +28,23 @@ pub(crate) mod capture {
 
     #[derive(Debug, Default)]
     pub(crate) struct CaptureState {
-        pub active: bool,
+        /// Where the last tick was recorded to, for one that panics before it says so itself.
+        pub sink: Option<BlackboxConfig>,
         pub last_written_memory: Option<Vec<u8>>,
+        /// The running tick. Here and not on its stack, so that the panic hook can record it.
+        pub tick: Option<TickCapture>,
     }
 
     #[derive(Debug, Default)]
     pub(crate) struct TickCapture {
+        pub time: u32,
+        pub kf_flags: KeyframeFlags,
+        pub cfg: Option<BlackboxConfig>,
+        /// Off on a tick whose bot may not want it recorded, of which only `cfg` is kept.
+        pub on: bool,
+        /// Raw Memory held from an earlier tick, so not among `channels`.
+        pub held_memory: Option<Rc<Vec<u8>>>,
+        pub panicked: bool,
         pub channels: Vec<(ChannelId, Vec<u8>)>,
         pub host_exts: Vec<HostExtRecord>,
         pub out_hash: u64,
@@ -49,6 +60,15 @@ pub(crate) mod capture {
         ) {
             self.out_hash = combine_hash(self.out_hash, hash_batch_decisions(batch));
             self.refusals.push(refusal_bytes.to_vec());
+            if batch.updated_raw_memory.is_some() {
+                self.written_mem.clone_from(&batch.updated_raw_memory);
+            }
+        }
+
+        fn read_memory(&self) -> &[u8] {
+            let fetched = self.channels.iter().find(|(ch, _)| *ch == ChannelId::RawMemory);
+            let held = || self.held_memory.as_deref().map_or(&[][..], Vec::as_slice);
+            fetched.map_or_else(held, |(_, data)| data.as_slice())
         }
     }
 
@@ -67,13 +87,16 @@ pub(crate) mod capture {
     #[must_use]
     pub(crate) fn encode_emit_payload(
         cfg: BlackboxConfig,
-        tick: u32,
-        kf_flags: KeyframeFlags,
         tick_frame: &[u8],
         mut cap: TickCapture,
-        raw_mem: &[u8],
         prev_written: Option<&[u8]>,
     ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        let (tick, kf_flags) = (cap.time, cap.kf_flags);
+        let mem_hash = fnv1a64(cap.written_mem.as_deref().unwrap_or_else(|| cap.read_memory()));
+        let next_written = cap
+            .written_mem
+            .take()
+            .or_else(|| kf_flags.keyframe.then(|| cap.read_memory().to_vec()));
         let mut mem_elided = false;
         if !kf_flags.keyframe
             && let Some(prev) = prev_written
@@ -83,10 +106,8 @@ pub(crate) mod capture {
                 .retain(|(ch, data)| !(*ch == ChannelId::RawMemory && data.as_slice() == prev));
             mem_elided = cap.channels.len() < before;
         }
-        let flags = kf_flags.to_flags_byte(mem_elided);
-        let mem_bytes = cap.written_mem.as_deref().unwrap_or(raw_mem);
-        let mem_hash = fnv1a64(mem_bytes);
-        let next_written = cap.written_mem.or_else(|| kf_flags.keyframe.then(|| raw_mem.to_vec()));
+        let panicked = if cap.panicked { RECORD_FLAG_PANICKED } else { 0 };
+        let flags = kf_flags.to_flags_byte(mem_elided) | panicked;
         let pkt = RecordPacket {
             tick,
             flags,
