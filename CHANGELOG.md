@@ -2,7 +2,7 @@
 
 What a bot or a server owner has to change, newest first.
 
-## 0.2.10 — Unreleased
+## 0.2.10 — 2026-12-29
 
 **Servers**
 
@@ -13,7 +13,8 @@ What a bot or a server owner has to change, newest first.
 **Tests and simulators**
 
 - In `overtick-server`, `SubscriptionHub::unsubscribe_room` and `remove_client` return nothing:
-  the hub forgets such rooms itself. `publish_room_with_overlays` is no longer public.
+  the hub forgets rooms without observers itself. `publish_room_with_overlays` and
+  `UserRoomOverlay` are no longer public.
 
 ## 0.2.9 — 2026-12-29
 
