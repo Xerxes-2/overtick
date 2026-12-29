@@ -2,14 +2,14 @@
 
 What a bot or a server owner has to change, newest first.
 
-## Unreleased
+## 0.2.13 — 2026-12-30
 
 **Servers**
 
 - Players are ranked by control points and power: on a page at the server's own address, and on the
   official client's rank pages, which "Compare yourselves" in `docs/SERVER.md` says how to open.
 - `overtick admin new-world` starts another world with the same players and code, and archives the
-  old one with its replays.
+  old one with its replays. "A new world" in `docs/SERVER.md` says what is reset.
 
 ## 0.2.12 — 2026-12-30
 
