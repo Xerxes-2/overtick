@@ -2306,7 +2306,68 @@ async fn get_json(app: &axum::Router, uri: &str) -> Value {
 }
 
 #[compio::test]
-async fn power_creep_leaderboard_invader_notify_and_global_intent_endpoints() {
+async fn leaderboards_rank_who_has_scored() {
+    let mut world = World::new(1);
+    for (id, name, gcl, power) in
+        [(10, "alice", 500, 0), (11, "bob", 900, 70), (12, "carol", 500, 0), (13, "dave", 0, 0)]
+    {
+        world.register_user(UserId(id), name);
+        let user = world.users.get_mut(&UserId(id)).unwrap();
+        (user.gcl, user.power) = (gcl, power);
+    }
+    world.register_user(UserId::INVADER, "Invader");
+    world.users.get_mut(&UserId::INVADER).unwrap().gcl = 9999;
+    for id in 100..125 {
+        world.register_user(UserId(id), format!("miner{id}"));
+        world.users.get_mut(&UserId(id)).unwrap().power = 1;
+    }
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let app = build_router(state);
+    let get = |uri: &'static str| get_json(&app, uri);
+    let ranks = |page: &Value| -> Vec<(u64, u64, String)> {
+        let row = |e: &Value| {
+            let name = &page["users"][e["user"].as_str().unwrap()]["username"];
+            (
+                e["rank"].as_u64().unwrap(),
+                e["score"].as_u64().unwrap(),
+                name.as_str().unwrap().to_owned(),
+            )
+        };
+        page["list"].as_array().unwrap().iter().map(row).collect()
+    };
+    let is = |rank, score, name: &str| (rank, score, name.to_owned());
+
+    let seasons = get("/api/leaderboard/seasons").await;
+    assert_eq!(seasons["seasons"][0]["_id"], "world");
+    // The client's first page asks for `offset=NaN`.
+    let all = get("/api/leaderboard/list?mode=world&season=world&offset=NaN&limit=10").await;
+    assert_eq!(all["count"], 3);
+    assert_eq!(ranks(&all), [is(0, 900, "bob"), is(1, 500, "alice"), is(2, 500, "carol")]);
+    let next = get("/api/leaderboard/list?mode=world&season=world&offset=2&limit=2").await;
+    assert_eq!((next["count"].as_u64(), ranks(&next)), (Some(3), vec![is(2, 500, "carol")]));
+    let power = get("/api/leaderboard/list?mode=power&limit=100").await;
+    assert_eq!((power["count"].as_u64(), ranks(&power).len()), (Some(26), 20));
+    assert_eq!(ranks(&power)[..2], [is(0, 70, "bob"), is(1, 1, "miner100")]);
+    for other in ["mode=arena&season=world", "mode=world&season=2020-01", "season=world"] {
+        let page = get_json(&app, &format!("/api/leaderboard/list?{other}")).await;
+        assert_eq!((page["count"].as_u64(), ranks(&page)), (Some(0), vec![]), "{other}");
+    }
+
+    let carol = get("/api/leaderboard/find?mode=world&season=world&username=Carol").await;
+    assert_eq!((carol["ok"].as_u64(), carol["rank"].as_u64()), (Some(1), Some(2)));
+    let profile = get("/api/leaderboard/find?mode=power&username=bob").await;
+    assert_eq!(
+        (&profile["list"][0]["season"], &profile["list"][0]["score"]),
+        (&json!("world"), &json!(70))
+    );
+    let unranked = get("/api/leaderboard/find?mode=power&username=alice").await;
+    assert_eq!(unranked["list"].as_array().map(Vec::len), Some(0));
+    let nobody = get("/api/leaderboard/find?mode=world&season=world&username=dave").await;
+    assert_eq!(nobody["error"], "result not found");
+}
+
+#[compio::test]
+async fn power_creep_invader_notify_and_global_intent_endpoints() {
     let alice = UserId(10);
     let (mut world, r1, _) = make_server_world(alice);
     world.users.get_mut(&alice).unwrap().power = 10_000_000;
@@ -2314,13 +2375,6 @@ async fn power_creep_leaderboard_invader_notify_and_global_intent_endpoints() {
     let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
     let app = build_router(state.clone());
     let (_, tok) = state.register_or_signin("alice").unwrap();
-
-    let lb = get_json(&app, "/api/leaderboard/list?mode=world&season=x").await;
-    assert_eq!((lb["count"].as_u64(), lb["list"].as_array().map(Vec::len)), (Some(0), Some(0)));
-    let find = get_json(&app, "/api/leaderboard/find?mode=world&username=alice&season=2020").await;
-    assert_eq!(find["error"], "result not found");
-    let seasons = get_json(&app, "/api/leaderboard/seasons").await;
-    assert_eq!(seasons["seasons"][0]["_id"], "empty1");
 
     let pc = |body: Value, path: &'static str| {
         let (app, tok) = (app.clone(), tok.clone());

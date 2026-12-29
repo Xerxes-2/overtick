@@ -2,6 +2,13 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- Players are ranked by control points and power: on a page at the server's own address, and on the
+  official client's rank pages, which "Compare yourselves" in `docs/SERVER.md` says how to open.
+
 ## 0.2.12 — 2026-12-30
 
 **Servers**

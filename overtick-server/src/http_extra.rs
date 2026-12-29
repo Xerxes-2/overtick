@@ -779,7 +779,7 @@ struct PageQuery {
 }
 
 /// JS `parseInt(s) || 0` for a non-negative page index.
-fn parse_page(raw: Option<&str>) -> usize {
+pub(crate) fn parse_page(raw: Option<&str>) -> usize {
     let s = raw.unwrap_or("").trim_start();
     let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     s[..end].parse().unwrap_or(0)

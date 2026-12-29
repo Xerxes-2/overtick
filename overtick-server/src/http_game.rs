@@ -17,8 +17,7 @@ use simd_json::{OwnedValue as Value, json, prelude::*};
 
 use crate::{
     http::{
-        Json, Query, extract_auth_user, js_truthy, parse_room_coordinate, parse_room_name,
-        parse_uint,
+        Json, extract_auth_user, js_truthy, parse_room_coordinate, parse_room_name, parse_uint,
     },
     http_extra::{api_user_power_creeps, js_to_number},
     runtime::{CodeTurn, Permit, ServerError, ServerState},
@@ -28,9 +27,6 @@ type ApiResult = Result<Value, ServerError>;
 
 pub(crate) fn mount_game_routes(router: Router<ServerState>) -> Router<ServerState> {
     router
-        .route("/api/leaderboard/list", get(api_leaderboard_list))
-        .route("/api/leaderboard/find", get(api_leaderboard_find))
-        .route("/api/leaderboard/seasons", get(api_leaderboard_seasons))
         .route("/api/game/power-creeps/list", get(api_user_power_creeps))
         .route("/api/game/power-creeps/create", post(api_pc_create))
         .route("/api/game/power-creeps/delete", post(api_pc_delete))
@@ -105,29 +101,6 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 const fn reject(msg: &'static str) -> ServerError {
     ServerError::Rejected(msg)
-}
-
-async fn api_leaderboard_list() -> Json<Value> {
-    Json(json!({ "ok": 1, "list": [], "count": 0, "users": {} }))
-}
-
-#[derive(Deserialize)]
-struct LeaderboardFindQuery {
-    season: Option<String>,
-}
-
-async fn api_leaderboard_find(Query(q): Query<LeaderboardFindQuery>) -> Json<Value> {
-    if q.season.is_some_and(|s| !s.is_empty()) {
-        return Json(json!({ "error": "result not found" }));
-    }
-    Json(json!({ "ok": 1, "list": [] }))
-}
-
-async fn api_leaderboard_seasons() -> Json<Value> {
-    Json(json!({
-        "ok": 1,
-        "seasons": [{ "_id": "empty1", "name": "—" }, { "_id": "empty2", "name": "—" }],
-    }))
 }
 
 /// Official `calcFreePowerLevels`: GPL minus one level per creep plus each creep's level.

@@ -203,6 +203,17 @@ jq -n --rawfile main main.js '{branch: "default", modules: {main: $main}}' |
 Both answer `{"ok":1,…}` on success, and `{"error":…}` with the reason
 otherwise.
 
+### 3. Compare yourselves
+
+`http://HOST:21025/` in a browser ranks the players of this world by the control
+points and the power they have. The game has these pages too, but links to
+them on the official server only. If you play in JavaScript, enter this in the
+console and click the answer; `power` instead of `world` opens the other one:
+
+```js
+"<a href='#!/rank/world'>rank</a>"
+```
+
 ### If you cannot sign in
 
 | Message | Cause |

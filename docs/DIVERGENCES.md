@@ -111,6 +111,7 @@ ordering:
 | Auth token | `X-Token` rotated on responses | Fixed per session | `overtick-server/src/auth.rs` |
 | Room/map subscriptions | Require auth; limit per user; over-limit rooms chosen by shuffle each tick | Work without auth; limit per connection; oldest subscriptions keep streaming, later ones get `err@` until resumed | `overtick-server/src/hub.rs` |
 | Diff nested removals | Removed key dropped | Sent as `null` (our serializer omits zero subkeys official keeps, so dropping would leave stale client values) | `overtick-server/src/diff.rs` |
+| Leaderboards | Private backend answers with empty lists; the MMO ranks what a month added | Rank the GCL and GPL points of the whole world, its one season, though the client's page says monthly | `overtick-server/src/leaderboard.rs` |
 | `create-construction` | Returns site `_id` | `{ok:1}`; the site is created at the next tick | `overtick-server/src/http.rs` |
 | `create-flag` | A fractional `x`/`y` passes `_.isNumber` and is stored | `{error:"invalid params"}`: a flag sits on a tile | `overtick-server/src/http_extra.rs` |
 | `notifyWhenAttacked` | Flag stored, attack e-mails sent | Validated only; no notifications | `overtick-runtime-v8/src/shim.js`, `overtick-server/src/http_game.rs` |

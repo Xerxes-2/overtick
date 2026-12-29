@@ -10,6 +10,7 @@ pub mod http;
 mod http_extra;
 mod http_game;
 pub mod hub;
+mod leaderboard;
 mod map_tiles;
 pub mod persistence;
 pub mod runtime;

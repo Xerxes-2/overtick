@@ -128,13 +128,13 @@ pub fn build_router(state: ServerState) -> Router {
             HeaderName::from_static("x-username"),
         ])
         .expose_headers([HeaderName::from_static("x-token")]);
-    crate::map_tiles::mount_map_tile_routes(crate::http_game::mount_game_routes(
-        mount_extra_routes(router),
-    ))
-    .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
-    .layer(middleware::from_fn_with_state(state.clone(), token_middleware))
-    .layer(cors)
-    .with_state(state)
+    let router = crate::http_game::mount_game_routes(mount_extra_routes(router));
+    let router = crate::leaderboard::mount_leaderboard_routes(router);
+    crate::map_tiles::mount_map_tile_routes(router)
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(state.clone(), token_middleware))
+        .layer(cors)
+        .with_state(state)
 }
 
 async fn token_middleware(
@@ -881,7 +881,7 @@ fn attach_map_stat_controller(
     }
 }
 
-fn insert_map_stat_user(
+pub(crate) fn insert_map_stat_user(
     state: &ServerState,
     world: &overtick_engine::World,
     uid: UserId,
