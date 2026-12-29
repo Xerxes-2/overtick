@@ -248,9 +248,10 @@ fn run_bench_command(cfg: BenchArgs) {
     print_summary("bench-native", cfg.ticks, cfg.rooms, start.elapsed(), runner.world(), user);
 }
 
-fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
+fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
+    cfg.tick_ms = cfg.tick_ms.max(1);
     let store = cfg.db_path.as_ref().map(WorldStore::open).transpose()?;
-    let loaded = cfg.load.as_ref().map(|path| load_world_file(path)).transpose()?;
+    let loaded = cfg.load.as_ref().map(|path| load_world_file(path, cfg.tick_ms)).transpose()?;
     if loaded.is_some()
         && store.as_ref().map(WorldStore::load_world).transpose()?.flatten().is_some()
     {
@@ -305,7 +306,7 @@ fn try_run_serve(cfg: ServeArgs) -> Result<(), CliError> {
                 Err(e) => eprintln!("`overtick admin` will not work: {e}"),
             }
         }
-        overtick_server::serve(state, cfg.bind, Duration::from_millis(cfg.tick_ms.max(1))).await
+        overtick_server::serve(state, cfg.bind, Duration::from_millis(cfg.tick_ms)).await
     })?;
     Ok(())
 }
@@ -326,7 +327,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>, CliError> {
     fs::read(path).map_err(|source| CliError::ReadFile { path: path.to_owned(), source })
 }
 
-fn load_world_file(path: &Path) -> Result<LoadedScreepsWorld, CliError> {
+fn load_world_file(path: &Path, tick_ms: u64) -> Result<LoadedScreepsWorld, CliError> {
     let mut bytes = read_file(path)?;
     let load = |mut root: OwnedValue| {
         // An official database has no word on when it was saved, but dates its events.
@@ -337,6 +338,7 @@ fn load_world_file(path: &Path) -> Result<LoadedScreepsWorld, CliError> {
         {
             let _ = root.insert("timestamp", ms as u64);
         }
+        let _ = root.insert("tickMs", tick_ms);
         load_screeps_world_json(&root)
     };
     simd_json::to_owned_value(&mut bytes)
@@ -443,4 +445,21 @@ fn print_summary(
         "mode={mode} rooms={rooms} ticks={ticks} elapsed={:.2}ms ({us_per_tick:.1} us/tick, {tps:.0} ticks/s) creeps={creeps} max_rcl={max_rcl} gcl={gcl}",
         secs * 1000.0
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_loaded_world_ends_its_dates_at_the_tick_length_of_the_server() {
+        let path = std::env::temp_dir().join(format!("overtick-load-{}.json", std::process::id()));
+        let doc = r#"{ "time": 100, "timestamp": 1700000000000, "tickMs": 9000,
+            "rooms": [{ "name": "W1N1", "novice": 1700000060000 }] }"#;
+        fs::write(&path, doc).unwrap();
+        let loaded = load_world_file(&path, 200).unwrap();
+        fs::remove_file(&path).unwrap();
+        let ends: Vec<_> = loaded.world.room_status.values().map(|s| s.end_time).collect();
+        assert_eq!(ends, [Some(400)]);
+    }
 }

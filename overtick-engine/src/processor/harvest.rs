@@ -1,3 +1,4 @@
+use overtick_rules::active_effect;
 use overtick_types::{
     BodyPartType, BoostAction, DroppedResource, EventKind, ObjId, Pos, PowerId, ResourceType,
     RoomEvent, StructureData, StructureType,
@@ -274,10 +275,7 @@ pub(crate) fn tick_minerals_and_extractors(
 }
 
 fn active_mineral_regen(room: &RoomState, id: ObjId, time: u32) -> Option<(u8, u32)> {
-    room.effects.get(&id)?.iter().find_map(|e| {
-        (e.id == PowerId::RegenMineral.effect_id() && e.end_time > time)
-            .then_some((e.level, e.end_time))
-    })
+    active_effect(room, id, PowerId::RegenMineral.effect_id(), time).map(|e| (e.level, e.end_time))
 }
 
 fn tick_single_mineral(
@@ -342,15 +340,9 @@ struct SourceTickEffect {
 }
 
 fn source_tick_effect(room: &RoomState, id: ObjId, time: u32) -> SourceTickEffect {
-    let Some(list) = room.effects.get(&id) else {
-        return SourceTickEffect { disrupted: false, regen: None };
-    };
-    let disrupted =
-        list.iter().any(|e| e.id == PowerId::DisruptSource.effect_id() && e.end_time > time);
-    let regen = list
-        .iter()
-        .find(|e| e.id == PowerId::RegenSource.effect_id() && e.end_time > time)
-        .map(|e| (e.level, e.end_time));
+    let active = |power: PowerId| active_effect(room, id, power.effect_id(), time);
+    let disrupted = active(PowerId::DisruptSource).is_some();
+    let regen = active(PowerId::RegenSource).map(|e| (e.level, e.end_time));
     SourceTickEffect { disrupted, regen }
 }
 

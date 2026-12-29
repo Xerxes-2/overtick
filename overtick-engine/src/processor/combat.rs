@@ -5,7 +5,7 @@ use overtick_types::{
     constants::{
         ATTACK_POWER, BODYPART_HITS, CREEP_CORPSE_RATE, CREEP_PART_MAX_ENERGY, HEAL_POWER,
         LAB_BOOST_ENERGY, LAB_BOOST_MINERAL, POWER_BANK_HIT_BACK, RANGED_ATTACK_POWER,
-        RANGED_HEAL_POWER, creep_life_time, tombstone_decay_time,
+        RANGED_HEAL_POWER, creep_life_time, ranged_mass_attack_power, tombstone_decay_time,
     },
 };
 use rustc_hash::FxHashMap;
@@ -242,13 +242,8 @@ fn collect_mass_attack_targets(
 }
 
 fn mass_attack_damage(base_power: u32, dist: u8) -> u32 {
-    let rate = match dist {
-        0 | 1 => 1.0,
-        2 => 0.4,
-        3 => 0.1,
-        _ => 0.0,
-    };
-    (f64::from(base_power) * rate).round() as u32
+    let at_full = f64::from(ranged_mass_attack_power(1));
+    (f64::from(base_power * ranged_mass_attack_power(dist)) / at_full).round() as u32
 }
 
 fn is_mass_attack_creep(
@@ -617,7 +612,7 @@ pub(crate) fn kill_creep_with_rate(
         };
 
     let decay = tombstone_decay_time(creep.body.len());
-    let ttl_now = creep.age_time.map(|a| a.cast_signed() - time.cast_signed());
+    let ttl_now = creep.age_time.map(|a| a.wrapping_sub(time).cast_signed());
     let creep_saying = creep.say.as_ref().and_then(|s| s.is_public.then(|| s.message.clone()));
     room.tombstones.push(Tombstone {
         id: id_gen.alloc(),

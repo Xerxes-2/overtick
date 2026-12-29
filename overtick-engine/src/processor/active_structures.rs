@@ -1,3 +1,4 @@
+use overtick_rules::{active_effect, active_effect_inclusive};
 use overtick_types::{
     AttackType, EventKind, HealType, ObjId, PowerId, ResourceType, RoomEvent, RoomName,
     StructureData, StructureType, TowerAction, UserId,
@@ -55,14 +56,16 @@ pub(crate) fn exec_tower_action(
 
 /// Official `towers/{attack,heal,repair}.js` applies operate then disrupt sequentially
 /// (`amount *= op; amount *= disrupt; Math.floor(amount)`), avoiding IEEE-754 reassociation drift.
-fn apply_tower_power_effects(base: u32, room: &RoomState, tower_id: ObjId, time: u32) -> u32 {
+pub(crate) fn apply_tower_power_effects(
+    base: u32,
+    room: &RoomState,
+    tower_id: ObjId,
+    time: u32,
+) -> u32 {
     let mut amount = f64::from(base);
-    if let Some(list) = room.effects.get(&tower_id) {
-        for power in [PowerId::OperateTower, PowerId::DisruptTower] {
-            if let Some(eff) = list.iter().find(|e| e.id == power.effect_id() && e.end_time > time)
-            {
-                amount *= power.info().effect_for(eff.level);
-            }
+    for power in [PowerId::OperateTower, PowerId::DisruptTower] {
+        if let Some(eff) = active_effect(room, tower_id, power.effect_id(), time) {
+            amount *= power.info().effect_for(eff.level);
         }
     }
     amount.floor() as u32
@@ -284,9 +287,9 @@ pub(crate) fn exec_terminal_send(
         return;
     }
     let mut energy_cost = terminal_energy_cost(amount, room.name.distance_to(target_room));
-    if let Some(eff) = room.effects.get(&actor_id).and_then(|list| {
-        list.iter().find(|e| e.id == PowerId::OperateTerminal.effect_id() && e.end_time >= time)
-    }) {
+    if let Some(eff) =
+        active_effect_inclusive(room, actor_id, PowerId::OperateTerminal.effect_id(), time)
+    {
         let factor = PowerId::OperateTerminal.info().effect_for(eff.level);
         energy_cost = (f64::from(energy_cost) * factor).ceil() as u32;
     }

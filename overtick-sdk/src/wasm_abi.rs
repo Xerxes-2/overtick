@@ -60,19 +60,30 @@ pub(crate) mod guest {
         fn get_terrain(wx: i32, wy: i32, out_ptr: i32) -> i32;
         fn fetch_channel(channel_id: i32, out_ptr: i32, out_cap: i32) -> i32;
         fn flush_batch(in_ptr: i32, in_len: i32, out_ptr: i32, out_cap: i32) -> i32;
-        fn cpu_used() -> f64;
+        safe fn cpu_used() -> f64;
         fn log(ptr: i32, len: i32);
-        fn has_terminal_connection(fx: i32, fy: i32, tx: i32, ty: i32) -> i32;
+        safe fn has_terminal_connection(fx: i32, fy: i32, tx: i32, ty: i32) -> i32;
         fn host_ext(tag: i32, ptr: i32, len: i32, out_ptr: i32, out_cap: i32) -> i32;
     }
 
     pub(crate) fn host_cpu_used() -> f64 {
-        unsafe { cpu_used() }
+        cpu_used()
     }
 
     pub(crate) fn host_has_terminal_connection(from: RoomName, to: RoomName) -> bool {
         let (fx, fy) = (i32::from(from.wx), i32::from(from.wy));
-        unsafe { has_terminal_connection(fx, fy, i32::from(to.wx), i32::from(to.wy)) != 0 }
+        has_terminal_connection(fx, fy, i32::from(to.wx), i32::from(to.wy)) != 0
+    }
+
+    fn fetch_into(ch: ChannelId, out: &mut [u8]) -> i32 {
+        // SAFETY: the host writes at most `out_cap` bytes at `out_ptr`, all of them in `out`.
+        unsafe { fetch_channel(ch.as_i32(), out.as_mut_ptr() as usize as i32, out.len() as i32) }
+    }
+
+    fn call_host_ext(tag: i32, input: &[u8], out: &mut [u8]) -> i32 {
+        let (ptr, len) = (input.as_ptr() as usize as i32, input.len() as i32);
+        // SAFETY: the host reads only `input` and writes at most `out_cap` bytes into `out`.
+        unsafe { host_ext(tag, ptr, len, out.as_mut_ptr() as usize as i32, out.len() as i32) }
     }
 
     #[derive(Default)]
@@ -125,24 +136,21 @@ pub(crate) mod guest {
 
     fn fetch_channel_bytes(ch: ChannelId) -> Vec<u8> {
         let mut buf = vec![0u8; 4096];
-        let n = unsafe {
-            fetch_channel(ch.as_i32(), buf.as_mut_ptr() as usize as i32, buf.len() as i32)
-        };
+        let n = fetch_into(ch, &mut buf);
         if n >= 0 {
             buf.truncate(n as usize);
             return buf;
         }
         let need = (-n) as usize;
         buf.resize(need, 0);
-        let n2 = unsafe {
-            fetch_channel(ch.as_i32(), buf.as_mut_ptr() as usize as i32, buf.len() as i32)
-        };
+        let n2 = fetch_into(ch, &mut buf);
         buf.truncate(usize::try_from(n2).unwrap_or(0));
         buf
     }
 
     fn fetch_terrain_raw(room: RoomName) -> Option<Terrain> {
         let mut raw = [0u8; TERRAIN_BYTES];
+        // SAFETY: the host writes `TERRAIN_BYTES` bytes, the size of `raw`.
         let found = unsafe {
             get_terrain(i32::from(room.wx), i32::from(room.wy), raw.as_mut_ptr() as usize as i32)
         };
@@ -181,8 +189,7 @@ pub(crate) mod guest {
 
     fn query_keyframe_flags() -> KeyframeFlags {
         let mut out = [0u8; 2];
-        let n =
-            unsafe { host_ext(HOST_EXT_KEYFRAME_FLAG, 0, 0, out.as_mut_ptr() as usize as i32, 2) };
+        let n = call_host_ext(HOST_EXT_KEYFRAME_FLAG, &[], &mut out);
         if n >= 2 {
             KeyframeFlags { keyframe: out[0] != 0, cold_start: out[1] != 0 }
         } else {
@@ -489,27 +496,11 @@ pub(crate) mod guest {
 
         fn host_ext_query(&self, tag: i32, input: &[u8]) -> Option<Vec<u8>> {
             let mut out = vec![0u8; 4096];
-            let mut n = unsafe {
-                host_ext(
-                    tag,
-                    input.as_ptr() as usize as i32,
-                    input.len() as i32,
-                    out.as_mut_ptr() as usize as i32,
-                    out.len() as i32,
-                )
-            };
+            let mut n = call_host_ext(tag, input, &mut out);
             if n < -1 {
                 let need = (-n) as usize;
                 out.resize(need, 0);
-                n = unsafe {
-                    host_ext(
-                        tag,
-                        input.as_ptr() as usize as i32,
-                        input.len() as i32,
-                        out.as_mut_ptr() as usize as i32,
-                        out.len() as i32,
-                    )
-                };
+                n = call_host_ext(tag, input, &mut out);
             }
             if n < 0 {
                 return None;
@@ -594,6 +585,7 @@ pub(crate) mod guest {
             }
             self.out_buf.clear();
             encode_tick_batch(&mut Writer::new(&mut self.out_buf), &self.batch);
+            // SAFETY: both ranges are live buffers of the lengths given.
             let n = unsafe {
                 flush_batch(
                     self.out_buf.as_ptr() as usize as i32,
@@ -789,9 +781,7 @@ pub(crate) mod guest {
         }
 
         fn host_ext_notify(&mut self, tag: i32, payload: &[u8]) {
-            unsafe {
-                let _ = host_ext(tag, payload.as_ptr() as usize as i32, payload.len() as i32, 0, 0);
-            }
+            let _ = call_host_ext(tag, payload, &mut []);
         }
 
         #[cfg(feature = "blackbox")]
@@ -823,10 +813,7 @@ pub(crate) mod guest {
 
     #[cfg(feature = "blackbox")]
     fn emit_payload(payload: &[u8]) {
-        unsafe {
-            let (at, len) = (payload.as_ptr() as usize as i32, payload.len() as i32);
-            let _ = host_ext(HOST_EXT_RECORD_EMIT, at, len, 0, 0);
-        }
+        let _ = call_host_ext(HOST_EXT_RECORD_EMIT, payload, &mut []);
     }
 
     #[cfg(feature = "blackbox")]
@@ -883,6 +870,7 @@ pub(crate) mod guest {
 
     fn log_str(message: &str) {
         if let Ok(len) = i32::try_from(message.len()) {
+            // SAFETY: the host only reads the bytes of `message`.
             unsafe { log(message.as_ptr() as usize as i32, len) };
         }
     }
@@ -903,20 +891,26 @@ pub(crate) mod guest {
         B::before_decode();
     }
 
-    /// Decodes the `overtick-wire` frame from guest memory, runs `bot.tick`, and flushes outputs.
+    /// Decodes the `overtick-wire` frame the host wrote where [`wasm_alloc`] said, runs `bot.tick`, and flushes outputs.
     pub fn wasm_run_tick<B: ScreepsBot>(bot: &mut B, ptr: i32, len: i32) -> i32 {
         let (Ok(addr), Ok(byte_len)) = (usize::try_from(ptr), usize::try_from(len)) else {
             return TICK_ERR_INVALID_PTR;
         };
-        if addr == 0 && byte_len > 0 {
+        let is_ours = GUEST.with(|cell| {
+            let inbound = &cell.borrow().inbound_buf;
+            inbound.as_ptr() as usize == addr && inbound.len() == byte_len
+        });
+        if !is_ours {
             return TICK_ERR_INVALID_PTR;
         }
         let Some((mut frame, missing_terrain, mut terrains, mut channels, out_buf, refusal_buf)) =
             GUEST.with(|cell| {
                 let st = &mut *cell.borrow_mut();
-                let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, byte_len) };
-                let decoded =
-                    decode_tick_frame_cached(slice, &mut st.room_pool, Some(&mut st.frame_cache));
+                let decoded = decode_tick_frame_cached(
+                    &st.inbound_buf,
+                    &mut st.room_pool,
+                    Some(&mut st.frame_cache),
+                );
                 let (frame, missing) = decoded
                     .map_err(|e| log_str(&format!("overtick: tick frame decode failed: {e}")))
                     .ok()?;

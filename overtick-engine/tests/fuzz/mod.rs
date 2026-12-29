@@ -3,17 +3,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use overtick_engine::{stronghold_population, stronghold_template_for_level};
 use overtick_types::{
     COMMODITIES, Color, CommodityRecipe, Flag, SpawningCreep,
-    boosts::REACTIONS,
+    boosts::{REACTIONS, can_boost_part},
     constants::{
         CARRY_CAPACITY, CONTAINER_DECAY, CREEP_SPAWN_TIME, DEPOSIT_DECAY_TIME, EXTENSION_HITS,
         INVADER_CORE_HITS, LAB_ENERGY_CAPACITY, LAB_MINERAL_CAPACITY, MINERAL_DENSITY,
         MINERAL_REGEN_TIME, NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY,
         NUKER_HITS, OBSERVER_HITS, POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS,
-        RAMPART_DECAY_AMOUNT, RAMPART_DECAY_TIME, RAMPART_HITS_MAX, ROAD_DECAY_AMOUNT,
-        ROAD_DECAY_TIME, ROAD_HITS, SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY,
-        SPAWN_ENERGY_CAPACITY, STRONGHOLD_RAMPART_HITS, TERMINAL_CAPACITY, TERMINAL_HITS,
-        TERMINAL_NODE_HITS, TERMINAL_NODE_REPAIR_PER_TICK, TOWER_ENERGY_COST, WALL_HITS_MAX,
-        controller_structures,
+        RAMPART_DECAY_AMOUNT, RAMPART_DECAY_TIME, RAMPART_HITS_MAX, RESOURCES_ALL,
+        ROAD_DECAY_AMOUNT, ROAD_DECAY_TIME, ROAD_HITS, SOURCE_ENERGY_CAPACITY,
+        SOURCE_ENERGY_KEEPER_CAPACITY, SPAWN_ENERGY_CAPACITY, STRONGHOLD_RAMPART_HITS,
+        TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS, TERMINAL_NODE_REPAIR_PER_TICK,
+        TOWER_ENERGY_COST, WALL_HITS_MAX, controller_structures,
     },
 };
 use smol_str::SmolStr;
@@ -115,22 +115,11 @@ const PARTS: [BodyPartType; 8] = [
     BodyPartType::Claim,
 ];
 
-/// A tier-1 boost for the part; carry stays unboosted so the store capacity stays exact.
+/// A boost for the part; carry stays unboosted so the store capacity stays exact.
 fn boost_for(rng: &mut Rng, part: BodyPartType) -> Option<ResourceType> {
-    Some(match part {
-        BodyPartType::Work => rng.pick(&[
-            ResourceType::LemergiumHydride,
-            ResourceType::UtriumOxide,
-            ResourceType::ZynthiumHydride,
-            ResourceType::GhodiumHydride,
-        ]),
-        BodyPartType::Move => ResourceType::ZynthiumOxide,
-        BodyPartType::Attack => ResourceType::UtriumHydride,
-        BodyPartType::RangedAttack => ResourceType::KeaniumOxide,
-        BodyPartType::Heal => ResourceType::LemergiumOxide,
-        BodyPartType::Tough => ResourceType::GhodiumOxide,
-        _ => return None,
-    })
+    let fits = |r: &ResourceType| part != BodyPartType::Carry && can_boost_part(part, *r);
+    let fitting: Vec<_> = RESOURCES_ALL.into_iter().filter(fits).collect();
+    (!fitting.is_empty()).then(|| rng.pick(&fitting))
 }
 
 fn gen_terrain(rng: &mut Rng) -> Terrain {
@@ -3085,7 +3074,13 @@ mod pathfinding {
 
     fn gen_pos(rng: &mut Rng, rooms: &[RoomName]) -> WorldPos {
         let room = rng.pick(rooms);
-        WorldPos::new(room, Pos::new(rng.range(0, 49) as u8, rng.range(0, 49) as u8).unwrap())
+        let (mut x, mut y) = (rng.range(0, 49) as u8, rng.range(0, 49) as u8);
+        match rng.below(10) {
+            0 => x = rng.pick(&[0, 49]),
+            1 => y = rng.pick(&[0, 49]),
+            _ => {}
+        }
+        WorldPos::new(room, Pos::new(x, y).unwrap())
     }
 
     fn near(rng: &mut Rng, p: WorldPos) -> WorldPos {
@@ -3140,17 +3135,20 @@ mod pathfinding {
             let origin = gen_pos(&mut rng, &grid);
             // A flee goal only matters near the origin, and a search toward one already in
             // range ends before it starts.
-            let goals = (0..rng.pick(&[1, 1, 1, 2, 4]))
+            let goals = (0..rng.pick(&[1, 1, 1, 2, 4, 12]))
                 .map(|_| {
                     if opts.flee {
-                        Goal { pos: near(&mut rng, origin), range: rng.range(2, 12) }
+                        Goal {
+                            pos: near(&mut rng, origin),
+                            range: one_of([rng.range(2, 12), rng.range(0, 60)], &mut rng),
+                        }
                     } else {
                         let pos = if rng.chance(10) {
                             near(&mut rng, origin)
                         } else {
                             gen_pos(&mut rng, &grid)
                         };
-                        Goal { pos, range: one_of([0, 0, 1, 1, 3, rng.range(0, 5)], &mut rng) }
+                        Goal { pos, range: one_of([0, 0, 1, 1, 3, rng.range(0, 60)], &mut rng) }
                     }
                 })
                 .collect();

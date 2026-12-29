@@ -1,3 +1,4 @@
+use overtick_rules::active_effect;
 use overtick_types::{
     BodyPartType, Creep, Direction, ObjId, Pos, PowerId, ResourceType, SpawnAction, SpawningCreep,
     StructureData, StructureType, TileTerrain, UserId,
@@ -102,9 +103,7 @@ pub(crate) fn exec_spawn_create(
     }
 
     let mut need_time = creep_spawn_time(trimmed.len());
-    if let Some(effect) = room.effects.get(&spawn_id).and_then(|list| {
-        list.iter().find(|e| e.id == PowerId::OperateSpawn.effect_id() && e.end_time > time)
-    }) {
+    if let Some(effect) = active_effect(room, spawn_id, PowerId::OperateSpawn.effect_id(), time) {
         let ratio = PowerId::OperateSpawn.info().effect_for(effect.level);
         need_time = (f64::from(need_time) * ratio).ceil() as u32;
     }
@@ -419,9 +418,8 @@ fn tick_single_spawn(
     let spawn_pos = room.structures[s_idx].pos;
     let spawn_owner = room.structures[s_idx].owner;
 
-    let disrupted = room.effects.get(&spawn_id).is_some_and(|list| {
-        list.iter().any(|e| e.id == PowerId::DisruptSpawn.effect_id() && e.end_time > time)
-    });
+    let disrupted =
+        active_effect(room, spawn_id, PowerId::DisruptSpawn.effect_id(), time).is_some();
     if disrupted {
         if let StructureData::Spawn { spawning: Some(ref mut sp), .. } = room.structures[s_idx].data
         {

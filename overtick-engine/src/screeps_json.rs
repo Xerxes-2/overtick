@@ -7,15 +7,16 @@ use overtick_types::{
     Reservation, ResourceType, RoomName, RoomStatusKind, Ruin, Say, Source, SpawningCreep, Store,
     StoreCapacity, Structure, StructureData, StructureType, Terrain, Tombstone, UserId,
     constants::{
-        BODYPART_HITS, CARRY_CAPACITY, CONTAINER_CAPACITY, CONTAINER_HITS,
+        BODYPART_HITS, CARRY_CAPACITY, CONTAINER_CAPACITY, CONTAINER_HITS, DEPOSIT_DECAY_TIME,
         EXTENSION_ENERGY_CAPACITY, EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
         INVADER_CORE_HITS, LAB_ENERGY_CAPACITY, LAB_HITS, LINK_CAPACITY, LINK_HITS,
-        NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS, OBSERVER_HITS, POWER_BANK_HITS,
+        NOMINAL_TICK_MS, NUKE_LAND_TIME, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY, NUKER_HITS,
+        OBSERVER_HITS, POWER_BANK_DECAY, POWER_BANK_HITS, POWER_CREEP_CARRY, POWER_CREEP_HITS,
         POWER_CREEP_LIFE_TIME, POWER_SPAWN_ENERGY_CAPACITY, POWER_SPAWN_HITS,
-        POWER_SPAWN_POWER_CAPACITY, RAMPART_HITS, RAMPART_HITS_MAX, ROAD_HITS,
+        POWER_SPAWN_POWER_CAPACITY, RAMPART_HITS, RAMPART_HITS_MAX, ROAD_HITS, RUIN_DECAY,
         SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS, STORAGE_CAPACITY, STORAGE_HITS,
-        TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS, TOWER_CAPACITY, TOWER_HITS,
-        WALL_HITS, WALL_HITS_MAX,
+        TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS, TOMBSTONE_DECAY_POWER_CREEP,
+        TOWER_CAPACITY, TOWER_HITS, WALL_HITS, WALL_HITS_MAX, tombstone_decay_time,
     },
     power::{POWER_CREEP_DELETE_COOLDOWN_TICKS, POWER_CREEP_SPAWN_COOLDOWN_TICKS},
 };
@@ -26,7 +27,7 @@ use thiserror::Error;
 use crate::{
     LoggedActionKind,
     processor::terminal_nodes::rebuild_terminal_network,
-    state::{RoomState, World, imported_id},
+    state::{RoomIdGen, RoomState, World, imported_id},
     worldgen::mix64,
 };
 
@@ -109,7 +110,8 @@ pub fn load_screeps_world_str(json_text: &str) -> Result<LoadedScreepsWorld, Wor
 ///
 /// Supports both compact scenario worlds (e.g. `rooms: [{name, terrain, objects}]`,
 /// `users: {id: username}`, `marketOrders: [...]`) and full Screeps DB exports. A `timestamp`
-/// (epoch ms) at the root says when the world was at its `time`, for dates stored in it.
+/// (epoch ms) at the root says when the world was at its `time`, for dates stored in it, and
+/// `tickMs` how long its ticks will take (`NOMINAL_TICK_MS` if left out).
 pub fn load_screeps_world_json(root: &Value) -> Result<LoadedScreepsWorld, WorldLoadError> {
     let Some(collections) = loki_collections(root) else {
         let rooms = root.get("rooms").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
@@ -198,6 +200,7 @@ fn loki_to_scenario(root: &Value, collections: &BTreeMap<&str, &Vec<Value>>) -> 
     simd_json::json!({
         "time": time.unwrap_or_else(Value::null),
         "timestamp": root.get("timestamp").cloned().unwrap_or_else(Value::null),
+        "tickMs": root.get("tickMs").cloned().unwrap_or_else(Value::null),
         "users": data("users").to_vec(),
         "rooms": rooms,
         "closed": closed,
@@ -211,8 +214,11 @@ fn load_scenario(
     root: &Value,
     ranks: BTreeMap<String, u32>,
 ) -> Result<LoadedScreepsWorld, WorldLoadError> {
-    let time = root.get("time").and_then(json_u64).unwrap_or(0) as u32;
-    let ref_epoch_ms = root.get("timestamp").or_else(|| root.get("now")).and_then(json_u64);
+    let time = root.get("time").and_then(json_u32).unwrap_or(0);
+    let epoch_ms = root.get("timestamp").or_else(|| root.get("now")).and_then(json_u64);
+    let tick_ms =
+        root.get("tickMs").and_then(json_u64).filter(|&ms| ms > 0).unwrap_or(NOMINAL_TICK_MS);
+    let saved = epoch_ms.map(|now_ms| WallClock { now_ms, tick_ms });
     let mut world = World::new(time);
     let mut mapper = UserMapper::new(ranks);
     load_users(root, &mut world, &mut mapper);
@@ -220,8 +226,7 @@ fn load_scenario(
     let mut closed_rooms = load_closed_rooms(root);
     let rooms = root.get("rooms").and_then(Value::as_array).ok_or(WorldLoadError::MissingRooms)?;
     for room_doc in rooms {
-        let (room, is_all_wall) =
-            parse_room(room_doc, time, ref_epoch_ms, &mut world, &mut mapper)?;
+        let (room, is_all_wall) = parse_room(room_doc, time, saved, &mut world, &mut mapper)?;
         if is_all_wall {
             closed_rooms.insert(room.name);
         }
@@ -231,12 +236,16 @@ fn load_scenario(
     }
 
     load_market_orders(root, time, &mut world, &mut mapper);
-    load_power_creep_accounts(root, time, ref_epoch_ms, &mut world, &mut mapper);
+    load_power_creep_accounts(root, time, saved, &mut world, &mut mapper);
     load_flags(root, &mut world, &mut mapper);
     for &closed in &closed_rooms {
         world.set_room_status(closed, RoomStatusKind::Closed, None);
     }
     rebuild_terminal_network(&mut world);
+    let of_now = RoomIdGen::global(1, time);
+    let taken = mapper.used_obj_ids.iter().filter(|&&id| of_now.allocated_this_tick(id));
+    let next = taken.map(|id| (id.raw() as u32).saturating_add(1)).max().unwrap_or(1);
+    world.set_next_global_seq(next.max(world.next_global_seq()));
 
     let raw_memory = extract_raw_memory(root);
     let segments = extract_segments(root);
@@ -285,24 +294,29 @@ impl UserMapper {
     }
 
     fn map_obj_id(&mut self, val: Option<&Value>, world: &mut World, time: u32) -> ObjId {
-        if let Some(raw) = val.and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            if let Some(&id) = self.obj_ids.get(raw) {
-                return id;
-            }
-            let mut candidate = self.import_obj_id(raw);
-            let mut salt = 0u64;
-            while !self.used_obj_ids.insert(candidate) {
-                salt += 1;
-                candidate = hash_str_obj_id(&format!("{salt}:{}:{raw}", raw.len()));
-            }
-            self.obj_ids.insert(raw.to_owned(), candidate);
-            return candidate;
+        if let Some(id) = self.optional_obj_id(val) {
+            return id;
         }
         let mut id = world.alloc_global_id(time);
         while !self.used_obj_ids.insert(id) {
             id = world.alloc_global_id(time);
         }
         id
+    }
+
+    fn optional_obj_id(&mut self, val: Option<&Value>) -> Option<ObjId> {
+        let raw = val.and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        if let Some(&id) = self.obj_ids.get(raw) {
+            return Some(id);
+        }
+        let mut candidate = self.import_obj_id(raw);
+        let mut salt = 0u64;
+        while !self.used_obj_ids.insert(candidate) {
+            salt += 1;
+            candidate = hash_str_obj_id(&format!("{salt}:{}:{raw}", raw.len()));
+        }
+        self.obj_ids.insert(raw.to_owned(), candidate);
+        Some(candidate)
     }
 
     fn map_id(&mut self, raw: &str) -> UserId {
@@ -376,10 +390,10 @@ fn load_users_array(arr: &[Value], default_gcl: u64, world: &mut World, mapper: 
             for (k, v) in res_obj {
                 if let Ok(rt) =
                     simd_json::serde::from_owned_value::<ResourceType>(Value::String(k.clone()))
-                    && let Some(amt) = json_u64(v)
+                    && let Some(amt) = json_u32(v)
                     && amt > 0
                 {
-                    u.resources.insert(rt, amt as u32);
+                    u.resources.insert(rt, amt);
                 }
             }
         }
@@ -408,7 +422,7 @@ fn extract_segments(root: &Value) -> BTreeMap<u8, String> {
 fn parse_room(
     doc: &Value,
     time: u32,
-    ref_epoch_ms: Option<u64>,
+    saved: Option<WallClock>,
     world: &mut World,
     mapper: &mut UserMapper,
 ) -> Result<(RoomState, bool), WorldLoadError> {
@@ -418,10 +432,10 @@ fn parse_room(
         name_str.parse().map_err(|_| WorldLoadError::InvalidRoomName(name_str.to_owned()))?;
     let (terrain, is_all_wall) = parse_terrain(doc.get("terrain"), name_str)?;
     let mut room = RoomState::empty(name, terrain);
-    if let Some(goal) = doc.get("invaderGoal").and_then(json_u64) {
-        world.invader_goal.insert(name, goal as u32);
+    if let Some(goal) = doc.get("invaderGoal").and_then(json_u32) {
+        world.invader_goal.insert(name, goal);
     }
-    if let Some((status, end)) = parse_room_status(doc, time, ref_epoch_ms) {
+    if let Some((status, end)) = parse_room_status(doc, time, saved) {
         world.set_room_status(name, status, Some(end));
     }
 
@@ -429,16 +443,9 @@ fn parse_room(
         let mut core_strongholds: BTreeMap<ObjId, ObjId> = BTreeMap::new();
         for obj in objs {
             let prev_struct_len = room.structures.len();
-            insert_room_object(&mut room, obj, time, ref_epoch_ms, world, mapper);
+            insert_room_object(&mut room, obj, time, saved, world, mapper);
             if room.structures.len() > prev_struct_len {
-                record_core_stronghold_mapping(
-                    &room,
-                    obj,
-                    time,
-                    world,
-                    mapper,
-                    &mut core_strongholds,
-                );
+                record_core_stronghold_mapping(&room, obj, mapper, &mut core_strongholds);
             }
         }
         remap_stronghold_defenders(&mut room, &core_strongholds);
@@ -450,7 +457,7 @@ fn parse_room(
 fn parse_room_status(
     doc: &Value,
     time: u32,
-    ref_epoch_ms: Option<u64>,
+    saved: Option<WallClock>,
 ) -> Option<(RoomStatusKind, u32)> {
     let marks = [
         ("novice", RoomStatusKind::Novice),
@@ -459,7 +466,7 @@ fn parse_room_status(
     ];
     marks.into_iter().find_map(|(key, status)| {
         let end = doc.get(key).and_then(json_u64)?;
-        let end = tick_from_tick_or_epoch_ms(end, time, ref_epoch_ms, 0);
+        let end = tick_from_tick_or_epoch_ms(end, time, saved, 0);
         (end > time).then_some((status, end))
     })
 }
@@ -467,21 +474,16 @@ fn parse_room_status(
 fn record_core_stronghold_mapping(
     room: &RoomState,
     obj: &Value,
-    time: u32,
-    world: &mut World,
     mapper: &mut UserMapper,
     map: &mut BTreeMap<ObjId, ObjId>,
 ) {
     if obj.get("type").and_then(Value::as_str) != Some("invaderCore") {
         return;
     }
-    let Some(sh) = obj.get("strongholdId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-        return;
-    };
+    let Some(sh_key) = mapper.optional_obj_id(obj.get("strongholdId")) else { return };
     if let Some(last) = room.structures.last()
         && last.structure_type() == StructureType::InvaderCore
     {
-        let sh_key = mapper.map_obj_id(Some(&Value::String(sh.to_owned())), world, time);
         map.insert(sh_key, last.id);
     }
 }
@@ -516,7 +518,7 @@ fn insert_room_object(
     room: &mut RoomState,
     obj: &Value,
     time: u32,
-    ref_epoch_ms: Option<u64>,
+    saved: Option<WallClock>,
     world: &mut World,
     mapper: &mut UserMapper,
 ) {
@@ -533,7 +535,7 @@ fn insert_room_object(
     if insert_non_structure(room, kind, id, pos, obj, time, world, mapper) {
         return;
     }
-    insert_structure_object(room, kind, id, pos, obj, time, ref_epoch_ms, mapper)
+    insert_structure_object(room, kind, id, pos, obj, time, saved, mapper)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -589,10 +591,10 @@ fn insert_structure_object(
     pos: Pos,
     obj: &Value,
     time: u32,
-    ref_epoch_ms: Option<u64>,
+    saved: Option<WallClock>,
     mapper: &mut UserMapper,
 ) {
-    let Some(s) = parse_structure(id, pos, kind, obj, time, ref_epoch_ms, mapper) else {
+    let Some(s) = parse_structure(id, pos, kind, obj, time, saved, mapper) else {
         return;
     };
     if kind == "controller" && obj.get("isPowerEnabled").and_then(Value::as_bool).unwrap_or(false) {
@@ -602,8 +604,8 @@ fn insert_structure_object(
 }
 
 fn parse_pos(obj: &Value) -> Option<Pos> {
-    let x = obj.get("x").and_then(json_u64)? as u8;
-    let y = obj.get("y").and_then(json_u64)? as u8;
+    let x = obj.get("x").and_then(json_u8)?;
+    let y = obj.get("y").and_then(json_u8)?;
     Pos::new(x, y)
 }
 
@@ -622,10 +624,11 @@ fn parse_effects(val: Option<&Value>) -> Option<SmallVec<[Effect; 2]>> {
     let arr = val.and_then(Value::as_array)?;
     let mut out = SmallVec::new();
     for item in arr {
-        let id_num = item.get("effect").or_else(|| item.get("power")).and_then(json_u64)?;
-        let level = item.get("level").and_then(json_u64).unwrap_or(0) as u8;
-        let end_time = item.get("endTime").and_then(json_u64).unwrap_or(0) as u32;
-        out.push(Effect { id: EffectId(id_num as u16), level, end_time });
+        let id = item.get("effect").or_else(|| item.get("power")).and_then(json_u64);
+        let Some(id) = id.and_then(|id| u16::try_from(id).ok()) else { continue };
+        let level = item.get("level").and_then(json_u8).unwrap_or(0);
+        let end_time = item.get("endTime").and_then(json_u32).unwrap_or(0);
+        out.push(Effect { id: EffectId(id), level, end_time });
     }
     (!out.is_empty()).then_some(out)
 }
@@ -644,14 +647,15 @@ fn parse_creep(
     let body = parse_body(obj.get("body"));
     let hits_max = obj
         .get("hitsMax")
-        .and_then(json_u64)
-        .map_or((body.len() as u32) * u32::from(BODYPART_HITS), |v| v as u32);
-    let hits = obj.get("hits").and_then(json_u64).map_or(hits_max, |v| v as u32);
-    let fatigue = obj.get("fatigue").and_then(json_u64).unwrap_or(0) as u32;
+        .and_then(json_u32)
+        .unwrap_or((body.len() as u32) * u32::from(BODYPART_HITS));
+    let hits = obj.get("hits").and_then(json_u32).unwrap_or(hits_max);
+    let fatigue = obj.get("fatigue").and_then(json_u32).unwrap_or(0);
     let spawning = obj.get("spawning").and_then(Value::as_bool).unwrap_or(false);
-    let age_time = obj.get("ageTime").and_then(json_u64).map(|v| v as u32).or_else(|| {
-        obj.get("ticksToLive").and_then(json_u64).map(|ttl| time.saturating_add(ttl as u32))
-    });
+    let age_time = obj
+        .get("ageTime")
+        .and_then(json_u32)
+        .or_else(|| obj.get("ticksToLive").and_then(json_u32).map(|ttl| time.saturating_add(ttl)));
     let carry_cap: u32 = body
         .iter()
         .filter(|p| p.kind == BodyPartType::Carry && p.hits > 0)
@@ -665,11 +669,7 @@ fn parse_creep(
         })
         .sum();
     let store = parse_store(obj, StoreCapacity::General(carry_cap));
-    let stronghold_id = obj
-        .get("strongholdId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|s| mapper.map_obj_id(Some(&Value::String(s.to_owned())), world, time));
+    let stronghold_id = mapper.optional_obj_id(obj.get("strongholdId"));
     let say = parse_say(obj);
     let user_summoned = mapper.optional_id(obj, "userSummoned");
 
@@ -726,8 +726,8 @@ fn parse_powers_map(val: Option<&Value>) -> BTreeMap<PowerId, PowerState> {
         if let Ok(num) = k.parse::<u16>()
             && let Some(pid) = PowerId::from_u16(num)
         {
-            let level = v.get("level").and_then(json_u64).unwrap_or(0) as u8;
-            let cooldown_time = v.get("cooldownTime").and_then(json_u64).unwrap_or(0) as u32;
+            let level = v.get("level").and_then(json_u8).unwrap_or(0);
+            let cooldown_time = v.get("cooldownTime").and_then(json_u32).unwrap_or(0);
             out.insert(pid, PowerState { level, cooldown_time });
         }
     }
@@ -743,19 +743,16 @@ fn parse_power_creep(
 ) -> Option<PowerCreep> {
     let owner = mapper.optional_id(obj, "user")?;
     let name = obj.get("name").and_then(Value::as_str).unwrap_or("pc");
-    let level = obj.get("level").and_then(json_u64).unwrap_or(0) as u8;
+    let level = obj.get("level").and_then(json_u8).unwrap_or(0);
     let hits_max =
-        obj.get("hitsMax").and_then(json_u64).map_or(1000 * (u32::from(level) + 1), |v| v as u32);
-    let hits = obj.get("hits").and_then(json_u64).map_or(hits_max, |v| v as u32);
+        obj.get("hitsMax").and_then(json_u32).unwrap_or(POWER_CREEP_HITS * (u32::from(level) + 1));
+    let hits = obj.get("hits").and_then(json_u32).unwrap_or(hits_max);
     let age_time = obj
         .get("ageTime")
-        .and_then(json_u64)
-        .map(|v| v as u32)
-        .or_else(|| {
-            obj.get("ticksToLive").and_then(json_u64).map(|ttl| time.saturating_add(ttl as u32))
-        })
-        .unwrap_or(time + POWER_CREEP_LIFE_TIME);
-    let default_cap = 100 * (u32::from(level) + 1);
+        .and_then(json_u32)
+        .or_else(|| obj.get("ticksToLive").and_then(json_u32).map(|ttl| time.saturating_add(ttl)))
+        .unwrap_or(time.saturating_add(POWER_CREEP_LIFE_TIME));
+    let default_cap = POWER_CREEP_CARRY * (u32::from(level) + 1);
     let store = parse_store(obj, StoreCapacity::General(default_cap));
     let powers = parse_powers_map(obj.get("powers"));
     let say = parse_say(obj);
@@ -789,7 +786,7 @@ fn parse_body(val: Option<&Value>) -> Vec<BodyPart> {
             let kind: BodyPartType =
                 simd_json::serde::from_refowned_value(item.get("type")?).ok()?;
             let hits =
-                item.get("hits").and_then(json_u64).unwrap_or(u64::from(BODYPART_HITS)) as u8;
+                item.get("hits").and_then(json_u8).unwrap_or(BODYPART_HITS).min(BODYPART_HITS);
             let boost =
                 item.get("boost").and_then(|v| simd_json::serde::from_refowned_value(v).ok());
             Some(BodyPart { kind, hits, boost })
@@ -798,31 +795,29 @@ fn parse_body(val: Option<&Value>) -> Vec<BodyPart> {
 }
 
 fn parse_source(id: ObjId, pos: Pos, obj: &Value) -> Source {
-    let cap =
-        obj.get("energyCapacity").and_then(json_u64).map_or(SOURCE_ENERGY_CAPACITY, |v| v as u32);
-    let energy = obj.get("energy").and_then(json_u64).map_or(cap, |v| v as u32);
-    let next_regeneration_time =
-        obj.get("nextRegenerationTime").and_then(json_u64).map(|v| v as u32);
-    let invader_harvested = obj.get("invaderHarvested").and_then(json_u64).unwrap_or(0) as u32;
+    let cap = obj.get("energyCapacity").and_then(json_u32).unwrap_or(SOURCE_ENERGY_CAPACITY);
+    let energy = obj.get("energy").and_then(json_u32).unwrap_or(cap);
+    let next_regeneration_time = obj.get("nextRegenerationTime").and_then(json_u32);
+    let invader_harvested = obj.get("invaderHarvested").and_then(json_stored).unwrap_or(0);
     Source { id, pos, energy, energy_capacity: cap, next_regeneration_time, invader_harvested }
 }
 
 fn parse_mineral(id: ObjId, pos: Pos, obj: &Value) -> Option<Mineral> {
     let mineral_type: ResourceType =
         simd_json::serde::from_refowned_value(obj.get("mineralType")?).ok()?;
-    let amount = obj.get("mineralAmount").and_then(json_u64).unwrap_or(0) as u32;
-    let density = obj.get("density").and_then(json_u64).unwrap_or(3) as u8;
-    let next_regeneration_time =
-        obj.get("nextRegenerationTime").and_then(json_u64).map(|v| v as u32);
+    let amount = obj.get("mineralAmount").and_then(json_u32).unwrap_or(0);
+    let density = obj.get("density").and_then(json_u8).unwrap_or(3);
+    let next_regeneration_time = obj.get("nextRegenerationTime").and_then(json_u32);
     Some(Mineral { id, pos, mineral_type, amount, density, next_regeneration_time })
 }
 
 fn parse_deposit(id: ObjId, pos: Pos, obj: &Value, time: u32) -> Option<Deposit> {
     let deposit_type: ResourceType =
         simd_json::serde::from_refowned_value(obj.get("depositType")?).ok()?;
-    let harvested = obj.get("harvested").and_then(json_u64).unwrap_or(0) as u32;
-    let cooldown_time = obj.get("cooldownTime").and_then(json_u64).unwrap_or(0) as u32;
-    let decay_time = obj.get("decayTime").and_then(json_u64).map_or(time + 50_000, |v| v as u32);
+    let harvested = obj.get("harvested").and_then(json_u32).unwrap_or(0);
+    let cooldown_time = obj.get("cooldownTime").and_then(json_u32).unwrap_or(0);
+    let decay_time =
+        obj.get("decayTime").and_then(json_u32).unwrap_or(time.saturating_add(DEPOSIT_DECAY_TIME));
     Some(Deposit { id, pos, deposit_type, harvested, cooldown_time, decay_time })
 }
 
@@ -834,8 +829,8 @@ fn parse_dropped(id: ObjId, pos: Pos, obj: &Value) -> Option<DroppedResource> {
         .get("amount")
         .or_else(|| obj.get(res_str))
         .or_else(|| obj.get("energy"))
-        .and_then(json_u64)
-        .unwrap_or(0) as u32;
+        .and_then(json_u32)
+        .unwrap_or(0);
     (amount > 0).then_some(DroppedResource { id, pos, resource_type, amount })
 }
 
@@ -858,7 +853,7 @@ fn parse_tombstone(
         .get(if is_pc { "powerCreepName" } else { "creepName" })
         .and_then(Value::as_str)
         .unwrap_or("creep");
-    let creep_body = parse_body(obj.get("creepBody")).into_iter().map(|p| p.kind).collect();
+    let creep_body: Vec<_> = parse_body(obj.get("creepBody")).into_iter().map(|p| p.kind).collect();
     let creep_ticks_to_live = obj
         .get(if is_pc { "powerCreepTicksToLive" } else { "creepTicksToLive" })
         .and_then(json_f64)
@@ -869,11 +864,14 @@ fn parse_tombstone(
         .map(Into::into);
     let power_creep = is_pc.then(|| PowerCreepTombstone {
         class: PowerClass::Operator,
-        level: obj.get("powerCreepLevel").and_then(json_u64).unwrap_or(0) as u8,
+        level: obj.get("powerCreepLevel").and_then(json_u8).unwrap_or(0),
         powers: parse_powers_map(obj.get("powerCreepPowers")),
     });
-    let death_time = obj.get("deathTime").and_then(json_u64).map_or(time, |v| v as u32);
-    let decay_time = obj.get("decayTime").and_then(json_u64).map_or(time + 50, |v| v as u32);
+    let death_time = obj.get("deathTime").and_then(json_u32).unwrap_or(time);
+    let lasts =
+        if is_pc { TOMBSTONE_DECAY_POWER_CREEP } else { tombstone_decay_time(creep_body.len()) };
+    let decay_time =
+        obj.get("decayTime").and_then(json_u32).unwrap_or(death_time.saturating_add(lasts));
     let store = parse_store(obj, StoreCapacity::General(0));
     Some(Tombstone {
         id,
@@ -906,10 +904,10 @@ fn parse_ruin(
     let structure_owner = sdoc
         .and_then(|s| mapper.optional_id(s, "user"))
         .or_else(|| mapper.optional_id(obj, "user"));
-    let structure_hits_max =
-        sdoc.and_then(|s| s.get("hitsMax")).and_then(json_u64).unwrap_or(0) as u32;
-    let destroy_time = obj.get("destroyTime").and_then(json_u64).map_or(time, |v| v as u32);
-    let decay_time = obj.get("decayTime").and_then(json_u64).map_or(time + 500, |v| v as u32);
+    let structure_hits_max = sdoc.and_then(|s| s.get("hitsMax")).and_then(json_u32).unwrap_or(0);
+    let destroy_time = obj.get("destroyTime").and_then(json_u32).unwrap_or(time);
+    let decay_time =
+        obj.get("decayTime").and_then(json_u32).unwrap_or(time.saturating_add(RUIN_DECAY));
     let store = parse_store(obj, StoreCapacity::General(0));
     Some(Ruin {
         id,
@@ -933,18 +931,17 @@ fn parse_site(
     let owner = mapper.optional_id(obj, "user")?;
     let stype_str = obj.get("structureType").and_then(Value::as_str)?;
     let structure_type = parse_structure_type(stype_str)?;
-    let progress = obj.get("progress").and_then(json_u64).unwrap_or(0) as u32;
-    let progress_total = obj
-        .get("progressTotal")
-        .and_then(json_u64)
-        .map_or(structure_type.construction_cost(), |v| v as u32);
+    let progress = obj.get("progress").and_then(json_u32).unwrap_or(0);
+    let progress_total =
+        obj.get("progressTotal").and_then(json_u32).unwrap_or(structure_type.construction_cost());
     let name = obj.get("name").and_then(Value::as_str).map(Into::into);
     Some(ConstructionSite { id, pos, owner, structure_type, progress, progress_total, name })
 }
 
 fn parse_nuke(id: ObjId, pos: Pos, obj: &Value, time: u32) -> Option<Nuke> {
     let launch_room = obj.get("launchRoomName").and_then(Value::as_str)?.parse().ok()?;
-    let land_time = obj.get("landTime").and_then(json_u64).map_or(time + 50_000, |v| v as u32);
+    let land_time =
+        obj.get("landTime").and_then(json_u32).unwrap_or(time.saturating_add(NUKE_LAND_TIME));
     Some(Nuke { id, pos, launch_room, land_time })
 }
 
@@ -954,7 +951,7 @@ fn parse_structure(
     kind: &str,
     obj: &Value,
     time: u32,
-    ref_epoch_ms: Option<u64>,
+    saved: Option<WallClock>,
     mapper: &mut UserMapper,
 ) -> Option<Structure> {
     let stype = parse_structure_type(kind)?;
@@ -969,11 +966,11 @@ fn parse_structure(
         def_hits = 0;
         def_hits_max = 0;
     }
-    let hits_max = obj.get("hitsMax").and_then(json_u64).map_or(def_hits_max, |v| v as u32);
-    let hits = obj.get("hits").and_then(json_u64).map_or(def_hits, |v| v as u32);
+    let hits_max = obj.get("hitsMax").and_then(json_u32).unwrap_or(def_hits_max);
+    let hits = obj.get("hits").and_then(json_u32).unwrap_or(def_hits);
     let off = obj.get("off").and_then(Value::as_bool).unwrap_or(false);
     let store = parse_store(obj, def_cap);
-    let data = parse_structure_data(stype, obj, time, ref_epoch_ms, mapper)?;
+    let data = parse_structure_data(stype, obj, time, saved, mapper)?;
     Some(Structure { id, pos, owner, hits, hits_max, store, off, data })
 }
 
@@ -1045,10 +1042,10 @@ fn parse_structure_data(
     stype: StructureType,
     obj: &Value,
     time: u32,
-    ref_epoch_ms: Option<u64>,
+    saved: Option<WallClock>,
     mapper: &mut UserMapper,
 ) -> Option<StructureData> {
-    let u32_opt = |k: &str| obj.get(k).and_then(json_u64).map(|v| v as u32);
+    let u32_opt = |k: &str| obj.get(k).and_then(json_u32);
     let data = match stype {
         StructureType::Spawn => StructureData::Spawn {
             name: obj.get("name").and_then(Value::as_str).unwrap_or("Spawn1").into(),
@@ -1059,7 +1056,7 @@ fn parse_structure_data(
             StructureData::Road { next_decay_time: u32_opt("nextDecayTime").unwrap_or(0) }
         }
         StructureType::ConstructedWall => {
-            let decay_time = parse_wall_decay_time(obj, time, ref_epoch_ms);
+            let decay_time = parse_wall_decay_time(obj, time, saved);
             StructureData::ConstructedWall {
                 decay_time,
                 newbie_wall: obj.get("newbieWall").and_then(Value::as_bool).unwrap_or(false),
@@ -1072,7 +1069,7 @@ fn parse_structure_data(
         StructureType::Controller => parse_controller_data(obj, mapper),
         StructureType::Tower => StructureData::Tower,
         StructureType::Link => {
-            StructureData::Link { cooldown: u32_opt("cooldown").unwrap_or(0) as u16 }
+            StructureData::Link { cooldown: obj.get("cooldown").and_then(json_u16).unwrap_or(0) }
         }
         StructureType::Storage => StructureData::Storage,
         StructureType::Container => {
@@ -1080,45 +1077,41 @@ fn parse_structure_data(
         }
         StructureType::Lab => StructureData::Lab {
             cooldown_time: u32_opt("cooldownTime")
-                .unwrap_or_else(|| time + u32_opt("cooldown").unwrap_or(0)),
+                .unwrap_or_else(|| time.saturating_add(u32_opt("cooldown").unwrap_or(0))),
         },
         StructureType::Terminal => {
             StructureData::Terminal { cooldown_time: u32_opt("cooldownTime").unwrap_or(0) }
         }
         StructureType::Observer => StructureData::Observer,
-        StructureType::Extractor => {
-            StructureData::Extractor { cooldown: u32_opt("cooldown").unwrap_or(0) as u16 }
-        }
+        StructureType::Extractor => StructureData::Extractor {
+            cooldown: obj.get("cooldown").and_then(json_u16).unwrap_or(0),
+        },
         StructureType::PowerSpawn => StructureData::PowerSpawn,
         StructureType::Nuker => {
             StructureData::Nuker { cooldown_time: u32_opt("cooldownTime").unwrap_or(0) }
         }
         StructureType::Factory => StructureData::Factory {
-            level: u32_opt("level").unwrap_or(0) as u8,
+            level: obj.get("level").and_then(json_u8).unwrap_or(0),
             cooldown_time: u32_opt("cooldownTime")
-                .unwrap_or_else(|| time + u32_opt("cooldown").unwrap_or(0)),
+                .unwrap_or_else(|| time.saturating_add(u32_opt("cooldown").unwrap_or(0))),
         },
         StructureType::KeeperLair => {
             StructureData::KeeperLair { next_spawn_time: u32_opt("nextSpawnTime") }
         }
         StructureType::InvaderCore => StructureData::InvaderCore {
-            level: u32_opt("level").unwrap_or(0) as u8,
+            level: obj.get("level").and_then(json_u8).unwrap_or(0),
             deploy_time: u32_opt("deployTime"),
             template_name: obj.get("templateName").and_then(Value::as_str).map(Into::into),
             deposit_type: obj
                 .get("depositType")
                 .and_then(|v| simd_json::serde::from_refowned_value(v).ok()),
             spawning: parse_spawning(obj.get("spawning")),
-            stronghold_id: obj
-                .get("strongholdId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(hash_str_obj_id),
+            stronghold_id: mapper.optional_obj_id(obj.get("strongholdId")),
             next_expand_time: u32_opt("nextExpandTime"),
         },
-        StructureType::PowerBank => {
-            StructureData::PowerBank { decay_time: u32_opt("decayTime").unwrap_or(time + 5000) }
-        }
+        StructureType::PowerBank => StructureData::PowerBank {
+            decay_time: u32_opt("decayTime").unwrap_or(time.saturating_add(POWER_BANK_DECAY)),
+        },
         StructureType::Portal => {
             let dest = obj.get("destination")?;
             if dest.get("shard").is_some_and(|v| !v.is_null()) {
@@ -1129,7 +1122,7 @@ fn parse_structure_data(
             let unstable_time = u32_opt("unstableTime").or_else(|| {
                 obj.get("unstableDate")
                     .and_then(json_u64)
-                    .map(|v| tick_from_tick_or_epoch_ms(v, time, ref_epoch_ms, 1))
+                    .map(|v| tick_from_tick_or_epoch_ms(v, time, saved, 1))
             });
             StructureData::Portal {
                 destination_room,
@@ -1146,15 +1139,15 @@ fn parse_structure_data(
 }
 
 fn parse_controller_data(obj: &Value, mapper: &mut UserMapper) -> StructureData {
-    let u32_opt = |k: &str| obj.get(k).and_then(json_u64).map(|v| v as u32);
+    let u32_opt = |k: &str| obj.get(k).and_then(json_u32);
     let reservation = obj.get("reservation").and_then(|r| {
         Some(Reservation {
             user: mapper.optional_id(r, "user")?,
-            end_time: r.get("endTime").and_then(json_u64)? as u32,
+            end_time: r.get("endTime").and_then(json_u32)?,
         })
     });
     let sign = obj.get("sign").and_then(|s| {
-        let sign_time = s.get("time").and_then(json_u64).unwrap_or(0) as u32;
+        let sign_time = s.get("time").and_then(json_u32).unwrap_or(0);
         Some(ControllerSign {
             user: mapper.optional_id(s, "user")?,
             text: s.get("text").and_then(Value::as_str).unwrap_or("").into(),
@@ -1162,15 +1155,15 @@ fn parse_controller_data(obj: &Value, mapper: &mut UserMapper) -> StructureData 
             datetime_ms: s
                 .get("datetime")
                 .and_then(json_u64)
-                .unwrap_or_else(|| u64::from(sign_time).saturating_mul(3000)),
+                .unwrap_or_else(|| u64::from(sign_time).saturating_mul(NOMINAL_TICK_MS)),
         })
     });
     StructureData::Controller {
-        level: u32_opt("level").unwrap_or(0) as u8,
+        level: obj.get("level").and_then(json_u8).unwrap_or(0).min(8),
         progress: u32_opt("progress").unwrap_or(0),
         downgrade_time: u32_opt("downgradeTime"),
         safe_mode: u32_opt("safeMode").filter(|&v| v > 0),
-        safe_mode_available: u32_opt("safeModeAvailable").unwrap_or(0) as u16,
+        safe_mode_available: obj.get("safeModeAvailable").and_then(json_u16).unwrap_or(0),
         safe_mode_cooldown: u32_opt("safeModeCooldown"),
         upgrade_blocked: u32_opt("upgradeBlocked"),
         reservation,
@@ -1181,13 +1174,13 @@ fn parse_controller_data(obj: &Value, mapper: &mut UserMapper) -> StructureData 
 fn parse_spawning(val: Option<&Value>) -> Option<SpawningCreep> {
     let obj = val.and_then(Value::as_object)?;
     let name = obj.get("name").and_then(Value::as_str)?;
-    let need_time = obj.get("needTime").and_then(json_u64).unwrap_or(0) as u32;
-    let spawn_time = obj.get("spawnTime").and_then(json_u64).unwrap_or(0) as u32;
+    let need_time = obj.get("needTime").and_then(json_u32).unwrap_or(0);
+    let spawn_time = obj.get("spawnTime").and_then(json_u32).unwrap_or(0);
     let mut directions = SmallVec::new();
     if let Some(arr) = obj.get("directions").and_then(Value::as_array) {
         for d in arr {
-            if let Some(n) = json_u64(d)
-                && let Some(dir) = overtick_types::Direction::from_u8(n as u8)
+            if let Some(n) = json_u8(d)
+                && let Some(dir) = overtick_types::Direction::from_u8(n)
             {
                 directions.push(dir);
             }
@@ -1196,36 +1189,61 @@ fn parse_spawning(val: Option<&Value>) -> Option<SpawningCreep> {
     Some(SpawningCreep { name: name.into(), need_time, spawn_time, directions })
 }
 
+#[derive(Clone, Copy)]
+struct WallClock {
+    now_ms: u64,
+    tick_ms: u64,
+}
+
 /// Converts either a tick number or a Unix epoch-ms timestamp (`> 1e12`) into a deterministic tick.
 fn tick_from_tick_or_epoch_ms(
     val: u64,
     time: u32,
-    ref_epoch_ms: Option<u64>,
+    saved: Option<WallClock>,
     fallback_delta_ticks: u32,
 ) -> u32 {
     const EPOCH_MS_THRESHOLD: u64 = 1_000_000_000_000;
     if val < EPOCH_MS_THRESHOLD {
         return val.min(u64::from(u32::MAX)) as u32;
     }
-    match ref_epoch_ms {
-        Some(ref_ms) => {
-            let delta = val.saturating_sub(ref_ms).div_ceil(3000).min(u64::from(u32::MAX)) as u32;
+    match saved {
+        Some(at) => {
+            let delta = val.saturating_sub(at.now_ms).div_ceil(at.tick_ms);
+            let delta = delta.min(u64::from(u32::MAX)) as u32;
             time.saturating_add(delta)
         }
         None => time.saturating_add(fallback_delta_ticks),
     }
 }
 
-fn parse_wall_decay_time(obj: &Value, time: u32, ref_epoch_ms: Option<u64>) -> Option<u32> {
+fn parse_wall_decay_time(obj: &Value, time: u32, saved: Option<WallClock>) -> Option<u32> {
     if let Some(v) = obj.get("decayTime") {
         if let Some(n) = json_u64(v) {
-            return Some(tick_from_tick_or_epoch_ms(n, time, ref_epoch_ms, 1));
+            return Some(tick_from_tick_or_epoch_ms(n, time, saved, 1));
         }
         if let Some(ts) = v.get("timestamp").and_then(json_u64) {
-            return Some(tick_from_tick_or_epoch_ms(ts, time, ref_epoch_ms, 1));
+            return Some(tick_from_tick_or_epoch_ms(ts, time, saved, 1));
         }
     }
-    obj.get("ticksToLive").and_then(json_u64).map(|ttl| time.saturating_add(ttl as u32))
+    obj.get("ticksToLive").and_then(json_u32).map(|ttl| time.saturating_add(ttl))
+}
+
+/// Holds a number at half the range, which leaves room for what the engine adds to it.
+fn json_u32(v: &Value) -> Option<u32> {
+    json_u64(v).map(|v| v.min(u64::from(u32::MAX / 2)) as u32)
+}
+
+fn json_u16(v: &Value) -> Option<u16> {
+    json_u64(v).map(|v| v.min(u64::from(u16::MAX)) as u16)
+}
+
+fn json_u8(v: &Value) -> Option<u8> {
+    json_u64(v).map(|v| v.min(u64::from(u8::MAX)) as u8)
+}
+
+/// Over any real store, and low enough for the sum over a room's extensions or a store's resources.
+fn json_stored(v: &Value) -> Option<u32> {
+    json_u32(v).map(|v| v.min(10_000_000))
 }
 
 fn json_u64(v: &Value) -> Option<u64> {
@@ -1244,20 +1262,20 @@ fn parse_store_capacity(obj: &Value, default_cap: StoreCapacity) -> StoreCapacit
         for (k, v) in entries {
             if let Ok(res) =
                 simd_json::serde::from_owned_value::<ResourceType>(Value::String(k.clone()))
-                && let Some(c) = json_u64(v)
+                && let Some(c) = json_stored(v)
             {
-                caps.push((res, c as u32));
+                caps.push((res, c));
             }
         }
-        if let Some(total) = obj.get("storeCapacity").and_then(json_u64)
+        if let Some(total) = obj.get("storeCapacity").and_then(json_stored)
             && total > 0
         {
-            StoreCapacity::Hybrid { total: total as u32, per_resource: caps }
+            StoreCapacity::Hybrid { total, per_resource: caps }
         } else {
             StoreCapacity::PerResource(caps)
         }
-    } else if let Some(c) = obj.get("storeCapacity").and_then(json_u64) {
-        StoreCapacity::General(c as u32)
+    } else if let Some(c) = obj.get("storeCapacity").and_then(json_stored) {
+        StoreCapacity::General(c)
     } else {
         default_cap
     }
@@ -1270,14 +1288,14 @@ fn populate_store_entries(store: &mut Store, map: &simd_json::owned::Object, is_
     for (k, v) in entries {
         if let Ok(res) =
             simd_json::serde::from_owned_value::<ResourceType>(Value::String(k.clone()))
-            && let Some(amt) = json_u64(v)
+            && let Some(amt) = json_stored(v)
             && amt > 0
         {
             if is_lab && res != ResourceType::Energy {
                 has_mineral = true;
                 store.bind_lab_mineral(res);
             }
-            store.add_unchecked(res, amt as u32);
+            store.add_unchecked(res, amt);
         }
     }
     has_mineral
@@ -1296,11 +1314,11 @@ fn parse_store(obj: &Value, default_cap: StoreCapacity) -> Store {
     }
     if obj_type == Some("powerBank")
         && store.amount(ResourceType::Power) == 0
-        && let Some(pwr) = obj.get("power").and_then(json_u64)
+        && let Some(pwr) = obj.get("power").and_then(json_u32)
         && pwr > 0
     {
         store = Store::with_general_capacity(0);
-        store.add_unchecked(ResourceType::Power, pwr as u32);
+        store.add_unchecked(ResourceType::Power, pwr);
     }
     store
 }
@@ -1332,13 +1350,11 @@ fn load_market_orders(root: &Value, time: u32, world: &mut World, mapper: &mut U
         if price_milli == 0 {
             continue;
         }
-        let amount = doc.get("amount").and_then(json_u64).unwrap_or(0) as u32;
-        let remaining_amount =
-            doc.get("remainingAmount").and_then(json_u64).map_or(amount, |v| v as u32);
-        let total_amount =
-            doc.get("totalAmount").and_then(json_u64).map_or(remaining_amount, |v| v as u32);
+        let amount = doc.get("amount").and_then(json_u32).unwrap_or(0);
+        let remaining_amount = doc.get("remainingAmount").and_then(json_u32).unwrap_or(amount);
+        let total_amount = doc.get("totalAmount").and_then(json_u32).unwrap_or(remaining_amount);
         let active = doc.get("active").and_then(Value::as_bool).unwrap_or(true);
-        let created = doc.get("created").and_then(json_u64).map_or(time, |v| v as u32);
+        let created = doc.get("created").and_then(json_u32).unwrap_or(time);
         let user = mapper.optional_id(doc, "user");
         let id = mapper.map_obj_id(doc.get("_id"), world, time);
         world.orders.insert(
@@ -1373,7 +1389,7 @@ fn parse_order_price_milli(doc: &Value, is_db_export: bool) -> u64 {
 fn load_power_creep_accounts(
     root: &Value,
     time: u32,
-    ref_epoch_ms: Option<u64>,
+    saved: Option<WallClock>,
     world: &mut World,
     mapper: &mut UserMapper,
 ) {
@@ -1388,27 +1404,29 @@ fn load_power_creep_accounts(
         };
         let name = doc.get("name").and_then(Value::as_str).unwrap_or("pc");
         let id = mapper.map_obj_id(doc.get("_id"), world, time);
-        let level = doc.get("level").and_then(json_u64).unwrap_or(0) as u8;
+        let level = doc.get("level").and_then(json_u8).unwrap_or(0);
         let hits_max = doc
             .get("hitsMax")
-            .and_then(json_u64)
-            .map_or(1000 * (u32::from(level) + 1), |v| v as u32);
+            .and_then(json_u32)
+            .unwrap_or(POWER_CREEP_HITS * (u32::from(level) + 1));
         let store_capacity = doc
             .get("storeCapacity")
-            .and_then(json_u64)
-            .map_or(100 * (u32::from(level) + 1), |v| v as u32);
+            .and_then(json_u32)
+            .unwrap_or(POWER_CREEP_CARRY * (u32::from(level) + 1));
         let existing = world.power_creeps.get(&id);
         let room = doc
             .get("room")
             .and_then(Value::as_str)
             .and_then(|s| s.parse::<RoomName>().ok())
             .or_else(|| existing.and_then(|e| e.room));
-        let spawn_cooldown_time = doc.get("spawnCooldownTime").and_then(json_u64).map(|v| {
-            tick_from_tick_or_epoch_ms(v, time, ref_epoch_ms, POWER_CREEP_SPAWN_COOLDOWN_TICKS)
-        });
-        let delete_time = doc.get("deleteTime").and_then(json_u64).map(|v| {
-            tick_from_tick_or_epoch_ms(v, time, ref_epoch_ms, POWER_CREEP_DELETE_COOLDOWN_TICKS)
-        });
+        let spawn_cooldown_time = doc
+            .get("spawnCooldownTime")
+            .and_then(json_u64)
+            .map(|v| tick_from_tick_or_epoch_ms(v, time, saved, POWER_CREEP_SPAWN_COOLDOWN_TICKS));
+        let delete_time = doc
+            .get("deleteTime")
+            .and_then(json_u64)
+            .map(|v| tick_from_tick_or_epoch_ms(v, time, saved, POWER_CREEP_DELETE_COOLDOWN_TICKS));
         let mut powers = parse_powers_map(doc.get("powers"));
         if let Some(prev) = existing {
             for (pid, st) in &mut powers {
@@ -1477,16 +1495,10 @@ fn load_flags(root: &Value, world: &mut World, mapper: &mut UserMapper) {
         } else if let (Some(name), Some(pos)) =
             (doc.get("name").and_then(Value::as_str), parse_pos(doc))
         {
-            let c1 = doc
-                .get("color")
-                .and_then(json_u64)
-                .and_then(|v| Color::from_u8(v as u8))
-                .unwrap_or(Color::White);
-            let c2 = doc
-                .get("secondaryColor")
-                .and_then(json_u64)
-                .and_then(|v| Color::from_u8(v as u8))
-                .unwrap_or(c1);
+            let c1 =
+                doc.get("color").and_then(json_u8).and_then(Color::from_u8).unwrap_or(Color::White);
+            let c2 =
+                doc.get("secondaryColor").and_then(json_u8).and_then(Color::from_u8).unwrap_or(c1);
             world.flags.insert(
                 (owner, name.into()),
                 Flag { name: name.into(), owner, room, pos, color: c1, secondary_color: c2 },
@@ -1550,6 +1562,52 @@ mod tests {
         let names: Vec<String> = ids.iter().map(ToString::to_string).collect();
         assert!(names.iter().zip(stored).all(|(id, raw)| id.ends_with(raw)), "{names:?}");
         assert_eq!(ids[4], crate::state::RoomIdGen::new("W1N1".parse().unwrap(), 1).alloc());
+    }
+
+    #[test]
+    fn numbers_out_of_range_are_refused_or_held_at_their_limit() {
+        let doc = json!({ "time": 5e9, "users": { "u1": "alice" }, "rooms": [{ "name": "W1N1", "objects": [
+            { "type": "source", "x": 266, "y": 10 },
+            { "type": "controller", "x": 1, "y": 1, "user": "u1", "level": 300, "progress": 5e9, "downgradeTime": 1 },
+            { "type": "nuke", "x": 2, "y": 2, "launchRoomName": "W2N1", "landTime": 5e9 },
+            { "type": "spawn", "x": 5, "y": 3, "user": "u1", "store": { "energy": 5e9 } },
+            { "type": "extension", "x": 7, "y": 3, "user": "u1", "store": { "energy": 5e9 } },
+            { "type": "lab", "x": 3, "y": 3, "cooldown": 9, "effects": [{ "effect": 1e6 }, { "effect": -1 }, {}, { "effect": 4, "endTime": 5 }] },
+        ] }] });
+        let mut world = load_screeps_world_json(&doc).unwrap().world;
+        let room = world.rooms.values().next().unwrap();
+        assert!(room.sources.is_empty());
+        assert_eq!(room.nukes[0].land_time, u32::MAX / 2);
+        let controller = room.controller().unwrap();
+        assert!(matches!(controller.data, StructureData::Controller { level: 8, .. }));
+        assert_eq!(room.effects.values().map(SmallVec::len).collect::<Vec<_>>(), [1]);
+        world.step(&BTreeMap::new());
+        assert_eq!(world.time, u32::MAX / 2 + 1);
+    }
+
+    #[test]
+    fn a_loaded_world_gives_out_no_id_it_has() {
+        let mut first = World::new(7);
+        let id = first.alloc_global_id(7);
+        let object = json!({ "_id": id.to_string(), "type": "source", "x": 5, "y": 5 });
+        let doc = json!({ "time": 7, "rooms": [{ "name": "W1N1", "objects": [object] }] });
+        let mut world = load_screeps_world_json(&doc).unwrap().world;
+        assert_eq!(world.rooms.values().next().unwrap().sources[0].id, id);
+        assert_ne!(world.alloc_global_id(7), id);
+    }
+
+    #[test]
+    fn dates_end_when_they_should_at_the_length_of_our_ticks() {
+        let doc = |extra: Value| {
+            let mut doc = json!({
+                "time": 100, "timestamp": 1_700_000_000_000_u64,
+                "rooms": [{ "name": "W1N1", "novice": 1_700_000_060_000_u64 }]
+            });
+            let _ = doc.insert("tickMs", extra);
+            let status = load_screeps_world_json(&doc).unwrap().world.room_status;
+            status.values().next().unwrap().end_time
+        };
+        assert_eq!([doc(Value::null()), doc(200.into())], [Some(120), Some(400)]);
     }
 
     #[test]
@@ -1632,7 +1690,7 @@ mod tests {
         let doc = json!({
             "time": 1234,
             "gcl": 500000,
-            "users": { "2": "Invader", "3": "Source Keeper", "u1": "fabot" },
+            "users": { "2": "Invader", "3": "Source Keeper", "u1": "bot" },
             "closed": ["W9N9"],
             "segments": { "2": "intel-payload" },
             "memory": { "v": 1 },

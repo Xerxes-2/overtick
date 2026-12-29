@@ -21,13 +21,25 @@ const FIND_TOMBSTONES = 118;
 const FIND_POWER_CREEPS = 119;
 const FIND_DEPOSITS = 122;
 const FIND_RUINS = 123;
+const CARRY_CAPACITY = 50;
+const DEPOSIT_EXHAUST_MULTIPLY = 0.001;
+const DEPOSIT_EXHAUST_POW = 1.2;
+const GCL_POW = 2.4;
+const GCL_MULTIPLY = 1000000;
+const POWER_CREEP_CARRY = 100;
+const POWER_LEVEL_POW = 2;
+const POWER_LEVEL_MULTIPLY = 1000;
+
+function depositCooldown(harvested) {
+  return Math.ceil(DEPOSIT_EXHAUST_MULTIPLY * Math.pow(harvested, DEPOSIT_EXHAUST_POW));
+}
 
 function depositHarvestedFromCooldown(lastCd) {
   if (!lastCd || lastCd <= 0) return 0;
   if (lastCd <= 1) return 1;
-  let h = Math.max(1, Math.floor(Math.pow((lastCd - 1) / 0.001, 1 / 1.2)));
-  while (h > 1 && Math.ceil(0.001 * Math.pow(h - 1, 1.2)) >= lastCd) h--;
-  while (Math.ceil(0.001 * Math.pow(h, 1.2)) < lastCd) h++;
+  let h = Math.max(1, Math.floor(Math.pow((lastCd - 1) / DEPOSIT_EXHAUST_MULTIPLY, 1 / DEPOSIT_EXHAUST_POW)));
+  while (h > 1 && depositCooldown(h - 1) >= lastCd) h--;
+  while (depositCooldown(h) < lastCd) h++;
   return h;
 }
 
@@ -585,7 +597,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     return 0;
   }
 
-  // Immutable per-object caches (like fabot read.js) + zero-alloc tick-scoped O(1) object handle table.
+  // Immutable per-object caches + zero-alloc tick-scoped O(1) object handle table.
   let fixedStruct = new Map();
   let fixedCreep = new Map();
   const fixedTomb = new Map();
@@ -966,7 +978,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w0: words[0], w1: words[1], w2: words[2],
         nameBytes: utf8Bytes(c.name || ""), owner: ownerId(c), hitsMax: c.hitsMax | 0,
         prevX: -1, prevY: -1, prevRoom: "", prevFatigue: -1, prevTick: -2,
-        types, carryCap: carry * 50, spawned: false, bodyBytes: null, bodySentTick: -2,
+        types, carryCap: carry * CARRY_CAPACITY, spawned: false, bodyBytes: null, bodySentTick: -2,
         bodyAgeTime: undefined, boostedCarry: false, nearLab: true, pass, byId: undefined,
       };
       if (id) fixedCreep.set(id, f);
@@ -2352,7 +2364,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         chanWriter.u8(0);
         chanWriter.u8(pc.level | 0);
         chanWriter.u32(pc.hitsMax | 0);
-        chanWriter.u32(pc.store && pc.store.getCapacity ? pc.store.getCapacity() | 0 : (pc.level + 1) * 100);
+        chanWriter.u32(pc.store && pc.store.getCapacity ? pc.store.getCapacity() | 0 : (pc.level + 1) * POWER_CREEP_CARRY);
         writePowers(chanWriter, pc.powers, now);
         chanWriter.optU32(epochMsToTick(pc.spawnCooldownTime));
         chanWriter.optU32(epochMsToTick(pc.deleteTime));
@@ -3012,10 +3024,10 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     writer.u64(1);
     writer.str(myUsername);
     const gclLevel = (Game.gcl && Game.gcl.level) || 1;
-    const gclBase = gclLevel > 1 ? Math.ceil(Math.pow(gclLevel - 1, 2.4) * 1000000) : 0;
+    const gclBase = gclLevel > 1 ? Math.ceil(Math.pow(gclLevel - 1, GCL_POW) * GCL_MULTIPLY) : 0;
     writer.u64(gclBase + ((Game.gcl && Game.gcl.progress) || 0));
     const gplLevel = (Game.gpl && Game.gpl.level) || 0;
-    const gplBase = gplLevel > 0 ? gplLevel * gplLevel * 1000 : 0;
+    const gplBase = gplLevel > 0 ? Math.pow(gplLevel, POWER_LEVEL_POW) * POWER_LEVEL_MULTIPLY : 0;
     writer.u64(gplBase + ((Game.gpl && Game.gpl.progress) || 0));
     writer.u64(Game.market ? Math.round((Game.market.credits || 0) * 1000) : 0);
     writer.i64(Math.round((Game.cpu.bucket || 0) * 1000));

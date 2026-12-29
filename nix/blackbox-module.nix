@@ -33,7 +33,7 @@ in
 
     sinkRoom = lib.mkOption {
       type = lib.types.str;
-      description = "Room name used as the RoomVisual telemetry sink (matches bot declarations.blackbox.room).";
+      description = "Room name used as the RoomVisual telemetry sink (the bot's `BlackboxConfig` names the same).";
     };
 
     tokenFile = lib.mkOption {

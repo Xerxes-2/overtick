@@ -36,6 +36,26 @@ What a bot or a server owner has to change, newest first.
   played some the recording lacks. It mixed the two.
 - `replay` and `diff` list the terrain and the data the recording lacks and the bot asked for.
 
+**Servers**
+
+- `serve --load`: dates in real time (novice areas, rooms yet to open, cooldowns of power creeps)
+  end when they should at your `--tick-ms`. They were converted at 3 seconds a tick.
+- `serve --load` no longer crashes the server, or puts an object on another tile, over a number out
+  of range in the file.
+- A construction site refused for its name no longer uses up one of the player's 100 for the tick.
+- A room that was too cramped for a terminal node before 0.2.4 grows one after the upgrade.
+- On the four corner tiles, such as (1, 1), only an exit in the row above or below keeps the first
+  spawn away, as on the official server.
+
+**Tests and simulators**
+
+- `spawn_stronghold` without a delay gives its structures ids nothing else has, and they take damage
+  from the first tick on. A stronghold keeps its id through export and import.
+- A loaded tombstone without `decayTime` lasts 5 ticks for each part of its `creepBody`, 500 for a
+  power creep, from its death on. It was 50 for all.
+- `load_screeps_world_json` reads the length of a tick from `tickMs` at the root of the document;
+  `serve` sets it to `--tick-ms`.
+
 ## 0.2.8 — 2026-12-29
 
 **Bots**

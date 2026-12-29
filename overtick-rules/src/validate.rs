@@ -23,8 +23,9 @@ use overtick_types::{
 };
 
 use crate::helpers::{
-    check_construction_site_placement, has_fortify_effect, has_stronger_power_effect,
-    is_invulnerable, lab_mineral, power_target_pos, terminal_cooldown_time,
+    active_effect, check_construction_site_placement, has_fortify_effect,
+    has_stronger_power_effect, is_disrupted_terminal, is_invulnerable, lab_mineral,
+    power_target_pos, terminal_cooldown_time,
 };
 
 /// Per-tick validation context tracking cross-room limits and intra-tick mutations.
@@ -534,9 +535,8 @@ fn validate_observe_room(
     if !room.is_structure_active(obs) {
         return Err(ErrorCode::RclNotEnough);
     }
-    let unlimited = room.effects.get(&actor).is_some_and(|list| {
-        list.iter().any(|e| e.id == PowerId::OperateObserver.effect_id() && e.end_time > time)
-    });
+    let unlimited =
+        active_effect(room, actor, PowerId::OperateObserver.effect_id(), time).is_some();
     if !unlimited && room.name.distance_to(target_room) > OBSERVER_RANGE {
         return Err(ErrorCode::NotInRange);
     }
@@ -559,12 +559,7 @@ fn validate_process_power(
     if !room.is_structure_active(ps) {
         return Err(ErrorCode::RclNotEnough);
     }
-    let bonus = room
-        .effects
-        .get(&ps.id)
-        .and_then(|list| {
-            list.iter().find(|e| e.id == EffectId::PWR_OPERATE_POWER && e.end_time > time)
-        })
+    let bonus = active_effect(room, ps.id, EffectId::PWR_OPERATE_POWER, time)
         .map_or(0, |e| PowerId::OperatePower.info().effect_for(e.level) as u32);
     let amount = 1 + bonus;
     if ps.store.amount(ResourceType::Power) < amount
@@ -649,7 +644,8 @@ fn validate_factory_produce(
     check_factory_store(factory, recipe)
 }
 
-fn has_factory_operate_effect(room: &RoomState, id: ObjId, req_level: u8, time: u32) -> bool {
+#[must_use]
+pub fn has_factory_operate_effect(room: &RoomState, id: ObjId, req_level: u8, time: u32) -> bool {
     room.effects.get(&id).is_some_and(|list| {
         list.iter().any(|e| {
             e.id == EffectId::PWR_OPERATE_FACTORY && e.level == req_level && e.end_time >= time
@@ -745,13 +741,9 @@ fn validate_lab_reverse_reaction(
     check_reverse_reaction_stores(room, time, lab, l1, l2)
 }
 
-fn lab_reaction_amount(room: &RoomState, lab_id: ObjId, time: u32) -> u32 {
-    let bonus = room
-        .effects
-        .get(&lab_id)
-        .and_then(|list| {
-            list.iter().find(|e| e.id == EffectId::PWR_OPERATE_LAB && e.end_time > time)
-        })
+#[must_use]
+pub fn lab_reaction_amount(room: &RoomState, lab_id: ObjId, time: u32) -> u32 {
+    let bonus = active_effect(room, lab_id, EffectId::PWR_OPERATE_LAB, time)
         .map_or(0, |e| PowerId::OperateLab.info().effect_for(e.level) as u32);
     LAB_REACTION_AMOUNT + bonus
 }
@@ -1812,12 +1804,7 @@ fn withdraw_target<'a>(
         if !structure_has_store(s.structure_type()) {
             return Err(ErrorCode::InvalidTarget);
         }
-        if s.structure_type() == StructureType::Terminal
-            && room.effects.get(&target_id).is_some_and(|list| {
-                list.iter()
-                    .any(|e| e.id == PowerId::DisruptTerminal.effect_id() && e.end_time > time)
-            })
-        {
+        if is_disrupted_terminal(room, s, time) {
             return Err(ErrorCode::InvalidTarget);
         }
         return Ok(WithdrawTarget {

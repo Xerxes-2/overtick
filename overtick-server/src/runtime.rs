@@ -19,6 +19,7 @@ use overtick_engine::{
     UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot, validate_global_intent,
     validate_visible_intent, validation_ctx_for_world,
 };
+use overtick_rules::has_open_exit_border;
 use overtick_runtime_v8::{
     ForeignSegment, JsModule, RunningTick, V8BotWorker, V8Error, V8SandboxConfig, V8TickResult,
 };
@@ -27,9 +28,9 @@ use overtick_types::{
     BotOutput, GlobalIntent, Intent, ObjId, Pos, ResourceType, RoomName, RoomStatusKind, Store,
     Structure, StructureData, StructureType, TileTerrain, UserId, UserState,
     constants::{
-        CPU_BUCKET_SIZE, NEWBIE_INVADER_GOAL, PLACE_SPAWN_RUIN_DECAY, RAW_MEMORY_MAX_BYTES,
-        RESPAWN_RUIN_DECAY, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
-        validate_raw_memory,
+        CPU_BUCKET_SIZE, FLAGS_LIMIT, NEWBIE_INVADER_GOAL, PLACE_SPAWN_RUIN_DECAY,
+        RAW_MEMORY_MAX_BYTES, RESPAWN_RUIN_DECAY, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY,
+        SPAWN_HITS, validate_raw_memory, validate_segment_write,
     },
 };
 use overtick_wire::record::KEYFRAME_EXPRESSION;
@@ -79,7 +80,7 @@ pub enum ServerError {
     BranchNotFound,
     #[error("too many branches")]
     TooManyBranches,
-    #[error("username must be 1..=32 characters")]
+    #[error("username is empty, shorter than asked for, or longer than 32 bytes")]
     InvalidUsername,
     #[error("user already exists")]
     UserAlreadyExists,
@@ -1438,7 +1439,7 @@ impl ServerState {
         segment: u8,
         data: Option<String>,
     ) -> Result<(), ServerError> {
-        if segment >= 100 || data.as_ref().is_some_and(|d| d.encode_utf16().count() > 100 * 1024) {
+        if validate_segment_write(segment, data.as_deref().unwrap_or(""), []).is_err() {
             return Err(ServerError::MemoryTooLarge);
         }
         extend_set(&self.inner.http_segment_writes, BTreeSet::from([(user, segment)]));
@@ -1672,7 +1673,7 @@ impl ServerState {
             name.to_owned()
         };
         let key = (user, flag_name.clone().into());
-        if !world.flags.contains_key(&key) && user_flag_count >= 10_000 {
+        if !world.flags.contains_key(&key) && user_flag_count >= FLAGS_LIMIT {
             return Err(ServerError::FlagLimitReached);
         }
         world.flags.insert(
@@ -3262,20 +3263,6 @@ fn user_has_any_object(world: &World, user: UserId) -> bool {
     })
 }
 
-/// Official `checkConstructionSpot`: no exit tile may lie within range 1.
-fn touches_exit(terrain: &overtick_types::Terrain, pos: Pos) -> bool {
-    let (x, y) = (i16::from(pos.x()), i16::from(pos.y()));
-    (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy))).any(|(nx, ny)| {
-        let on_border = nx == 0 || ny == 0 || nx == 49 || ny == 49;
-        on_border
-            && u8::try_from(nx)
-                .ok()
-                .zip(u8::try_from(ny).ok())
-                .and_then(|(px, py)| Pos::new(px, py))
-                .is_some_and(|p| terrain.get(p) != TileTerrain::Wall)
-    })
-}
-
 fn validate_spawn_world(
     world: &World,
     user: UserId,
@@ -3289,7 +3276,7 @@ fn validate_spawn_world(
     if user_has_any_object(world, user) {
         return Err(ServerError::SpawnAlreadyExists);
     }
-    if room.terrain.get(pos) == TileTerrain::Wall || touches_exit(&room.terrain, pos) {
+    if room.terrain.get(pos) == TileTerrain::Wall || has_open_exit_border(&room.terrain, pos) {
         return Err(ServerError::InvalidLocation);
     }
     Ok(())

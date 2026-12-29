@@ -9,12 +9,12 @@ use overtick_pathfinder::{
 };
 use overtick_rules::{IntentCpu, creep_action_name, intent_cpu_slot, power_creep_action_name};
 use overtick_types::{
-    BotOutput, ErrorCode, GlobalIntent, Intent, ObjId, Pos, ROOM_SIZE, RoomAction, RoomName,
-    RoomStatusKind, Terrain, TickSnapshot, TileTerrain, UserId,
+    BotOutput, ErrorCode, GlobalIntent, Intent, ObjId, Pos, ROOM_SIZE, RoomName, RoomStatusKind,
+    Terrain, TickSnapshot, TileTerrain, UserId,
     constants::{
-        MAP_VISUAL_MAX_LENGTH, MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH,
-        MEMORY_SEGMENTS_PER_TICK, RAW_MEMORY_MAX_BYTES, ROOM_VISUAL_MAX_LENGTH,
-        validate_foreign_segment,
+        INTER_SHARD_MEMORY_MAX_LENGTH, MAP_VISUAL_MAX_LENGTH, MEMORY_SEGMENT_COUNT,
+        MEMORY_SEGMENT_MAX_LENGTH, MEMORY_SEGMENTS_PER_TICK, RAW_MEMORY_MAX_BYTES,
+        ROOM_VISUAL_MAX_LENGTH, validate_foreign_segment,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -200,26 +200,15 @@ fn submit_validated_intent(
             active.snapshot.terminal_network.as_ref(),
         )?;
         active.validation_ctx.record_accepted_intent(room, user, &intent);
-    } else if !is_owned_blind_site_removal(&active.snapshot, room_name, user, &intent) {
-        return Err(ErrorCode::NotFound);
+    } else {
+        let sites = &active.snapshot.my_construction_sites;
+        let sites = sites.iter().filter(|(room, _)| *room == room_name).map(|(_, site)| site);
+        overtick_rules::validate_blind_intent(user, &intent, sites)?;
     }
     active.accepted_count += 1;
     active.intent_cpu.charge(&intent);
     overtick_rules::push_accepted(&mut active.accepted, room_name, user, intent);
     Ok(())
-}
-
-fn is_owned_blind_site_removal(
-    snapshot: &TickSnapshot,
-    room_name: RoomName,
-    user: UserId,
-    intent: &Intent,
-) -> bool {
-    matches!(
-        intent,
-        Intent::Room(RoomAction::RemoveConstructionSite(site_id))
-            if snapshot.my_construction_sites.iter().any(|(r, s)| *r == room_name && s.id == *site_id && s.owner == user)
-    )
 }
 
 /// Bills an official `intents.push` that has no engine intent (`Game.notify`, the second
@@ -877,7 +866,7 @@ fn cb_set_intershard_memory(
         None
     } else {
         let text = arg.to_rust_string_lossy(scope);
-        if text.encode_utf16().count() > 100 * 1024 {
+        if text.encode_utf16().count() > INTER_SHARD_MEMORY_MAX_LENGTH {
             rv.set_int32(i32::from(ErrorCode::InvalidArgs.as_i8()));
             return;
         }

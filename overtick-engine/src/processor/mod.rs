@@ -59,7 +59,7 @@ use crate::{
             exec_lab_unboost_creep,
         },
         logistics::{exec_pickup, exec_transfer, exec_withdraw},
-        market::process_global_market,
+        market::{operate_terminal_multiplier, process_global_market},
         movement::{FatigueLedger, MovementPlanner, execute_creep_move},
         npc::{run_npc_pretick, tick_keeper_lairs},
         power_creeps::{
@@ -151,18 +151,24 @@ pub(crate) fn step_world(
                 work.push((name, room, room_intents, limits));
                 continue;
             }
-            let room_site_counts = running_site_counts.clone();
-            let room_claimed_rooms = running_claimed_rooms.clone();
-            let room_gcl_slots = remaining_gcl_slots.clone();
-            let room_creep_names = names_in_play(&running_creep_names, &room_intents);
-            let room_spawn_names = names_in_play(&running_spawn_names, &room_intents);
-            advance_global_site_counts(&room, time, &room_intents, &mut running_site_counts);
-            let room_gcl_capped = advance_global_claim_slots(
+            let limits = RoomWorldLimits {
+                safe_mode_users: safe_mode_users.clone(),
+                suppressed_safe_mode: suppressed_safe_mode_for_room(name, &last_safe_mode_room),
+                gcl_capped_users: users_without_gcl_slots(&remaining_gcl_slots),
+                remaining_gcl_slots: remaining_gcl_slots.clone(),
+                claimed_room_counts: running_claimed_rooms.clone(),
+                existing_creep_names: names_in_play(&running_creep_names, &room_intents),
+                existing_spawn_names: names_in_play(&running_spawn_names, &room_intents),
+                site_counts: running_site_counts.clone(),
+                room_status: room_status_snapshot.clone(),
+                is_novice,
+                is_protected_area,
+            };
+            advance_global_claim_slots(
                 &room,
                 time,
                 &room_intents,
-                &safe_mode_users,
-                &room_status_snapshot,
+                &limits,
                 &mut running_claimed_rooms,
                 &mut remaining_gcl_slots,
             );
@@ -170,24 +176,17 @@ pub(crate) fn step_world(
                 &room,
                 time,
                 &room_intents,
-                &room_site_counts,
+                &limits,
                 &mut running_creep_names,
                 &mut running_spawn_names,
             );
-            let suppressed_safe_mode = suppressed_safe_mode_for_room(name, &last_safe_mode_room);
-            let limits = RoomWorldLimits {
-                safe_mode_users: safe_mode_users.clone(),
-                suppressed_safe_mode,
-                gcl_capped_users: room_gcl_capped,
-                remaining_gcl_slots: room_gcl_slots,
-                claimed_room_counts: room_claimed_rooms,
-                existing_creep_names: room_creep_names,
-                existing_spawn_names: room_spawn_names,
-                site_counts: room_site_counts,
-                room_status: room_status_snapshot.clone(),
-                is_novice,
-                is_protected_area,
-            };
+            advance_global_site_counts(
+                &room,
+                time,
+                &room_intents,
+                &limits,
+                &mut running_site_counts,
+            );
             work.push((name, room, room_intents, limits));
         }
     }
@@ -723,16 +722,9 @@ fn terminal_send_cost_and_cooldown(
         send.sender_room.distance_to(send.target_room),
     );
     let mut cooldown = overtick_types::constants::TERMINAL_COOLDOWN;
-    // Official global-intents/market.js checks strict `endTime > gameTime` on execution.
-    if let Some(eff) = src_room.effects.get(&send.sender_id).and_then(|list| {
-        list.iter().find(|e| {
-            e.id == overtick_types::PowerId::OperateTerminal.effect_id() && e.end_time > time
-        })
-    }) {
-        let factor = overtick_types::PowerId::OperateTerminal.info().effect_for(eff.level);
-        energy_cost = (f64::from(energy_cost) * factor).ceil() as u32;
-        cooldown = (f64::from(cooldown) * factor).round() as u32;
-    }
+    let factor = operate_terminal_multiplier(src_room, send.sender_id, time);
+    energy_cost = (f64::from(energy_cost) * factor).ceil() as u32;
+    cooldown = (f64::from(cooldown) * factor).round() as u32;
     (energy_cost, cooldown)
 }
 
@@ -828,6 +820,20 @@ struct RoomWorldLimits {
     room_status: BTreeMap<RoomName, RoomStatusInfo>,
     is_novice: bool,
     is_protected_area: bool,
+}
+
+impl RoomWorldLimits {
+    fn validation_ctx(&self) -> IntentValidationCtx {
+        IntentValidationCtx::with_world_limits(
+            self.safe_mode_users.clone(),
+            self.gcl_capped_users.clone(),
+            self.site_counts.clone(),
+        )
+        .with_gcl_slots(self.remaining_gcl_slots.clone())
+        .with_claimed_rooms(self.claimed_room_counts.clone())
+        .with_existing_names(&self.existing_creep_names, &self.existing_spawn_names)
+        .with_room_status(self.room_status.clone())
+    }
 }
 
 fn process_room_with_context(
@@ -983,6 +989,7 @@ fn advance_global_site_counts(
     room: &RoomState,
     time: u32,
     room_intents: &[(UserId, Intent)],
+    limits: &RoomWorldLimits,
     running_site_counts: &mut BTreeMap<UserId, usize>,
 ) {
     let has_create = room_intents
@@ -991,16 +998,13 @@ fn advance_global_site_counts(
     if !has_create {
         return;
     }
-    let mut ctx = IntentValidationCtx::with_world_limits(
-        std::collections::BTreeSet::new(),
-        std::collections::BTreeSet::new(),
-        running_site_counts.clone(),
-    );
+    let mut ctx = limits.validation_ctx();
     for (user, intent) in room_intents {
         if matches!(intent, Intent::Room(RoomAction::CreateConstructionSite { .. }))
             && validate_intent_with_network(room, time, *user, intent, &ctx, None).is_ok()
         {
-            ctx.record_accepted_intent(room, *user, intent);
+            let named = ctx.named_spawn_site(room, *user, intent);
+            ctx.record_accepted_intent(room, *user, named.as_ref().unwrap_or(intent));
             *running_site_counts.entry(*user).or_default() += 1;
         }
     }
@@ -1038,31 +1042,21 @@ fn suppressed_safe_mode_for_room(
     winners.iter().filter_map(|(&u, &w)| (w != room_name).then_some(u)).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn advance_global_claim_slots(
     room: &RoomState,
     time: u32,
     room_intents: &[(UserId, Intent)],
-    safe_mode_users: &std::collections::BTreeSet<UserId>,
-    room_status: &BTreeMap<RoomName, RoomStatusInfo>,
+    limits: &RoomWorldLimits,
     claimed_rooms: &mut BTreeMap<UserId, u32>,
     remaining_slots: &mut BTreeMap<UserId, u32>,
-) -> std::collections::BTreeSet<UserId> {
-    let capped = users_without_gcl_slots(remaining_slots);
+) {
     let has_claim = room_intents
         .iter()
         .any(|(_, i)| matches!(i, Intent::Creep { action: CreepAction::ClaimController(_), .. }));
     if !has_claim {
-        return capped;
+        return;
     }
-    let mut ctx = IntentValidationCtx::with_world_limits(
-        safe_mode_users.clone(),
-        capped.clone(),
-        BTreeMap::new(),
-    )
-    .with_gcl_slots(remaining_slots.clone())
-    .with_claimed_rooms(claimed_rooms.clone())
-    .with_room_status(room_status.clone());
+    let mut ctx = limits.validation_ctx();
     for (user, intent) in room_intents {
         if matches!(intent, Intent::Creep { action: CreepAction::ClaimController(_), .. })
             && validate_intent_with_network(room, time, *user, intent, &ctx, None).is_ok()
@@ -1074,7 +1068,6 @@ fn advance_global_claim_slots(
             }
         }
     }
-    capped
 }
 
 fn users_without_gcl_slots(
@@ -1097,7 +1090,7 @@ fn advance_global_names(
     room: &RoomState,
     time: u32,
     room_intents: &[(UserId, Intent)],
-    site_counts: &BTreeMap<UserId, usize>,
+    limits: &RoomWorldLimits,
     creep_names: &mut BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
     spawn_names: &mut BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
 ) {
@@ -1114,12 +1107,7 @@ fn advance_global_names(
     if !has_named {
         return;
     }
-    let mut ctx = IntentValidationCtx::with_world_limits(
-        std::collections::BTreeSet::new(),
-        std::collections::BTreeSet::new(),
-        site_counts.clone(),
-    )
-    .with_existing_names(creep_names, spawn_names);
+    let mut ctx = limits.validation_ctx();
     for (user, intent) in room_intents {
         record_validated_global_name(room, time, *user, intent, &mut ctx, creep_names, spawn_names);
     }
@@ -1163,15 +1151,7 @@ fn collect_intents(
     terminal_network: Option<&TerminalNetwork>,
     limits: &RoomWorldLimits,
 ) -> (Vec<ErrorCode>, RoomIntentTable) {
-    let mut ctx = IntentValidationCtx::with_world_limits(
-        limits.safe_mode_users.clone(),
-        limits.gcl_capped_users.clone(),
-        limits.site_counts.clone(),
-    )
-    .with_gcl_slots(limits.remaining_gcl_slots.clone())
-    .with_claimed_rooms(limits.claimed_room_counts.clone())
-    .with_existing_names(&limits.existing_creep_names, &limits.existing_spawn_names)
-    .with_room_status(limits.room_status.clone());
+    let mut ctx = limits.validation_ctx();
     let mut table = RoomIntentTable::default();
     let mut codes = Vec::with_capacity(intents.len());
 

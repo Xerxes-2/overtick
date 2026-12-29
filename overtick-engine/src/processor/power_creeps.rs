@@ -1,5 +1,8 @@
 use std::collections::BTreeSet;
 
+use overtick_rules::{
+    has_stronger_power_effect, is_disrupted_terminal, power_target_pos, tile_accepts_site,
+};
 use overtick_types::{
     Effect, EffectId, EventKind, GlobalIntent, ObjId, POWER_CREEP_CARRY,
     POWER_CREEP_DELETE_COOLDOWN_TICKS, POWER_CREEP_HITS, POWER_CREEP_LIFE_TIME,
@@ -597,8 +600,6 @@ fn check_use_power_preconditions(
     Some((pc.pos, pc.owner, state.level, ops))
 }
 
-use overtick_rules::{has_stronger_power_effect, power_target_pos, tile_accepts_site};
-
 fn exec_pwr_generate_ops(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
@@ -644,9 +645,7 @@ fn exec_pwr_operate_extension(
                 | StructureType::Container
         );
         let owner_ok = s.owner.is_none_or(|o| o == ctrl_owner);
-        let disrupted = room.effects.get(&target_id).is_some_and(|list| {
-            list.iter().any(|e| e.id == PowerId::DisruptTerminal.effect_id() && e.end_time > time)
-        });
+        let disrupted = is_disrupted_terminal(room, s, time);
         (valid_kind && owner_ok && !disrupted)
             .then_some((s.pos, s.store.amount(ResourceType::Energy)))
     }) else {

@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use overtick_rules::{active_effect, terminal_cooldown_time};
 use overtick_types::{
     EffectId, GlobalIntent, MarketAction, MarketHistoryEntry, MarketOrder, MarketTransaction,
-    ObjId, OrderType, PowerId, ResourceType, RoomName, StructureType, UserId,
+    ObjId, OrderType, PowerId, ResourceType, RoomName, RoomState, StructureType, UserId,
     constants::{
         MARKET_MAX_MODS_PER_TICK, MARKET_ORDER_LIFE_TIME_TICKS, TERMINAL_COOLDOWN,
         market_fee_milli, terminal_energy_cost,
@@ -400,7 +401,7 @@ fn plan_deal(world: &World, time: u32, deal: &PendingDeal) -> Option<DealPlan> {
         return None;
     }
     let (amount, deal_cost) = clamp_by_buyer_credits(world, buyer_user, amount, order.price_milli)?;
-    let mult = operate_terminal_multiplier(world, target_room, target_term.id, time);
+    let mult = operate_terminal_multiplier(world.rooms.get(&target_room)?, target_term.id, time);
     let dist = seller_room.distance_to(buyer_room);
     let base_cost = terminal_energy_cost(amount, dist);
     let transfer_cost = (f64::from(base_cost) * mult).ceil() as u32;
@@ -705,24 +706,10 @@ pub(crate) fn room_terminal_owner(world: &World, room_name: RoomName) -> Option<
     find_room_terminal(world, room_name).and_then(|t| t.owner)
 }
 
-use overtick_rules::terminal_cooldown_time;
-
-fn operate_terminal_multiplier(
-    world: &World,
-    room_name: RoomName,
-    term_id: ObjId,
-    time: u32,
-) -> f64 {
-    let Some(room) = world.rooms.get(&room_name) else {
-        return 1.0;
-    };
-    room.effects
-        .get(&term_id)
-        .and_then(|list| {
-            list.iter().find(|e| {
-                e.id == EffectId::PWR_OPERATE_TERMINAL && e.end_time > time && e.level >= 1
-            })
-        })
+/// Official global-intents/market.js checks strict `endTime > gameTime` on execution.
+pub(crate) fn operate_terminal_multiplier(room: &RoomState, term_id: ObjId, time: u32) -> f64 {
+    active_effect(room, term_id, EffectId::PWR_OPERATE_TERMINAL, time)
+        .filter(|e| e.level >= 1)
         .map_or(1.0, |e| PowerId::OperateTerminal.info().effect_for(e.level))
 }
 

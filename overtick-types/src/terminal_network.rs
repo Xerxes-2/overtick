@@ -154,14 +154,7 @@ mod tests {
 
     #[test]
     fn connectivity_matches_official_component_rules() {
-        let r = |s: &str| s.parse::<RoomName>().ok();
-        let (r00, r10, r20, r30, r40) = (
-            r("E0N0").unwrap_or(RoomName::from_coords(0, -1)),
-            r("E1N0").unwrap_or(RoomName::from_coords(1, -1)),
-            r("E2N0").unwrap_or(RoomName::from_coords(2, -1)),
-            r("E3N0").unwrap_or(RoomName::from_coords(3, -1)),
-            r("E4N0").unwrap_or(RoomName::from_coords(4, -1)),
-        );
+        let [r00, r10, r20, r30, r40] = [0, 1, 2, 3, 4].map(|x| RoomName::from_coords(x, -1));
         // Active nodes in E1N0, E2N0, E3N0 bridge E0N0 <-> E4N0!
         let net = TerminalNetwork::build([r00, r10, r20, r30, r40], [r10, r20, r30]);
         assert!(net.is_connected(r00, r40));

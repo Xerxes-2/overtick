@@ -65,6 +65,17 @@ fn replay_restarts_and_dies_with_the_bot_and_names_rooms_without_terrain() {
         world.rooms.get_mut(&home).unwrap().creeps.truncate(1);
     }
 
+    let mut watched = Vec::new();
+    let (mut watcher, mut parts) =
+        (module.instantiate(SandboxConfig::default()).unwrap(), Reassembler::new());
+    for time in 101..=112 {
+        world.time = time;
+        let snapshot = WorldSnapshot::for_user_with_memory(&world, user, b"watch");
+        let output = watcher.run_snapshot(&snapshot).unwrap().output;
+        let visual = &output.visuals[&home.to_string()];
+        watched.extend(parts.feed_visual_text(visual, 0).unwrap().into_iter().map(Arc::new));
+    }
+
     let input = Path::new(env!("CARGO_TARGET_TMPDIR")).join("replay.parquet");
     let replay_from = |rows: &[_], from| {
         std::fs::write(&input, encode_ticks_parquet(rows).unwrap()).unwrap();
@@ -73,6 +84,8 @@ fn replay_restarts_and_dies_with_the_bot_and_names_rooms_without_terrain() {
         replay_parquet(&wasm, &input, &opts).unwrap()
     };
     let replay = |rows: &[_]| replay_from(rows, None);
+    let read_only = replay(&watched);
+    assert_eq!((read_only.ticks, read_only.mismatches), (12, vec![]));
     let whole = replay(&rows);
     assert_eq!((whole.ticks, whole.mismatches), (12, vec![]));
     assert!(whole.missing.terrain.is_empty() && whole.missing.channels.is_empty());

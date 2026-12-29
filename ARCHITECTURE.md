@@ -28,8 +28,8 @@ Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
   `IntentSink`) and `wasm32` (`overtick-wire` guest ABI).
 - `overtick-runtime-wasm` — Wasmtime sandbox (thread CPU time + epoch timeout,
   vision-isolated `overtick-wire` snapshots and channels).
-- `overtick-runtime-v8` — `rusty_v8` bridge wrapping MIT `@screeps/engine` JS
-  game objects for JS bots and official-bridge verification.
+- `overtick-runtime-v8` — `rusty_v8` isolate for JS bots: `shim.js` is our own
+  build of the official game objects over the shared validation.
 - `overtick-bridge-js/` — Zero-`wasm-bindgen` Official Screeps JS runtime
   hosting unified `overtick-wire` `.wasm` bots directly on V8.
 - `overtick-server` — Official HTTP/SockJS client protocol, on-demand JSON room
@@ -44,7 +44,7 @@ Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
 Dependency direction flows strictly downward: `overtick-types` sits at the root
 with zero engine or runtime dependencies; `overtick-rules`, `overtick-wire`,
 and `overtick-pathfinder` depend only on `overtick-types`; `overtick-screeps`
-adds only `screeps-game-api` to `overtick-pathfinder`; `overtick-engine`
+adds only `screeps-game-api` and its JS glue to `overtick-pathfinder`; `overtick-engine`
 depends only on those core crates; `overtick-sdk`, runtimes, and server depend
 downward, never the reverse.
 
@@ -71,14 +71,14 @@ commit that breaks; `scripts/api-check.sh` compares with the last tag.
   snapshots, the SDK and `RuleMod` get the inner `RoomState`.
 - **Compact primitives**:
   - `Pos(u16)` packs `x: 0..50`, `y: 0..50`.
-  - `RoomName(i32)` packs world coordinates deterministically.
+  - `RoomName { wx: i16, wy: i16 }` holds signed world coordinates.
   - `Terrain([u8; 625])` packs 2 bits/tile (plain / wall / swamp).
   - `Store` uses a compact sparse sorted representation (`SmallVec`) with
     explicit capacity mode (general vs per-resource).
   - `Effects` live in a sparse side-table (`BTreeMap<ObjId, SmallVec<[Effect; 2]>>`),
     zero bytes per unaffected object.
 - **Single source of truth for validation**:
-  `validate_intent(&RoomView, user, &Intent) -> Result<(), ErrorCode>` is shared
+  `validate_intent(&RoomState, time, user, &Intent, &ctx)` is shared
   by Native, Wasmtime guest/host, and V8 bridges.
 - **Extension points**: `trait RuleMod` hooks into tick phases; custom Season
   resources/objects stay isolated behind mod-only variants.
@@ -107,7 +107,7 @@ commit that breaks; `scripts/api-check.sh` compares with the last tag.
 - **Intent cost**: deterministic `0.2 CPU` per accepted intent in the shared
   validation layer.
 - **Compute cost** via pluggable `CpuMeter`:
-  - Native sim: `Unlimited` (passive timing only).
+  - Native sim: `UnlimitedMeter` (passive timing only).
   - Wasmtime and V8: thread CPU time (wall clock on Windows), stopped by an
     epoch / `TerminateExecution` at the official loop timeout.
 

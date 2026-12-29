@@ -1,6 +1,6 @@
-use overtick_rules::lab_mineral;
+use overtick_rules::{lab_mineral, lab_reaction_amount};
 use overtick_types::{
-    BodyPartType, EffectId, ObjId, Pos, PowerId, ResourceType, StructureData, StructureType,
+    BodyPartType, ObjId, Pos, ResourceType, StructureData, StructureType,
     boosts::{
         can_boost_part, reaction_product, reaction_time, reverse_reaction_reagents,
         total_reaction_time,
@@ -16,15 +16,6 @@ use crate::{
     processor::{combat::recalc_creep_body, harvest::create_dropped_resource},
     state::{RoomIdGen, RoomState},
 };
-
-fn lab_reaction_amount(room: &RoomState, lab_id: ObjId, time: u32) -> u32 {
-    let bonus = room.effects.get(&lab_id).map_or(0, |list| {
-        list.iter()
-            .find(|e| e.id == EffectId::PWR_OPERATE_LAB && e.end_time > time && e.level >= 1)
-            .map_or(0, |e| PowerId::OperateLab.info().effect_for(e.level) as u32)
-    });
-    LAB_REACTION_AMOUNT + bonus
-}
 
 pub(crate) fn exec_lab_run_reaction(
     room: &mut Room,

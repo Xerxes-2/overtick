@@ -5,6 +5,9 @@ pub const INTENT_CPU_COST: f64 = 0.2;
 pub const RAW_MEMORY_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const MEMORY_SEGMENT_COUNT: usize = 100;
 pub const MEMORY_SEGMENT_MAX_LENGTH: usize = 100 * 1024;
+pub const INTER_SHARD_MEMORY_MAX_LENGTH: usize = 100 * 1024;
+/// The tick length assumed where a date is needed and no server says how long its ticks are.
+pub const NOMINAL_TICK_MS: u64 = 3000;
 /// Both the active-segment and the saved-per-tick limit.
 pub const MEMORY_SEGMENTS_PER_TICK: usize = 10;
 /// Official per-tick `Game.cpu.limit` of a fresh account.

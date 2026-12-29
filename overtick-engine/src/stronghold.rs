@@ -20,6 +20,7 @@ use smallvec::SmallVec;
 
 use crate::{
     processor::{
+        active_structures::apply_tower_power_effects,
         combat::body_damage,
         intents::{CreepIntentSet, RoomIntentTable},
         movement::MovementPlanner,
@@ -501,6 +502,7 @@ fn place_stronghold(
             .collect(),
         None => Vec::new(),
     };
+    let mut ids = RoomIdGen::global(world.next_global_seq(), time);
     let Some(room) = world.rooms.get_mut(&room_name) else {
         return Err(StrongholdError::RoomNotFound(room_name));
     };
@@ -537,9 +539,9 @@ fn place_stronghold(
             data: StructureData::Rampart { is_public: true, next_decay_time: dt },
         }));
     } else {
-        let mut id_gen = RoomIdGen::new(room_name, time);
-        deploy_stronghold_structures(room, &mut id_gen, core_id, center, tpl, time, seed);
+        deploy_stronghold_structures(room, &mut ids, core_id, center, tpl, time, seed);
     }
+    world.set_next_global_seq(ids.next_seq());
     world.active_rooms.insert(room_name);
     Ok(core_id)
 }
@@ -1664,17 +1666,8 @@ fn volley_damage(
     let tower_dmg: u32 = towers
         .iter()
         .map(|&(tid, tp)| {
-            let mut amt = f64::from(tower_effectiveness(TOWER_POWER_ATTACK, tp.range_to(hpos)));
-            if let Some(effects) = room.effects.get(&tid) {
-                for power in [PowerId::OperateTower, PowerId::DisruptTower] {
-                    if let Some(eff) =
-                        effects.iter().find(|e| e.id == power.effect_id() && e.end_time > time)
-                    {
-                        amt *= power.info().effect_for(eff.level);
-                    }
-                }
-            }
-            amt.floor() as u32
+            let base = tower_effectiveness(TOWER_POWER_ATTACK, tp.range_to(hpos));
+            apply_tower_power_effects(base, room, tid, time)
         })
         .sum();
     let def_dmg: u32 = defenders
@@ -2299,6 +2292,19 @@ mod tests {
         }
         assert_eq!(levels.len(), 5, "all bunker templates are rolled: {levels:?}");
         assert_eq!(deposits.len(), 4, "all deposit types are rolled: {deposits:?}");
+    }
+
+    #[test]
+    fn strongholds_placed_at_once_have_ids_of_their_own_and_are_older_than_the_tick() {
+        let mut world = generate_sector_world(SectorConfig::default());
+        let sk = sk_room(&world);
+        for seed in [3, 4] {
+            spawn_stronghold(&mut world, sk, 1, None, seed).expect("spawn");
+        }
+        let of_tick = RoomIdGen::new(sk, world.time);
+        let ids: Vec<ObjId> = world.rooms[&sk].structures.iter().map(|s| s.id).collect();
+        assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(), ids.len());
+        assert!(!ids.iter().any(|&id| of_tick.allocated_this_tick(id)));
     }
 
     #[test]

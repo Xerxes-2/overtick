@@ -16,7 +16,7 @@ strongly-typed integer state, and clean fixes for confirmed official JS engine b
 
 Official `@screeps/engine` uses wall-clock milliseconds (`Date.now()`) for several
 long-lived timers, making headless replay depend on real elapsed time and tick speed.
-`overtick-engine` forbids wall-clock reads and derives all simulation timers strictly
+`overtick-engine` reads a clock only to bill CPU and derives all simulation timers strictly
 from `world.time` (converting to Unix epoch milliseconds only at the `overtick-server`
 HTTP/client presentation boundary):
 
@@ -69,7 +69,7 @@ ordering:
 | Fractional `amount` arguments (`drop`, `transfer`, `send`, ...) | Kept as given, so stores and piles can hold fractions | Floored to whole units | `overtick-runtime-v8/src/shim.js` |
 | A negative `creep.drop` after another `drop` of that creep in the tick | The negative `drop` replaces the earlier one, so nothing is dropped | The negative `drop` queues nothing, so the earlier one stands | `overtick-runtime-v8/src/shim.js` |
 | `say` / `signController` truncation | `substring` on UTF-16 units, may split a surrogate pair | Stops before a pair that does not fit (Rust strings cannot hold lone surrogates) | `overtick-engine/src/processor/controller.rs` |
-| `spawnCreep` with `energyStructures` in another room | API counts every visible room's, processor then fails silently | Only the spawn's room counts at validation (`ERR_NOT_ENOUGH_ENERGY`) | `overtick-engine/src/validate.rs` |
+| `spawnCreep` with `energyStructures` in another room | API counts every visible room's, processor then fails silently | Only the spawn's room counts at validation (`ERR_NOT_ENOUGH_ENERGY`) | `overtick-rules/src/validate.rs` |
 
 ---
 
@@ -85,7 +85,7 @@ ordering:
 | A numeric-string `amount` stays a string, so `+` concatenates (`link.transferEnergy(t, '10')` checks `store.energy + '10'` against the capacity: `ERR_FULL`) | `game/structures.js:532`, and alike | Converts the string to a number | `overtick-runtime-v8/src/shim.js` |
 | `Tombstone.creep` PowerCreep `level` off-by-one (`level * 1000` / `level * 100` instead of `(level + 1) * ...`) | `game/tombstones.js:195,215` | Exposes accurate `(level + 1) * 1000` `hitsMax` and `(level + 1) * 100` `storeCapacity` | `overtick-runtime-v8/src/shim.js` |
 | Same-tick `createPowerCreep`/`renamePowerCreep` duplicate names & `spawn`+`upgrade` stale room object | `global-intents/power/{create,rename,spawn,upgrade}PowerCreep.js` | Rejects same-tick duplicate names and syncs `level`/`hitsMax`/`storeCapacity` onto newly spawned room object | `overtick-engine/src/processor/power_creeps.rs` |
-| `PowerCreep.transfer` to a controller borrows `Creep.prototype.transfer`, which calls the missing `this.upgradeController` and throws a `TypeError` in player code | `game/power-creeps.js:131`, `game/creeps.js:456` | Returns an error code; no intent either way | `overtick-engine/src/validate.rs` |
+| `PowerCreep.transfer` to a controller borrows `Creep.prototype.transfer`, which calls the missing `this.upgradeController` and throws a `TypeError` in player code | `game/power-creeps.js:131`, `game/creeps.js:456` | Returns an error code; no intent either way | `overtick-rules/src/validate.rs` |
 | Same-tick insert removed in the same batch (`remove()` of a pile that decays to 0 the tick it drops) decrements `insertCnt`, so the next insert overwrites another pending one and that object is lost | `@screeps/driver` `lib/bulk.js` `remove` | Every created object is kept; the oracle loads `bulk.js` with that decrement removed | `oracle/real_driver.cjs` |
 | Stronghold deploy on a power creep's tile passes it to `creeps/_die`, which reads `body.length` and throws, failing the room's tick | `invader-core/stronghold/stronghold.js:85-87`, `creeps/_die.js:15` | Kills the power creep | `overtick-engine/src/stronghold.rs` |
 | `new RoomPosition(x, y, 'E128N1')` accepted but packed into 8 bits, so `roomName` reads `W127N1` | `game/rooms.js` (`__packedPos`) | Accepted; the room name stays as given | `overtick-runtime-v8/src/shim.js` |
@@ -137,7 +137,7 @@ ordering:
 | Portals to another shard (`bridge.js`) | `destination` is `{ shard, room }` | Left out: a destination has no shard | `overtick-bridge-js/bridge.js` |
 | JS memory limit | V8 heap plus fixed-size `ArrayBuffer`s; a buffer over it throws `RangeError` | Heap, every `ArrayBuffer` and WASM memory; over it the bot loses the tick and its global | `overtick-runtime-v8/src/memory.rs` |
 | `SharedArrayBuffer`, shared WASM memory, WASM modules that do not export their memory | Available | Refused: their size cannot be counted | `overtick-runtime-v8/src/memory.rs` |
-| Console output | Unbounded per tick | Capped at 64 lines × 1024 bytes per tick | `overtick-runtime-v8/src/config.rs` |
+| Console output | Unbounded per tick | Capped at 64 lines × 1024 bytes per tick | `overtick-runtime-v8/src/config.rs`, `overtick-runtime-wasm/src/config.rs` |
 | Object constructors | `new Creep(id)` etc. build a new object on each call | Return the tick's own object (`new Creep(id) === Game.getObjectById(id)`) | `overtick-runtime-v8/src/shim.js` |
 | `PowerCreep.usePower` at a non-object (a `RoomPosition`, an id string) | Accepted as a target: range-checked, then an intent naming no object | `ERR_INVALID_TARGET` (an intent names objects only) | `overtick-runtime-v8/src/shim.js` |
 | Power creep deletion GPL loss | Wall-clock backend cron | Applied at the tick `delete_time` expires, accounts in id order | `overtick-engine/src/processor/power_creeps.rs` |

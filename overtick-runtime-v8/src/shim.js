@@ -54,6 +54,25 @@ delete globalThis.SharedArrayBuffer;
 }
 
 const RESOURCES_SET = new Set(globalThis.RESOURCES_ALL);
+const BODYPARTS_SET = new Set(globalThis.BODYPARTS_ALL);
+const CONSTRUCTIBLE_SET = new Set(Object.keys(globalThis.CONSTRUCTION_COST));
+// A bot may overwrite the globals, or what is in them.
+const {
+  CARRY_CAPACITY, CREEP_LIFE_TIME, DEPOSIT_EXHAUST_MULTIPLY, DEPOSIT_EXHAUST_POW, FLAGS_LIMIT, GCL_MULTIPLY, GCL_POW,
+  LAB_MINERAL_CAPACITY, MAX_CREEP_SIZE, POWER_CREEP_MAX_LEVEL, POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW,
+} = globalThis;
+const [BODYPART_COST, COLORS_ALL, CONTROLLER_LEVELS, CONTROLLER_STRUCTURES] = lodash.cloneDeep([
+  globalThis.BODYPART_COST, globalThis.COLORS_ALL, globalThis.CONTROLLER_LEVELS, globalThis.CONTROLLER_STRUCTURES,
+]);
+const MEMORY_SEGMENT_COUNT = 100;
+const MEMORY_SEGMENTS_PER_TICK = 10;
+const POWER_CREEP_CARRY = 100;
+
+function segmentId(id) {
+  const num = Number(id);
+  if (!Number.isInteger(num) || num < 0 || num >= MEMORY_SEGMENT_COUNT) throw new Error(`Invalid segment id: ${id}`);
+  return num;
+}
 
 // Official Screeps prototype class hierarchy (enables `instanceof` & `Creep.prototype.xxx` extensions)
 class Room {}
@@ -157,17 +176,6 @@ const STRUCTURE_PROTOTYPES = {
   terminalNode: StructureTerminalNode.prototype,
 };
 
-const BODY_TO_ENUM = {
-  move: 'move',
-  work: 'work',
-  carry: 'carry',
-  attack: 'attack',
-  ranged_attack: 'ranged_attack',
-  tough: 'tough',
-  heal: 'heal',
-  claim: 'claim',
-};
-
 const DIR_TO_ENUM = {
   1: 'Top',
   2: 'TopRight',
@@ -188,25 +196,6 @@ function usernameOf(uid) {
   if (uid === 3) return 'Source Keeper';
   return key;
 }
-
-const STRUCT_TO_ENUM = {
-  spawn: 'spawn',
-  extension: 'extension',
-  road: 'road',
-  constructedWall: 'constructedWall',
-  rampart: 'rampart',
-  link: 'link',
-  storage: 'storage',
-  tower: 'tower',
-  observer: 'observer',
-  powerSpawn: 'powerSpawn',
-  extractor: 'extractor',
-  lab: 'lab',
-  terminal: 'terminal',
-  container: 'container',
-  nuker: 'nuker',
-  factory: 'factory',
-};
 
 // Targets named by the intent being built; checked once the result is known.
 let pendingTargets = [];
@@ -922,7 +911,7 @@ Object.assign(Creep.prototype, {
 Object.assign(Structure.prototype, {
   isActive() {
     if (!this.owner) return true;
-    const table = globalThis.CONTROLLER_STRUCTURES && globalThis.CONTROLLER_STRUCTURES[this.structureType];
+    const table = CONTROLLER_STRUCTURES[this.structureType];
     if (!table) return true;
     const ctrl = this.room && this.room.controller;
     if (!ctrl || ctrl.level < 1 || !ctrl.owner || ctrl.owner.username !== this.owner.username) {
@@ -1014,14 +1003,13 @@ Object.assign(StructureSpawn.prototype, {
     if (!this.my) return ERR_NOT_OWNER;
     if (this.spawning) return ERR_BUSY;
     if (this._off) return ERR_RCL_NOT_ENOUGH;
-    if (!Array.isArray(body) || !body.length || body.length > 50) {
+    if (!Array.isArray(body) || !body.length || body.length > MAX_CREEP_SIZE) {
       return ERR_INVALID_ARGS;
     }
     const mapped = [];
     for (const p of body) {
-      const m = BODY_TO_ENUM[p];
-      if (!m) return ERR_INVALID_ARGS;
-      mapped.push(m);
+      if (!BODYPARTS_SET.has(p)) return ERR_INVALID_ARGS;
+      mapped.push(p);
     }
     let structs = null;
     if (opts && opts.energyStructures !== undefined) {
@@ -1029,7 +1017,7 @@ Object.assign(StructureSpawn.prototype, {
       structs = opts.energyStructures.map((e) => (e && e.id ? e.id : e)).filter((id) => typeof id === 'string');
     }
     if (opts && opts.dryRun) {
-      const cost = mapped.reduce((a, p) => a + (globalThis.BODYPART_COST[p] || 0), 0);
+      const cost = mapped.reduce((a, p) => a + (BODYPART_COST[p] || 0), 0);
       let avail = this.room.energyAvailable;
       if (opts.energyStructures !== undefined) {
         avail = 0;
@@ -1072,7 +1060,7 @@ Object.assign(StructureSpawn.prototype, {
         pos: this.pos,
         room: this.room,
         body: mapped.map((type) => ({ type, hits: 100 })),
-        ticksToLive: globalThis.CREEP_LIFE_TIME || 1500,
+        ticksToLive: CREEP_LIFE_TIME,
         hits: mapped.length * 100,
         hitsMax: mapped.length * 100,
         fatigue: 0,
@@ -1089,12 +1077,11 @@ Object.assign(StructureSpawn.prototype, {
   canCreateCreep(body, name) {
     if (!this.my) return ERR_NOT_OWNER;
     if (this.spawning) return ERR_BUSY;
-    if (!Array.isArray(body) || !body.length || body.length > 50) return ERR_INVALID_ARGS;
+    if (!Array.isArray(body) || !body.length || body.length > MAX_CREEP_SIZE) return ERR_INVALID_ARGS;
     let cost = 0;
     for (const p of body) {
-      const m = BODY_TO_ENUM[p];
-      if (!m) return ERR_INVALID_ARGS;
-      cost += globalThis.BODYPART_COST[m] || 0;
+      if (!BODYPARTS_SET.has(p)) return ERR_INVALID_ARGS;
+      cost += BODYPART_COST[p] || 0;
     }
     if (this.room.energyAvailable < cost) return ERR_NOT_ENOUGH_ENERGY;
     if (this._off) return ERR_RCL_NOT_ENOUGH;
@@ -1365,7 +1352,7 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     const c = raw.data.Controller;
     s.level = c.level;
     s.progress = c.level > 0 ? c.progress : undefined;
-    s.progressTotal = globalThis.CONTROLLER_LEVELS && globalThis.CONTROLLER_LEVELS[c.level];
+    s.progressTotal = CONTROLLER_LEVELS[c.level];
     s.ticksToDowngrade = c.downgrade_time ? c.downgrade_time - now : undefined;
     s.safeMode = c.safe_mode != null && c.safe_mode > now ? c.safe_mode - now : undefined;
     s.safeModeAvailable = c.safe_mode_available;
@@ -1379,7 +1366,7 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
           username: usernameOf(c.sign.user),
           text: c.sign.text,
           time: c.sign.time,
-          datetime: new Date(c.sign.datetime_ms || c.sign.time * 1000),
+          datetime: new Date(c.sign.datetime_ms),
         }
       : undefined;
     s.isPowerEnabled = !!powerEnabled;
@@ -1425,7 +1412,7 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     s.cooldown = Math.max(0, raw.data.Lab.cooldown_time - now);
     s.mineralType = heldMineral ? heldMineral[0] : undefined;
     s.mineralAmount = heldMineral ? heldMineral[1] : 0;
-    s.mineralCapacity = LAB_MINERAL_CAPACITY || 3000;
+    s.mineralCapacity = LAB_MINERAL_CAPACITY;
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
   } else if (raw.data && raw.data.Factory) {
@@ -1652,7 +1639,7 @@ function hydrateRoom(roomName, raw, myUserId, objById) {
     let deadCreep;
     if (t.power_creep) {
       const pc = t.power_creep;
-      const pcCap = (pc.level + 1) * 100;
+      const pcCap = (pc.level + 1) * POWER_CREEP_CARRY;
       const pcStore = makeStore({ held: [], capacity: { General: pcCap } }, false);
       deadCreep = Object.assign(Object.create(PowerCreep.prototype), {
         id: t.creep_id,
@@ -1674,7 +1661,7 @@ function hydrateRoom(roomName, raw, myUserId, objById) {
       });
     } else {
       const body = (t.creep_body || []).map((kind) => ({ type: kind, hits: 0 }));
-      const cap = body.filter((p) => p.type === CARRY).length * (globalThis.CARRY_CAPACITY || 50);
+      const cap = body.filter((p) => p.type === CARRY).length * CARRY_CAPACITY;
       const deadStore = makeStore({ held: [], capacity: { General: cap } }, false);
       deadCreep = Object.assign(Object.create(Creep.prototype), {
         id: t.creep_id,
@@ -1756,7 +1743,7 @@ function hydrateRoom(roomName, raw, myUserId, objById) {
       room,
       depositType: d.deposit_type,
       cooldown: Math.max(0, d.cooldown_time - now),
-      lastCooldown: Math.ceil(0.001 * Math.pow(d.harvested || 0, 1.2)),
+      lastCooldown: Math.ceil(DEPOSIT_EXHAUST_MULTIPLY * Math.pow(d.harvested || 0, DEPOSIT_EXHAUST_POW)),
       ticksToDecay: d.decay_time - now,
     });
     objById[o.id] = o;
@@ -2062,12 +2049,12 @@ Object.assign(Room.prototype, {
     if (x === undefined || y === undefined || x < 0 || x > 49 || y < 0 || y > 49) return ERR_INVALID_ARGS;
     // Official shuffle: with a position, the type is read from the third argument when given.
     if (typeof second === 'string' && structureType === undefined) structureType = second;
-    if (!Object.hasOwn(STRUCT_TO_ENUM, structureType)) return ERR_INVALID_ARGS;
+    if (!CONSTRUCTIBLE_SET.has(structureType)) return ERR_INVALID_ARGS;
     return submitIntent(this.name, {
       Room: {
         CreateConstructionSite: {
           pos: encodePos(x, y),
-          structure_type: STRUCT_TO_ENUM[structureType],
+          structure_type: structureType,
           name: structureType === STRUCTURE_SPAWN && typeof name === 'string' ? name : null,
         },
       },
@@ -2119,7 +2106,6 @@ globalThis.InterShardMemory = {
       return;
     }
     if (typeof v !== 'string') throw new Error('InterShardMemory value is not a string');
-    if (v.length > 100 * 1024) throw new RangeError('InterShardMemory exceeds 100 KB limit');
     const code = host.set_intershard_memory(v);
     if (code !== 0) throw new RangeError('InterShardMemory exceeds 100 KB limit');
   },
@@ -2140,31 +2126,19 @@ globalThis.RawMemory = {
     delete this._parsed;
   },
   setActiveSegments(ids) {
-    if (!Array.isArray(ids) || ids.length > 10) throw new Error('At most 10 active segments allowed');
-    const parsed = ids.map((n) => {
-      const num = Number(n);
-      if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${n}`);
-      return num;
-    });
-    host.set_active_segments(JSON.stringify(parsed));
+    if (!Array.isArray(ids) || ids.length > MEMORY_SEGMENTS_PER_TICK) throw new Error('At most 10 active segments allowed');
+    host.set_active_segments(JSON.stringify(ids.map(segmentId)));
   },
   setPublicSegments(ids) {
-    if (!Array.isArray(ids) || ids.length > 100) throw new Error('At most 100 public segments allowed');
-    const parsed = ids.map((n) => {
-      const num = Number(n);
-      if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${n}`);
-      return num;
-    });
-    host.set_public_segments(JSON.stringify(parsed));
+    if (!Array.isArray(ids) || ids.length > MEMORY_SEGMENT_COUNT) throw new Error('At most 100 public segments allowed');
+    host.set_public_segments(JSON.stringify(ids.map(segmentId)));
   },
   setDefaultPublicSegment(id) {
     if (id === null || id === undefined) {
       host.set_default_public_segment(null);
       return;
     }
-    const num = Number(id);
-    if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${id}`);
-    host.set_default_public_segment(num);
+    host.set_default_public_segment(segmentId(id));
   },
   get interShardSegment() { return globalThis.InterShardMemory.getLocal(); },
   set interShardSegment(v) { globalThis.InterShardMemory.setLocal(v); },
@@ -2174,9 +2148,7 @@ globalThis.RawMemory = {
     } else if (id === undefined || id === null) {
       host.set_active_foreign_segment(String(username), null);
     } else {
-      const num = Number(id);
-      if (!Number.isInteger(num) || num < 0 || num >= 100) throw new Error(`Invalid segment id: ${id}`);
-      host.set_active_foreign_segment(String(username), num);
+      host.set_active_foreign_segment(String(username), segmentId(id));
     }
   },
 };
@@ -2893,13 +2865,13 @@ function runTick(snapshotJson, consoleJson) {
   let notifyCount = 0;
   const cpuInfo = JSON.parse(host.cpu_info());
   const gclTotal = snap.user_state ? snap.user_state.gcl || 0 : 0;
-  const gclLevel = Math.floor(Math.pow(gclTotal / 1000000, 1 / 2.4)) + 1;
-  const gclBase = gclLevel <= 1 ? 0 : Math.pow(gclLevel - 1, 2.4) * 1000000;
-  const gclNext = Math.pow(gclLevel, 2.4) * 1000000;
+  const gclLevel = Math.floor(Math.pow(gclTotal / GCL_MULTIPLY, 1 / GCL_POW)) + 1;
+  const gclBase = gclLevel <= 1 ? 0 : Math.pow(gclLevel - 1, GCL_POW) * GCL_MULTIPLY;
+  const gclNext = Math.pow(gclLevel, GCL_POW) * GCL_MULTIPLY;
   const gplTotal = snap.user_state ? snap.user_state.power || 0 : 0;
-  const gplLevel = gplTotal > 0 ? Math.floor(Math.pow(gplTotal / 1000, 0.5)) : 0;
-  const gplBase = Math.pow(gplLevel, 2) * 1000;
-  const gplNext = Math.pow(gplLevel + 1, 2) * 1000;
+  const gplLevel = gplTotal > 0 ? Math.floor(Math.pow(gplTotal / POWER_LEVEL_MULTIPLY, 1 / POWER_LEVEL_POW)) : 0;
+  const gplBase = Math.pow(gplLevel, POWER_LEVEL_POW) * POWER_LEVEL_MULTIPLY;
+  const gplNext = Math.pow(gplLevel + 1, POWER_LEVEL_POW) * POWER_LEVEL_MULTIPLY;
   globalThis.Game = {
     time: snap.time,
     shard: { name: 'shard0', type: 'normal', ptr: false },

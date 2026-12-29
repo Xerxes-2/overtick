@@ -5,7 +5,8 @@ use overtick_pathfinder::{
 };
 use overtick_types::{
     BodyPartType, Creep, CreepAction, Direction, KEEPER_REUSE_PATH, NPC_REUSE_PATH, ObjId, Pos,
-    RoomName, StructureData, StructureType, Terrain, UserId, constants::ENERGY_REGEN_TIME,
+    RoomName, StructureData, StructureType, Terrain, UserId,
+    constants::{ENERGY_REGEN_TIME, ranged_mass_attack_power},
 };
 use rustc_hash::FxHashMap;
 
@@ -446,8 +447,7 @@ fn engage_keeper_hostiles(room: &RoomState, creep: &Creep, table: &mut RoomInten
     if hostiles.is_empty() {
         return;
     }
-    const MASS_BY_RANGE: [u32; 4] = [10, 10, 4, 1];
-    let mass: u32 = hostiles.iter().map(|&(_, _, d)| MASS_BY_RANGE[usize::from(d)]).sum();
+    let mass: u32 = hostiles.iter().map(|&(_, _, d)| ranged_mass_attack_power(d)).sum();
     if mass > 13 {
         table.record_creep(creep.owner, creep.id, &CreepAction::RangedMassAttack, false);
     } else if let Some(&(target, ..)) = hostiles.iter().min_by_key(|&&(id, h, _)| (h, id)) {

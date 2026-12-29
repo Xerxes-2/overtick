@@ -632,7 +632,7 @@ mod tests {
                 { "type": "keeperLair", "x": 15, "y": 1, "nextSpawnTime": 1009 },
                 { "type": "powerBank", "x": 16, "y": 1, "hits": 9, "hitsMax": 2000000, "power": 700, "decayTime": 1009 },
                 { "type": "portal", "x": 17, "y": 1, "destination": { "room": "E5N5", "x": 6, "y": 7 }, "decayTime": 1009 },
-                { "type": "invaderCore", "x": 18, "y": 1, "user": "2", "hits": 9, "hitsMax": 100000, "level": 2, "deployTime": 1009, "templateName": "bunker2", "depositType": "metal", "nextExpandTime": 1100, "effects": [{ "effect": 1002, "power": 1002, "endTime": 5000, "duration": 75000 }] },
+                { "type": "invaderCore", "x": 18, "y": 1, "user": "2", "hits": 9, "hitsMax": 100000, "level": 2, "deployTime": 1009, "templateName": "bunker2", "depositType": "metal", "nextExpandTime": 1100, "strongholdId": "5684fb83507f1f77bcf86cd7", "effects": [{ "effect": 1002, "power": 1002, "endTime": 5000, "duration": 75000 }] },
                 { "type": "terminalNode", "x": 19, "y": 1, "active": true },
                 { "type": "source", "x": 20, "y": 1, "energy": 25, "energyCapacity": 3000, "nextRegenerationTime": 1200 },
                 { "type": "mineral", "x": 21, "y": 1, "mineralType": "H", "mineralAmount": 0, "density": 3, "nextRegenerationTime": 1200 },

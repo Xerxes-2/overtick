@@ -1,3 +1,4 @@
+use overtick_rules::active_effect;
 use overtick_types::{
     DestroyedObjectType, Effect, EffectId, EventKind, ObjId, PowerId, Reservation, RoomEvent, Ruin,
     StructureData, StructureType, UserId,
@@ -510,10 +511,8 @@ fn tick_storages(room: &mut RoomState, time: u32) {
                 && controller_structures(StructureType::Storage, level) > 0;
             let mut cap = if active { STORAGE_CAPACITY } else { 0 };
             if cap > 0
-                && let Some(eff) = room.effects.get(&s.id).and_then(|list| {
-                    list.iter()
-                        .find(|e| e.id == PowerId::OperateStorage.effect_id() && e.end_time > time)
-                })
+                && let Some(eff) =
+                    active_effect(room, s.id, PowerId::OperateStorage.effect_id(), time)
             {
                 cap += PowerId::OperateStorage.info().effect_for(eff.level) as u32;
             }

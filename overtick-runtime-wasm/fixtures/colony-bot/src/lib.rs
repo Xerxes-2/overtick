@@ -11,6 +11,8 @@ pub struct ColonyBot {
     pub spawn_seq: u32,
     working: BTreeMap<ObjId, bool>,
     recording: bool,
+    /// Reads its Memory once and never writes it.
+    watching: bool,
 }
 
 impl ColonyBot {
@@ -75,12 +77,15 @@ impl ScreepsBot for ColonyBot {
     fn tick(&mut self, world: &WorldView<'_>, out: &mut TickOut<'_>) {
         if self.ticks_run == 0 {
             let saved = world.raw_memory();
-            self.recording = saved == b"record";
+            self.watching = saved == b"watch";
+            self.recording = self.watching || saved == b"record";
             let saved = std::str::from_utf8(saved).ok();
             self.ticks_run = saved.and_then(|text| text.parse().ok()).unwrap_or(0);
         }
         self.ticks_run += 1;
-        let _ = out.set_raw_memory(self.ticks_run.to_string().as_bytes());
+        if !self.watching {
+            let _ = out.set_raw_memory(self.ticks_run.to_string().as_bytes());
+        }
 
         let Some(home) = world.rooms().next() else {
             return;

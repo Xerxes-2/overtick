@@ -689,7 +689,7 @@ fn extract_tick_memory(pkt: &RecordPacket) -> Result<Option<String>, BlackboxErr
         return Ok(Some(text.to_owned()));
     }
     if pkt.is_mem_elided() {
-        return Ok(Some("(elided; replay with --wasm to reconstruct)".to_owned()));
+        return Ok(Some("(elided: the same as last recorded)".to_owned()));
     }
     Ok(None)
 }

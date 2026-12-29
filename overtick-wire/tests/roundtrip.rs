@@ -8,6 +8,10 @@ use overtick_types::{
     PowerId, Reservation, ResourceType, RoomAction, RoomEvent, RoomName, RoomState, RoomStatusInfo,
     RoomStatusKind, ServerRules, Source, SpawnAction, Store, Structure, StructureData,
     StructureType, TerminalNetwork, Terrain, TileTerrain, TowerAction, UserId, UserState,
+    constants::{
+        CARRY_CAPACITY, DEPOSIT_EXHAUST_MULTIPLY, DEPOSIT_EXHAUST_POW, FIND_CONSTANTS,
+        GCL_MULTIPLY, GCL_POW, POWER_CREEP_CARRY, POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW,
+    },
 };
 use overtick_wire::{
     CHANNEL_COUNT, TickBatch, TickHeader,
@@ -408,19 +412,52 @@ fn decode_refusals_rejects_ok_and_unknown_codes_and_bridge_js_tables_match_types
         RESOURCES_ALL.iter().chain(&ACCOUNT_RESOURCES).map(ToString::to_string).collect();
     assert_eq!(js_res, rs_res);
 
-    let js_int = |name: &str| -> i64 {
-        let decl = format!("const {name} = ");
-        let start = js.find(&decl).expect("scalar decl in bridge.js") + decl.len();
-        let lit = &js[start..start + js[start..].find(';').expect("closing ;")];
-        lit.strip_prefix("0x").map_or_else(
-            || lit.parse().expect("decimal literal"),
-            |hex| i64::from_str_radix(hex, 16).expect("hex literal"),
+    let js_number = |name: &str| -> f64 {
+        let rest = js.split_once(&format!("const {name} = ")).expect(name).1;
+        let literal = rest.split(';').next().unwrap();
+        literal.strip_prefix("0x").map_or_else(
+            || literal.parse().expect("decimal literal"),
+            |hex| i64::from_str_radix(hex, 16).expect("hex literal") as f64,
         )
     };
-    assert_eq!(js_int("WIRE_MAGIC"), i64::from(overtick_wire::WIRE_MAGIC));
-    assert_eq!(js_int("CHANNEL_COUNT"), overtick_wire::CHANNEL_COUNT as i64);
-    assert_eq!(js_int("HOST_EXT_ROOM_STATUS"), i64::from(overtick_wire::HOST_EXT_ROOM_STATUS));
-    assert_eq!(js_int("FLUSH_ERR_REFUSAL_CAP"), i64::from(overtick_wire::FLUSH_ERR_REFUSAL_CAP));
+    let finds: Vec<&str> = js
+        .lines()
+        .filter_map(|line| line.strip_prefix("const ")?.split_once(' '))
+        .filter_map(|(name, _)| name.starts_with("FIND_").then_some(name))
+        .collect();
+    assert_eq!(finds.len(), 11);
+    for name in finds {
+        let value = FIND_CONSTANTS.iter().find(|(n, _)| *n == name).expect(name).1;
+        assert_eq!(js_number(name), f64::from(value), "{name}");
+    }
+    let same = [
+        ("CARRY_CAPACITY", f64::from(CARRY_CAPACITY)),
+        ("DEPOSIT_EXHAUST_MULTIPLY", DEPOSIT_EXHAUST_MULTIPLY),
+        ("DEPOSIT_EXHAUST_POW", DEPOSIT_EXHAUST_POW),
+        ("GCL_POW", GCL_POW),
+        ("GCL_MULTIPLY", f64::from(GCL_MULTIPLY)),
+        ("POWER_CREEP_CARRY", f64::from(POWER_CREEP_CARRY)),
+        ("POWER_LEVEL_POW", f64::from(POWER_LEVEL_POW)),
+        ("POWER_LEVEL_MULTIPLY", f64::from(POWER_LEVEL_MULTIPLY)),
+    ];
+    for (name, value) in same {
+        assert_eq!(js_number(name), value, "{name}");
+    }
+    let structure_ids = js.split_once("const ST_SPAWN").expect("ids").1.split(';').next().unwrap();
+    let js_ids: Vec<(String, usize)> = format!("ST_SPAWN{structure_ids}")
+        .split(',')
+        .map(|id| id.trim().split_once(" = ").unwrap())
+        .map(|(name, id)| (name.replace("ST_", "").replace('_', ""), id.parse().unwrap()))
+        .collect();
+    let upper = |s: &StructureType| s.to_string().to_uppercase().replace("CONSTRUCTEDWALL", "WALL");
+    let rs_ids: Vec<(String, usize)> =
+        StructureType::ALL.iter().map(upper).enumerate().map(|(id, name)| (name, id)).collect();
+    assert_eq!(js_ids, rs_ids);
+
+    assert_eq!(js_number("WIRE_MAGIC"), f64::from(overtick_wire::WIRE_MAGIC));
+    assert_eq!(js_number("CHANNEL_COUNT"), overtick_wire::CHANNEL_COUNT as f64);
+    assert_eq!(js_number("HOST_EXT_ROOM_STATUS"), f64::from(overtick_wire::HOST_EXT_ROOM_STATUS));
+    assert_eq!(js_number("FLUSH_ERR_REFUSAL_CAP"), f64::from(overtick_wire::FLUSH_ERR_REFUSAL_CAP));
 }
 
 const INTENT_SHAPE: [usize; 14] = [24, 5, 3, 4, 2, 1, 1, 1, 1, 1, 1, 1, 10, 3];

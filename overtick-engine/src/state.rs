@@ -76,6 +76,16 @@ impl RoomIdGen {
         Self { prefix, seq: 1 }
     }
 
+    /// Ids outside any room's tick: [`World::alloc_global_id`] in bulk.
+    pub(crate) const fn global(seq: u32, time: u32) -> Self {
+        let seq = if seq == 0 { 1 } else { seq };
+        Self { prefix: ((GLOBAL_ID_TAG as u128) << 80) | ((time as u128) << 32), seq }
+    }
+
+    pub(crate) const fn next_seq(self) -> u32 {
+        self.seq
+    }
+
     pub(crate) fn alloc(&mut self) -> ObjId {
         let id = ObjId::from_u128(self.prefix | u128::from(self.seq));
         self.seq = self.seq.wrapping_add(1);
@@ -258,11 +268,10 @@ impl World {
     }
 
     pub fn alloc_global_id(&mut self, time: u32) -> ObjId {
-        let seq = self.next_global_seq.max(1);
-        self.next_global_seq = seq.wrapping_add(1);
-        ObjId::from_u128(
-            (u128::from(GLOBAL_ID_TAG) << 80) | (u128::from(time) << 32) | u128::from(seq),
-        )
+        let mut ids = RoomIdGen::global(self.next_global_seq, time);
+        let id = ids.alloc();
+        self.next_global_seq = ids.next_seq();
+        id
     }
 
     #[must_use]

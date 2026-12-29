@@ -1,4 +1,4 @@
-use overtick_rules::is_invulnerable;
+use overtick_rules::{active_effect_inclusive, is_invulnerable};
 use overtick_types::{
     BodyPartType, BoostAction, ControllerSign, EventKind, ObjId, PowerId, Reservation,
     ResourceType, RoomEvent, StructureData, StructureType, UserId,
@@ -6,7 +6,8 @@ use overtick_types::{
         CONTROLLER_ATTACK_BLOCKED_UPGRADE, CONTROLLER_CLAIM_DOWNGRADE, CONTROLLER_DOWNGRADE,
         CONTROLLER_DOWNGRADE_RESTORE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD, CONTROLLER_LEVELS,
         CONTROLLER_MAX_UPGRADE_PER_TICK, CONTROLLER_RESERVE, CONTROLLER_RESERVE_MAX,
-        SAFE_MODE_COOLDOWN, SAFE_MODE_COST, SAFE_MODE_DURATION, UPGRADE_CONTROLLER_POWER,
+        NOMINAL_TICK_MS, SAFE_MODE_COOLDOWN, SAFE_MODE_COST, SAFE_MODE_DURATION,
+        UPGRADE_CONTROLLER_POWER,
     },
 };
 use smol_str::SmolStr;
@@ -59,14 +60,9 @@ pub(crate) fn exec_upgrade_controller(
 
     let power = room.creeps[c_idx].active_parts(BodyPartType::Work) * UPGRADE_CONTROLLER_POWER;
     let mut base_effect = power.min(energy);
-    let operate_bonus = room
-        .effects
-        .get(&target_id)
-        .and_then(|list| {
-            list.iter()
-                .find(|e| e.id == PowerId::OperateController.effect_id() && e.end_time >= time)
-        })
-        .map_or(0, |e| PowerId::OperateController.info().effect_for(e.level) as u32);
+    let operate_bonus =
+        active_effect_inclusive(room, target_id, PowerId::OperateController.effect_id(), time)
+            .map_or(0, |e| PowerId::OperateController.info().effect_for(e.level) as u32);
     let (ctrl_level, blocked) = match room.structures[s_idx].data {
         StructureData::Controller { level, upgrade_blocked, .. } => {
             (level, upgrade_blocked.is_some_and(|end| end > time))
@@ -361,7 +357,7 @@ pub(crate) fn exec_sign_controller(
                 user: creep_owner,
                 text: truncate_utf16(text, 100),
                 time,
-                datetime_ms: u64::from(time).saturating_mul(3000),
+                datetime_ms: u64::from(time).saturating_mul(NOMINAL_TICK_MS),
             })
         };
     }

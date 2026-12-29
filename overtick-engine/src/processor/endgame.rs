@@ -1,3 +1,4 @@
+use overtick_rules::{active_effect_inclusive, has_factory_operate_effect, is_invulnerable};
 use overtick_types::{
     AttackType, DestroyedObjectType, EffectId, EventKind, Nuke, ObjId, Pos, PowerId, ResourceType,
     RoomEvent, RoomName, StructureData, StructureType,
@@ -41,12 +42,7 @@ pub(crate) fn exec_process_power(
         return;
     }
     let held_power = room.structures[idx].store.amount(ResourceType::Power);
-    let bonus = room
-        .effects
-        .get(&actor)
-        .and_then(|list| {
-            list.iter().find(|e| e.id == EffectId::PWR_OPERATE_POWER && e.end_time >= time)
-        })
+    let bonus = active_effect_inclusive(room, actor, EffectId::PWR_OPERATE_POWER, time)
         .map_or(0, |e| PowerId::OperatePower.info().effect_for(e.level) as u32);
     let amount = if bonus > 0 { held_power.min(1 + bonus) } else { 1 };
     let energy_needed = amount * POWER_SPAWN_ENERGY_RATIO;
@@ -134,12 +130,7 @@ pub(crate) fn exec_factory_produce(
         if level != req_level {
             return;
         }
-        let has_op = room.effects.get(&actor).is_some_and(|list| {
-            list.iter().any(|e| {
-                e.id == EffectId::PWR_OPERATE_FACTORY && e.level == req_level && e.end_time >= time
-            })
-        });
-        if level > 0 && !has_op {
+        if level > 0 && !has_factory_operate_effect(room, actor, req_level, time) {
             return;
         }
     }
@@ -326,9 +317,7 @@ fn apply_nuke_controller_effects(room: &mut RoomState, time: u32) {
     let Some(ctrl_id) = room.controller().map(|c| c.id) else {
         return;
     };
-    let invulnerable = room.effects.get(&ctrl_id).is_some_and(|list| {
-        list.iter().any(|e| e.id == EffectId::INVULNERABILITY && e.end_time > time)
-    });
+    let invulnerable = is_invulnerable(room, ctrl_id, time);
     let Some(ctrl) = room.structure_mut(ctrl_id) else {
         return;
     };

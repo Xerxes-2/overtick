@@ -829,32 +829,30 @@ mod tests {
 
         let sk = first_room(&world, RoomKind::SourceKeeper);
         crate::stronghold::spawn_stronghold(&mut world, sk, 1, Some(10), 1).expect("core");
-        let neighbours: Vec<RoomName> = [(0, -1), (0, 1), (-1, 0), (1, 0)]
-            .into_iter()
-            .map(|(dx, dy)| RoomName::from_coords(room.wx + dx, room.wy + dy))
-            .collect();
         let mut owned = Vec::new();
-        for n in &neighbours {
-            if let Some(ctrl) = world.rooms.get_mut(n).and_then(|r| {
-                r.structures.iter_mut().find(|s| s.structure_type() == StructureType::Controller)
-            }) {
-                ctrl.owner = Some(UserId(10));
-                owned.push(*n);
+        for (side, (dx, dy)) in [(0, -1), (0, 1), (-1, 0), (1, 0)].into_iter().enumerate() {
+            let next = RoomName::from_coords(room.wx + dx, room.wy + dy);
+            let controller = world.rooms.get(&next).and_then(|r| r.controller()).map(|c| c.id);
+            if let Some(id) = controller {
+                owned.push((next, id));
+                continue;
+            }
+            let terrain = &mut world.rooms.get_mut(&room).unwrap().terrain;
+            for i in 0..ROOM_SIZE {
+                let (x, y) = [(i, 0), (i, 49), (0, i), (49, i)][side];
+                terrain.set(Pos::new(x, y).unwrap(), TileTerrain::Wall);
             }
         }
-        let open_sides = raid_exit_sides(&world, &world.rooms[&room]).len();
+        let set_owner = |world: &mut World, owner| {
+            for (name, id) in &owned {
+                world.rooms.get_mut(name).unwrap().structure_mut(*id).unwrap().owner = owner;
+            }
+        };
+        set_owner(&mut world, Some(UserId(10)));
         world.step_with_global_and_mod(&BTreeMap::new(), &[], &director);
-        if open_sides == 0 {
-            assert_eq!(invaders(&world), 0);
-            assert_eq!(world.rooms[&room].sources[0].invader_harvested, 300_000);
-        }
-        for n in owned {
-            if let Some(ctrl) = world.rooms.get_mut(&n).and_then(|r| {
-                r.structures.iter_mut().find(|s| s.structure_type() == StructureType::Controller)
-            }) {
-                ctrl.owner = None;
-            }
-        }
+        assert_eq!(invaders(&world), 0, "every exit leads to an owned room");
+        assert_eq!(world.rooms[&room].sources[0].invader_harvested, 300_000);
+        set_owner(&mut world, None);
         world.rooms.get_mut(&room).unwrap().creeps.clear();
         world.rooms.get_mut(&room).unwrap().sources[0].invader_harvested = 300_000;
         world.step_with_global_and_mod(&BTreeMap::new(), &[], &director);

@@ -1,6 +1,6 @@
-use overtick_rules::lab_mineral;
+use overtick_rules::{is_disrupted_terminal, lab_mineral};
 use overtick_types::{
-    EventKind, ObjId, Pos, PowerId, ResourceType, RoomEvent, StructureType, UserId,
+    EventKind, ObjId, Pos, ResourceType, RoomEvent, StructureType, UserId,
     constants::LAB_MINERAL_CAPACITY,
 };
 
@@ -212,14 +212,10 @@ fn take_from_structure(
     max_take: u32,
 ) -> u32 {
     let s = &room.structures[s_idx];
-    let s_id = s.id;
     let s_pos = s.pos;
     let s_owner = s.owner;
     let s_type = s.structure_type();
-    let disrupted = s_type == StructureType::Terminal
-        && room.effects.get(&s_id).is_some_and(|list| {
-            list.iter().any(|e| e.id == PowerId::DisruptTerminal.effect_id() && e.end_time > time)
-        });
+    let disrupted = is_disrupted_terminal(room, s, time);
     let blocked = !creep_pos.is_near_to(s_pos)
         || matches!(s_type, StructureType::Nuker | StructureType::PowerBank)
         || disrupted

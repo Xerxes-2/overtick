@@ -6887,3 +6887,63 @@ fn diff_power_creep_delete_after_cancel_in_one_tick_stays_cancelled() {
         assert_eq!(world_parity_diff(&world, &[tick]), None);
     }
 }
+
+#[test]
+fn a_refused_spawn_site_leaves_the_hundredth_site_to_another_room() {
+    let (first, second): (RoomName, RoomName) = ("E1N1".parse().unwrap(), "E2N1".parse().unwrap());
+    let at = |x, y| Pos::new(x, y).unwrap();
+    let mut a = RoomState::empty(first, Terrain::plain());
+    a.structures.push(make_controller(1, at(5, 5), Some(U1), 8, None));
+    let mut b = RoomState::empty(second, Terrain::plain());
+    b.structures.push(make_controller(2, at(5, 5), Some(U1), 8, None));
+    b.structures.push(make_spawn(3, at(10, 10), U1, "S1", 300, false));
+    b.sites.extend((0..99).map(|i| ConstructionSite {
+        id: ObjId::from_u64(100 + u64::from(i)),
+        pos: at(2 + i % 40, 20 + i / 40),
+        owner: U1,
+        structure_type: StructureType::Road,
+        progress: 0,
+        progress_total: 300,
+        name: None,
+    }));
+    let mut world = world_of(&a, 100);
+    world.insert_room(b);
+    let site = |pos, structure_type, name: Option<&str>| {
+        let name = name.map(Into::into);
+        vec![(U1, Intent::Room(RoomAction::CreateConstructionSite { pos, structure_type, name }))]
+    };
+    let intents = [
+        (first, site(at(30, 30), StructureType::Spawn, Some("S1"))),
+        (second, site(at(30, 30), StructureType::Road, None)),
+    ];
+    let codes = world.step(&intents.into()).codes;
+    assert_eq!(codes[&first], [ErrorCode::InvalidArgs]);
+    assert_eq!(codes[&second], [ErrorCode::Ok]);
+}
+
+#[test]
+fn a_room_without_intents_ends_the_tick_as_one_whose_intent_was_refused() {
+    use overtick_types::RoomStatusKind;
+
+    let name: RoomName = "E1N1".parse().unwrap();
+    for status in [RoomStatusKind::Novice, RoomStatusKind::Respawn, RoomStatusKind::Normal] {
+        let mut room = RoomState::empty(name, Terrain::plain());
+        room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 2, Some(101)));
+        room.structures.push(make_spawn(2, Pos::new(24, 25).unwrap(), U1, "S1", 300, false));
+        room.nukes.push(Nuke {
+            id: ObjId::from_u64(3),
+            pos: Pos::new(25, 25).unwrap(),
+            launch_room: "E2N1".parse().unwrap(),
+            land_time: 101,
+        });
+        let mut quiet = world_of(&room, 100);
+        quiet.set_room_status(name, status, Some(200));
+        let mut busy = quiet.clone();
+        let refused = Intent::Creep { actor: ObjId::from_u64(9), action: CreepAction::Suicide };
+        quiet.step(&BTreeMap::new());
+        busy.step(&BTreeMap::from([(name, vec![(U1, refused)])]));
+        assert_eq!(quiet.rooms[&name], busy.rooms[&name], "{status:?}");
+        let struck = quiet.rooms[&name].structure(ObjId::from_u64(2)).is_none();
+        assert_eq!(struck, status == RoomStatusKind::Normal, "{status:?}");
+    }
+}

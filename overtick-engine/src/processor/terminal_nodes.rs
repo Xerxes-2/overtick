@@ -93,7 +93,8 @@ pub fn find_terminal_node_position(room: &RoomState, time: u32) -> Option<Pos> {
 }
 
 /// Where a new node goes in a room that has neither a `TerminalNode` nor the ruin of one.
-pub(crate) fn respawn_position(room: &RoomState, time: u32) -> Option<Pos> {
+#[must_use]
+pub fn respawn_position(room: &RoomState, time: u32) -> Option<Pos> {
     let has_node =
         room.structures.iter().any(|s| s.structure_type() == StructureType::TerminalNode);
     let has_ruin = room.ruins.iter().any(|r| r.structure_type == StructureType::TerminalNode);

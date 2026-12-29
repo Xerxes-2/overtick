@@ -11,7 +11,9 @@ use axum::{
 };
 use cyper_axum::ws::{Message, WebSocket, WebSocketUpgrade};
 use futures_util::{FutureExt as _, StreamExt as _};
-use overtick_types::{Pos, RoomName, RoomStatusKind, StructureData, UserId};
+use overtick_types::{
+    Pos, RoomName, RoomStatusKind, StructureData, UserId, constants::validate_segment_id,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 use tower_http::cors::{Any, CorsLayer};
@@ -1170,7 +1172,9 @@ pub(crate) fn parse_uint(raw: &Value) -> Option<u64> {
 
 /// Official `parseInt(segment)` accepting `0..=99`.
 fn parse_segment_id(raw: &Value) -> Option<u8> {
-    parse_uint(raw).and_then(|n| u8::try_from(n).ok()).filter(|&id| id < 100)
+    parse_uint(raw)
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|&id| validate_segment_id(Some(id)).is_ok())
 }
 
 async fn api_get_memory_segment(
@@ -1205,11 +1209,11 @@ async fn api_set_memory_segment(
     let Some(seg) = parse_segment_id(&req.segment) else {
         return (StatusCode::OK, Json(json!({ "error": "invalid segment ID" })));
     };
-    if req.data.as_ref().is_some_and(|d| d.encode_utf16().count() > 100 * 1024) {
-        return (StatusCode::OK, Json(json!({ "error": "length limit exceeded" })));
-    }
     match state.set_user_segment(uid, seg, req.data) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        Err(ServerError::MemoryTooLarge) => {
+            (StatusCode::OK, Json(json!({ "error": "length limit exceeded" })))
+        }
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
     }
 }

@@ -23,8 +23,9 @@ use overtick_sdk::{
     },
 };
 use overtick_types::{
-    Creep, Intent, MarketOrder, OrderType, PowerClass, PowerCreepTombstone, Source, SpawnAction,
-    Store, Structure, Terrain, TileTerrain, Tombstone, UserId,
+    Creep, GlobalIntent, Intent, MarketOrder, OrderType, PowerClass, PowerCreepGlobalAction,
+    PowerCreepTombstone, Source, SpawnAction, Store, Structure, Terrain, TileTerrain, Tombstone,
+    UserId,
     constants::{
         CONTAINER_HITS, CONTROLLER_DOWNGRADE, SOURCE_ENERGY_CAPACITY, SPAWN_ENERGY_CAPACITY,
         SPAWN_HITS, TERMINAL_CAPACITY, TERMINAL_HITS, TERMINAL_NODE_HITS,
@@ -3525,7 +3526,10 @@ const BRIDGE_LIMITS_PROBE: &str = r"function() {
   for (let i = 0; i < 9; i++) segments[i] = '';
   const structure = (type) => Game.rooms.W0N0.find(FIND_STRUCTURES).find((s) => s.structureType === type);
   const batch = Uint8Array.from(__BATCH__);
-  const frames = [], refusals = [];
+  const frames = [], refusals = [], fetched = [];
+  let marketReads = 0;
+  Game.market.getAllOrders = () => { marketReads++; return []; };
+  Game.powerCreeps = { op: { spawn: () => { globalThis.Memory.powerCreeps.op = {}; return 0; } } };
   WebAssembly.Instance = function (_, { overtick }) {
     const memory = new WebAssembly.Memory({ initial: 64 });
     const bytes = (at, len) => Array.from(new Uint8Array(memory.buffer, at, len));
@@ -3534,6 +3538,8 @@ const BRIDGE_LIMITS_PROBE: &str = r"function() {
       if (frames.length > 1) return 0;
       new Uint8Array(memory.buffer).set(batch, 1 << 20);
       refusals.push(...bytes(16, overtick.flush_batch(1 << 20, batch.length, 16, 1024)));
+      const orders = __ORDERS__;
+      fetched.push(overtick.fetch_channel(orders, 4096, 0), overtick.fetch_channel(orders, 4096, 64));
       return 0;
     };
     return { exports: { memory, overtick_alloc: () => 0, overtick_tick } };
@@ -3542,14 +3548,16 @@ const BRIDGE_LIMITS_PROBE: &str = r"function() {
   new Function('module', __BRIDGE__)(module);
   const loop = module.exports.createBridge(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), { eventMask: 0 });
   loop();
-  // A claim and OPERATE_STORAGE, as the next tick shows them.
+  // A claim and OPERATE_STORAGE, as the next tick shows them; the wall follows a tick later.
   Object.defineProperty(Game.rooms.W0N0.controller, 'level', { value: 2 });
-  Object.defineProperty(structure('constructedWall'), 'hitsMax', { value: 300000000 });
   const store = Object.create(structure('storage').store, { getCapacity: { value: () => 8000000 } });
   Object.defineProperty(structure('storage'), 'store', { value: store });
   Game.time++;
   loop();
-  return { frames, refusals, logs, visuals, raw, segments: Object.keys(segments).length };
+  Object.defineProperty(structure('constructedWall'), 'hitsMax', { value: 300000000 });
+  Game.time++;
+  loop();
+  return { frames, refusals, fetched, marketReads, logs, visuals, raw, segments: Object.keys(segments).length };
 }";
 
 #[test]
@@ -3580,8 +3588,14 @@ fn bridge_js_survives_driver_limits_and_rereads_what_changes() {
             energy_structures: None,
         },
     };
+    let power_creep = PowerCreepGlobalAction::Spawn {
+        name: "op".into(),
+        power_spawn_id: id(2).parse().unwrap(),
+        room: home,
+    };
     let batch = TickBatch {
         intents: vec![(home, spawn)],
+        global_intents: vec![GlobalIntent::PowerCreep(power_creep)],
         updated_segments: vec![(20, "tenth".into()), (21, "eleventh".into())],
         visuals: vec![(home.to_string(), "v".repeat(600 * 1024)), (home.to_string(), "ok".into())],
         ..TickBatch::default()
@@ -3591,10 +3605,13 @@ fn bridge_js_survives_driver_limits_and_rereads_what_changes() {
     let source = json!(include_str!("../../overtick-bridge-js/bridge.js")).encode();
     let probe = BRIDGE_LIMITS_PROBE
         .replace("__BRIDGE__", &source)
-        .replace("__BATCH__", &format!("{bytes:?}"));
+        .replace("__BATCH__", &format!("{bytes:?}"))
+        .replace("__ORDERS__", &ChannelId::MarketOrders.as_i32().to_string());
     let report = oracle_report(&scenario, "u1", &probe);
 
     assert_eq!(report["refusals"], json!([0, 0, 0, 0]), "the spawn is refused");
+    assert_eq!(report["fetched"], json!([-4, 4]));
+    assert_eq!(report["marketReads"], json!(1), "read once for both fetches");
     assert_eq!(report["raw"], json!("v1;not json"));
     assert_eq!(report["segments"], json!(10));
     assert_eq!(report["visuals"], json!(["ok"]));
@@ -3616,7 +3633,11 @@ fn bridge_js_survives_driver_limits_and_rereads_what_changes() {
             (of(3).unwrap().hits_max, capacity, of(5).is_none())
         })
         .collect();
-    assert_eq!(seen, [(0, Some(1_000_000), true), (300_000_000, Some(8_000_000), true)]);
+    let claimed = Some(8_000_000);
+    assert_eq!(
+        seen,
+        [(0, Some(1_000_000), true), (0, claimed, true), (300_000_000, claimed, true)]
+    );
 }
 
 #[test]
@@ -4026,4 +4047,41 @@ fn pathfinder_coercion_move_visual_and_flag_notify_billing_follow_official() {
             r#"{"wrappedIncomplete":true,"coercedCost":30,"notifyBilled":true,"setPositionBilledTwice":true,"visualStartsAtFirstStep":true}"#
         ]
     );
+}
+
+#[test]
+fn a_bot_that_overwrites_constants_does_not_change_the_rules() {
+    use overtick_types::constants::{
+        MEMORY_SEGMENT_COUNT, MEMORY_SEGMENTS_PER_TICK, POWER_CREEP_CARRY,
+    };
+
+    let source = r"
+Object.assign(globalThis, {
+  MAX_CREEP_SIZE: 1, BODYPART_COST: undefined, COLORS_ALL: [], CONSTRUCTION_COST: undefined, BODYPARTS_ALL: [], GCL_POW: 9, POWER_LEVEL_MULTIPLY: 9,
+});
+CONTROLLER_LEVELS[1] = 7;
+CONTROLLER_STRUCTURES.spawn[1] = 0;
+module.exports.loop = () => {
+  const spawn = Object.values(Game.spawns)[0];
+  console.log([
+    spawn.isActive(), spawn.room.controller.progressTotal,
+    spawn.spawnCreep([MOVE, MOVE], 'n', { dryRun: true }), spawn.spawnCreep(['toString'], 'n', { dryRun: true }),
+    spawn.room.createConstructionSite(40, 40, 'road'), spawn.room.createConstructionSite(41, 40, 'toString'),
+    spawn.room.createFlag(5, 5, 'f'), Game.gcl.progressTotal, Game.gpl.progressTotal,
+  ].join());
+};";
+    let modules = BTreeMap::from([("main".to_owned(), source.to_owned())]);
+    let mut bot = V8BotInstance::new(&modules, V8SandboxConfig::default()).unwrap();
+    let (world, user) = runtime_parity_world(100);
+    let logs = bot.run_tick(&world, user).unwrap().output.logs;
+    assert_eq!(logs, ["true,200,0,-10,0,-10,f,1000000,1000"]);
+
+    let shim = include_str!("../src/shim.js");
+    for (name, value) in [
+        ("MEMORY_SEGMENT_COUNT", MEMORY_SEGMENT_COUNT),
+        ("MEMORY_SEGMENTS_PER_TICK", MEMORY_SEGMENTS_PER_TICK),
+        ("POWER_CREEP_CARRY", POWER_CREEP_CARRY as usize),
+    ] {
+        assert!(shim.contains(&format!("\nconst {name} = {value};\n")), "{name}");
+    }
 }

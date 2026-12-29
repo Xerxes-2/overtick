@@ -1,13 +1,34 @@
 use overtick_types::{
-    EffectId, ErrorCode, ObjId, Pos, PowerId, ROOM_SIZE, ResourceType, RoomState, Store, Structure,
-    StructureData, StructureType, TileTerrain, UserId, constants::controller_structures,
+    Effect, EffectId, ErrorCode, ObjId, Pos, PowerId, ROOM_SIZE, ResourceType, RoomState, Store,
+    Structure, StructureData, StructureType, Terrain, TileTerrain, UserId,
+    constants::controller_structures,
 };
 
 #[must_use]
+pub fn active_effect(room: &RoomState, id: ObjId, effect: EffectId, time: u32) -> Option<&Effect> {
+    room.effects.get(&id)?.iter().find(|e| e.id == effect && e.end_time > time)
+}
+
+/// Where official tests `endTime >= gameTime`, one tick longer than elsewhere.
+#[must_use]
+pub fn active_effect_inclusive(
+    room: &RoomState,
+    id: ObjId,
+    effect: EffectId,
+    time: u32,
+) -> Option<&Effect> {
+    room.effects.get(&id)?.iter().find(|e| e.id == effect && e.end_time >= time)
+}
+
+#[must_use]
 pub fn is_invulnerable(room: &RoomState, id: ObjId, time: u32) -> bool {
-    room.effects.get(&id).is_some_and(|list| {
-        list.iter().any(|e| e.id == EffectId::INVULNERABILITY && e.end_time > time)
-    })
+    active_effect(room, id, EffectId::INVULNERABILITY, time).is_some()
+}
+
+#[must_use]
+pub fn is_disrupted_terminal(room: &RoomState, s: &Structure, time: u32) -> bool {
+    s.structure_type() == StructureType::Terminal
+        && active_effect(room, s.id, EffectId::PWR_DISRUPT_TERMINAL, time).is_some()
 }
 
 #[must_use]
@@ -128,7 +149,7 @@ pub fn tile_accepts_site(room: &RoomState, pos: Pos, stype: StructureType) -> bo
         return false;
     }
     if !matches!(stype, StructureType::Road | StructureType::Container)
-        && has_open_exit_border(room, pos)
+        && has_open_exit_border(&room.terrain, pos)
     {
         return false;
     }
@@ -157,7 +178,9 @@ fn has_conflicting_structure(room: &RoomState, pos: Pos) -> bool {
     })
 }
 
-fn has_open_exit_border(room: &RoomState, pos: Pos) -> bool {
+/// Official `checkConstructionSpot`: in a corner only the row above or below counts.
+#[must_use]
+pub fn has_open_exit_border(terrain: &Terrain, pos: Pos) -> bool {
     let (x, y) = (pos.x(), pos.y());
     let mut border: Option<[(u8, u8); 3]> = None;
     if x == 1 {
@@ -176,6 +199,27 @@ fn has_open_exit_border(room: &RoomState, pos: Pos) -> bool {
         tiles
             .into_iter()
             .filter_map(|(bx, by)| Pos::new(bx, by))
-            .any(|p| room.terrain.get(p) != TileTerrain::Wall)
+            .any(|p| terrain.get(p) != TileTerrain::Wall)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exit_beside_a_corner_blocks_a_site_only_above_or_below_it() {
+        let blocked = |x, y| {
+            let mut terrain = Terrain::plain();
+            for i in 0..ROOM_SIZE {
+                for (wx, wy) in [(i, 0), (0, i)] {
+                    if (wx, wy) != (x, y) {
+                        terrain.set(Pos::new(wx, wy).unwrap(), TileTerrain::Wall);
+                    }
+                }
+            }
+            has_open_exit_border(&terrain, Pos::new(1, 1).unwrap())
+        };
+        assert_eq!([blocked(2, 0), blocked(0, 2)], [true, false]);
+    }
 }

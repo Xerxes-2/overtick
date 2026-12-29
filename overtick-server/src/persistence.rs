@@ -4,7 +4,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use overtick_engine::{Room, World};
+use overtick_engine::{
+    Room, World,
+    processor::terminal_nodes::{rebuild_terminal_network, respawn_position},
+};
 use overtick_runtime_v8::JsModule;
 use overtick_types::{
     Flag, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomStatusInfo,
@@ -124,7 +127,7 @@ struct WorldMeta {
     power_creeps: BTreeMap<ObjId, PowerCreepAccount>,
     #[serde(default)]
     flags: Vec<Flag>,
-    /// False in a save from before every room had a terminal node.
+    /// Not read: an older server wakes every room where it is false.
     #[serde(default)]
     terminal_nodes: bool,
     #[serde(default)]
@@ -274,11 +277,12 @@ impl WorldStore {
         world.season12_scores = meta.season12_scores;
         world.invader_goal = meta.invader_goal;
         world.set_next_global_seq(meta.next_global_seq);
-        if !meta.terminal_nodes {
-            // Rooms asleep would never grow theirs.
-            world.active_rooms.extend(world.rooms.keys());
-        }
-        overtick_engine::processor::terminal_nodes::rebuild_terminal_network(&mut world);
+        // A room asleep since before every room had a terminal node would never grow one.
+        let lacks_node = |room: &Room| respawn_position(room, meta.time).is_some();
+        let lacking =
+            world.rooms.iter().filter(|(_, room)| lacks_node(room)).map(|(&name, _)| name);
+        world.active_rooms.extend(lacking);
+        rebuild_terminal_network(&mut world);
         Ok(Some(world))
     }
 
@@ -631,31 +635,35 @@ mod tests {
     }
 
     #[test]
-    fn a_save_from_before_terminal_nodes_wakes_every_room() {
+    fn a_room_that_could_have_a_terminal_node_but_has_none_is_awake_after_loading() {
         use overtick_engine::RoomState;
-        use overtick_types::Terrain;
+        use overtick_types::{Pos, Terrain, TileTerrain};
 
         let dir = std::env::temp_dir().join(format!("overtick-nodes-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = WorldStore::open(dir.join("world.redb")).unwrap();
-        let name: RoomName = "W1N1".parse().unwrap();
+        let (plain, walled): (RoomName, RoomName) =
+            ("W1N1".parse().unwrap(), "W2N1".parse().unwrap());
+        let mut terrain = Terrain::plain();
+        terrain.set(Pos::new(25, 25).unwrap(), TileTerrain::Wall);
         let mut world = World::new(5);
-        world.insert_room(RoomState::empty(name, Terrain::plain()));
-        world.active_rooms.clear();
-        let save = |terminal_nodes| {
-            let bytes = encode_world_meta(&world).unwrap();
-            let mut meta: WorldMeta = postcard::from_bytes(&bytes).unwrap();
-            meta.terminal_nodes = terminal_nodes;
-            let bytes = postcard::to_allocvec(&meta).unwrap();
-            store.put_entry(META_TABLE, META_KEY, bytes.as_slice()).unwrap();
+        world.insert_room(RoomState::empty(plain, Terrain::plain()));
+        world.insert_room(RoomState::empty(walled, terrain));
+        let awake_after_loading = |world: &World| {
+            let meta = encode_world_meta(world).unwrap();
+            store.put_entry(META_TABLE, META_KEY, meta.as_slice()).unwrap();
+            for (key, bytes) in &encode_selected_rooms(world, [plain, walled].into_iter()).unwrap()
+            {
+                store.put_entry(ROOMS_TABLE, *key, bytes.as_slice()).unwrap();
+            }
             store.load_world().unwrap().unwrap().active_rooms
         };
-        let rooms = encode_selected_rooms(&world, std::iter::once(name)).unwrap();
-        for (key, bytes) in &rooms {
-            store.put_entry(ROOMS_TABLE, *key, bytes.as_slice()).unwrap();
-        }
-        assert!(save(true).is_empty());
-        assert!(save(false).contains(&name));
+        world.active_rooms.clear();
+        assert_eq!(awake_after_loading(&world), [walled].into());
+        world.active_rooms.insert(walled);
+        world.step(&BTreeMap::new());
+        world.active_rooms.clear();
+        assert!(awake_after_loading(&world).is_empty(), "it has its node");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
