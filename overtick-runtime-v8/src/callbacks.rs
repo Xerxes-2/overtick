@@ -9,8 +9,8 @@ use overtick_pathfinder::{
 };
 use overtick_rules::{IntentCpu, creep_action_name, intent_cpu_slot, power_creep_action_name};
 use overtick_types::{
-    BotOutput, ControllerAction, ErrorCode, GlobalIntent, Intent, ObjId, Pos, ROOM_SIZE,
-    RoomAction, RoomName, RoomStatusKind, Terrain, TickSnapshot, TileTerrain, UserId,
+    BotOutput, ErrorCode, GlobalIntent, Intent, ObjId, Pos, ROOM_SIZE, RoomAction, RoomName,
+    RoomStatusKind, Terrain, TickSnapshot, TileTerrain, UserId,
     constants::{
         MAP_VISUAL_MAX_LENGTH, MEMORY_SEGMENT_COUNT, MEMORY_SEGMENT_MAX_LENGTH,
         MEMORY_SEGMENTS_PER_TICK, RAW_MEMORY_MAX_BYTES, ROOM_VISUAL_MAX_LENGTH,
@@ -189,15 +189,7 @@ fn submit_validated_intent(
     let active = slot.active.as_mut().ok_or(ErrorCode::Busy)?;
     let user = active.snapshot.user;
     if let Some(room) = active.snapshot.rooms.get(&room_name) {
-        // Official names spawn sites in the runtime, against every visible spawn and site.
-        if let Intent::Room(RoomAction::CreateConstructionSite {
-            structure_type: overtick_types::StructureType::Spawn,
-            name: name @ None,
-            ..
-        }) = &mut intent
-        {
-            *name = Some(active.validation_ctx.next_unique_spawn_name(room, user));
-        }
+        intent = active.validation_ctx.named_spawn_site(room, user, &intent).unwrap_or(intent);
         validate_visible_intent(
             room,
             &active.snapshot.rooms,
@@ -208,33 +200,13 @@ fn submit_validated_intent(
             active.snapshot.terminal_network.as_ref(),
         )?;
         active.validation_ctx.record_accepted_intent(room, user, &intent);
-        clear_previous_safemode(&mut active.accepted, user, &intent);
     } else if !is_owned_blind_site_removal(&active.snapshot, room_name, user, &intent) {
         return Err(ErrorCode::NotFound);
     }
     active.accepted_count += 1;
     active.intent_cpu.charge(&intent);
-    active.accepted.entry(room_name).or_default().push((user, intent));
+    overtick_rules::push_accepted(&mut active.accepted, room_name, user, intent);
     Ok(())
-}
-
-fn clear_previous_safemode(
-    accepted: &mut BTreeMap<RoomName, Vec<(UserId, Intent)>>,
-    user: UserId,
-    intent: &Intent,
-) {
-    if !matches!(intent, Intent::Controller { action: ControllerAction::ActivateSafeMode, .. }) {
-        return;
-    }
-    for list in accepted.values_mut() {
-        list.retain(|(u, prev)| {
-            !(*u == user
-                && matches!(
-                    prev,
-                    Intent::Controller { action: ControllerAction::ActivateSafeMode, .. }
-                ))
-        });
-    }
 }
 
 fn is_owned_blind_site_removal(
@@ -355,8 +327,9 @@ fn submit_validated_global_intent(
     let user = active.snapshot.user;
     active.global_ctx.record(user, &intent);
     active.accepted_count += 1;
-    active.intent_cpu.charge_push();
-    active.global_accepted.push((user, intent));
+    if active.intent_cpu.charge_global(&intent) {
+        active.global_accepted.push((user, intent));
+    }
     Ok(())
 }
 

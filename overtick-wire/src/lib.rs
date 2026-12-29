@@ -38,6 +38,9 @@ pub const TICK_ERR_INVALID_PTR: i32 = -2;
 pub const FLUSH_ERR_DECODE: i32 = -1;
 pub const FLUSH_ERR_REFUSAL_CAP: i32 = -2;
 
+/// The host refuses a larger batch whole. Memory, segments and a map visual at their limits fit.
+pub const MAX_FLUSH_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
 /// Refusal buffer bytes `flush_batch` needs when all `intents` are refused.
 #[must_use]
 pub const fn refusals_capacity(intents: usize) -> usize {

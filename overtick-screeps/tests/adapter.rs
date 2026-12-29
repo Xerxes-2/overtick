@@ -204,3 +204,16 @@ fn distance_field_matches_the_core_with_the_same_options_and_matrix() {
         [GAP_Y]
     );
 }
+
+#[test]
+fn no_max_rooms_and_zero_give_a_field_the_same_rooms() {
+    let terrains: BTreeMap<_, _> =
+        (0..20).map(|x| (overtick_types::RoomName::from_coords(x, 0), Terrain::plain())).collect();
+    let goal = || [SearchGoal::new(screeps_pos("E0S0", 25, 25), 1)];
+    let far = screeps_pos("E19S0", 25, 25);
+    let unset = DistanceField::with_terrain(&terrains, goal(), Some(SearchOptions::default()));
+    let options = SearchOptions::default().max_rooms(0);
+    let zero = DistanceField::with_terrain(&terrains, goal(), Some(options));
+    assert!(unset.cost(far).is_some());
+    assert_eq!(zero.cost(far), unset.cost(far));
+}

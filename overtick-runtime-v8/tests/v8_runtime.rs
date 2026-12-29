@@ -13,6 +13,7 @@ use overtick_sdk::{
         codec::Writer,
         frame::{
             decode_custom_resources, decode_own_order, decode_tick_frame, decode_tick_frame_cached,
+            decode_usernames,
         },
         intent::encode_tick_batch,
         record::{
@@ -953,6 +954,150 @@ fn bridge_js_keeps_console_memory_writes_after_a_spawn_and_memory_flush() {
         let memory = result.output.raw_memory.unwrap();
         assert_eq!(String::from_utf8(memory).unwrap(), want);
     }
+}
+
+/// Memory is a string there, in which other bytes would come back changed.
+#[test]
+fn bridge_js_refuses_memory_that_is_not_utf8() {
+    let (world, user) = runtime_parity_world(100);
+    let snap = overtick_engine::WorldSnapshot::for_user(&world, user);
+    let long = |tail: &[u8]| [&[b'a'; 40][..], tail].concat();
+    for (bytes, kept) in [
+        (b"{}".to_vec(), true),
+        ("\u{e9}\u{fffd}\u{1f600}".into(), true),
+        (long("\u{e9}\u{fffd}\u{1f600}".as_bytes()), true),
+        (vec![0, 0, 200, 65], false),
+        (vec![1, 2, 3, 200], false),
+        (vec![0, 0, 0xf0, 0x41], false),
+        (vec![0xc0, 0x80], false),
+        (vec![0xf4, 0x90, 0x80, 0x80], false),
+        (long(&[200]), false),
+        (long(&[200, 65, 66]), false),
+        (long(&[0xed, 0xa0, 0x80]), false),
+    ] {
+        let batch = TickBatch { updated_raw_memory: Some(bytes.clone()), ..TickBatch::default() };
+        let mut encoded = Vec::new();
+        encode_tick_batch(&mut Writer::new(&mut encoded), &batch);
+        let main = format!("const BATCH = {encoded:?};{BRIDGE_ONE_FLUSH_MAIN}");
+        let result = bridge_bot(&main, V8SandboxConfig::default())
+            .run_owned_snapshot_with_console(
+                snap.to_tick_snapshot(),
+                snap.all_terrains(),
+                b"old".to_vec(),
+                &[],
+            )
+            .unwrap();
+        let saved = result.output.raw_memory.is_some_and(|m| m == bytes);
+        assert_eq!(saved, kept, "{bytes:?}");
+        let logs = &result.output.logs;
+        assert_eq!(logs.iter().any(|l| l.contains("Memory not saved")), !kept, "{logs:?}");
+    }
+}
+
+#[test]
+fn bridge_js_rereads_what_changed_out_of_sight_or_late() {
+    let (mut world, user) = runtime_parity_world(100);
+    let away: RoomName = "W0N1".parse().unwrap();
+    let (scout, extension) = (ObjId::from_u64(720), ObjId::from_u64(721));
+    let mut room = RoomState::empty(away, Terrain::plain());
+    room.minerals.push(overtick_types::Mineral {
+        id: ObjId::from_u64(722),
+        pos: Pos::new(30, 30).unwrap(),
+        mineral_type: ResourceType::Hydrogen,
+        amount: 500,
+        density: 1,
+        next_regeneration_time: None,
+    });
+    let mut controller = world.rooms.values().next().and_then(|r| r.controller()).unwrap().clone();
+    controller.id = ObjId::from_u64(723);
+    controller.owner = None;
+    if let StructureData::Controller { level, downgrade_time, .. } = &mut controller.data {
+        (*level, *downgrade_time) = (0, None);
+    }
+    room.structures.push(controller);
+    room.structures.push(Structure {
+        id: extension,
+        pos: Pos::new(15, 15).unwrap(),
+        owner: Some(user),
+        hits: 1000,
+        hits_max: 1000,
+        store: Store::with_resource_capacity(ResourceType::Energy, 0),
+        off: false,
+        data: StructureData::Extension,
+    });
+    world.insert_room(room);
+    let eye = Creep::new(scout, "scout", user, Pos::new(9, 9).unwrap(), &[BodyPartType::Move]);
+    let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
+    let mut bot = bridge_bot(&bridge_capture_main(ChannelId::OwnOrder, ""), config);
+    for tick in 0..6 {
+        world.time = 100 + tick;
+        let room = world.rooms.get_mut(&away).unwrap();
+        room.creeps.retain(|c| c.id != scout);
+        match tick {
+            2 => {
+                room.structure_mut(extension).unwrap().store =
+                    Store::with_resource_capacity(ResourceType::Energy, 50);
+            }
+            // Mined out and regrown meanwhile.
+            4 => room.minerals[0].density = 4,
+            _ => {}
+        }
+        if tick != 4 {
+            room.creeps.push(eye.clone());
+        }
+        // The owner of a structure sees its room.
+        room.structure_mut(extension).unwrap().owner = (tick != 4).then_some(user);
+        let logs = bot.run_tick(&world, user).unwrap().output.logs;
+        let (frame, _) = captured_frame_and_channel(&logs);
+        let want = &world.rooms[&away];
+        let Some(seen) = frame.rooms.get(&away) else {
+            assert_eq!(tick, 4);
+            continue;
+        };
+        assert_eq!(seen.minerals[0].density, want.minerals[0].density, "tick {tick}");
+        let store = |r: &RoomState| r.structure(extension).unwrap().store.clone();
+        assert_eq!(store(seen), store(want), "tick {tick}");
+    }
+}
+
+#[test]
+fn bridge_js_names_a_new_trade_partner_in_the_same_tick() {
+    let (mut world, user) = runtime_parity_world(100);
+    let main = bridge_capture_main(ChannelId::Usernames, "");
+    let read = "return rc;";
+    let main =
+        main.replacen(read, &format!("imports.overtick.fetch_channel(4, out, 4096); {read}"), 1);
+    let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
+    let mut bot = bridge_bot(&main, config);
+    let mut revs = Vec::new();
+    for (id, name) in [(8, "first"), (9, "second")] {
+        let rival = UserId(id);
+        world.register_user(rival, name);
+        world.transactions.push(overtick_types::MarketTransaction {
+            time: world.time - 1,
+            sender: Some(rival),
+            recipient: Some(user),
+            resource_type: ResourceType::Energy,
+            amount: 100,
+            from: Some("W5N5".parse().unwrap()),
+            to: Some("W0N0".parse().unwrap()),
+            order_id: None,
+            order_type: None,
+            order_price_milli: None,
+            description: None,
+            id: ObjId::from_u64(800 + id),
+        });
+        let logs = bot.run_tick(&world, user).unwrap().output.logs;
+        let (frame, names) = captured_frame_and_channel(&logs);
+        revs.push(frame.header.channel_revs[ChannelId::Usernames.index()]);
+        // The bridge learns at the first tick that the bot reads trades.
+        if name == "second" {
+            let names = decode_usernames(&names).unwrap();
+            assert!(names.values().any(|n| n == name), "{names:?}");
+        }
+        world.time += 1;
+    }
+    assert!(revs[1] > revs[0], "{revs:?}");
 }
 
 #[test]

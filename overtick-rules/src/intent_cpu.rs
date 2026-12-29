@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use overtick_types::{
-    ControllerAction, CreepAction, Intent, LabAction, ObjId, PowerCreepAction, SpawnAction,
-    TowerAction, constants::INTENT_CPU_COST,
+    ControllerAction, CreepAction, GlobalIntent, Intent, LabAction, MarketAction, ObjId,
+    PowerCreepAction, PowerCreepGlobalAction, SpawnAction, TowerAction,
+    constants::{INTENT_CPU_COST, MARKET_MAX_MODS_PER_TICK},
 };
 
 /// Official runtime `intents` CPU: per-object intents replace each other and
@@ -12,10 +13,33 @@ pub struct IntentCpu {
     running: f64,
     slots: HashSet<(ObjId, &'static str)>,
     pushes: u32,
+    globals: GlobalPushes,
+    safe_mode: Option<ObjId>,
+}
+
+/// Of one bot in one tick. Official answers OK to a call past the limit and drops it.
+#[derive(Debug, Default)]
+pub struct GlobalPushes(BTreeMap<&'static str, usize>);
+
+impl GlobalPushes {
+    #[must_use]
+    pub fn take(&mut self, intent: &GlobalIntent) -> bool {
+        let Some(name) = capped_global_name(intent) else { return true };
+        let pushed = self.0.entry(name).or_default();
+        *pushed += 1;
+        *pushed <= MARKET_MAX_MODS_PER_TICK
+    }
 }
 
 impl IntentCpu {
     pub fn charge(&mut self, intent: &Intent) {
+        // Official withdraws the one before.
+        if intent.is_safe_mode_activation()
+            && let Some((actor, name)) = intent_cpu_slot(intent)
+            && let Some(prev) = self.safe_mode.replace(actor)
+        {
+            self.refund(prev, name);
+        }
         match intent_cpu_slot(intent) {
             Some((_, "say" | "pull")) => {}
             Some(key) => {
@@ -25,6 +49,16 @@ impl IntentCpu {
             }
             None => self.charge_push(),
         }
+    }
+
+    /// `false` if the intent is to be dropped, see [`GlobalPushes`].
+    #[must_use]
+    pub fn charge_global(&mut self, intent: &GlobalIntent) -> bool {
+        let is_taken = self.globals.take(intent);
+        if is_taken {
+            self.charge_push();
+        }
+        is_taken
     }
 
     pub fn charge_push(&mut self) {
@@ -49,6 +83,28 @@ impl IntentCpu {
     pub fn billed(&self) -> f64 {
         (self.slots.len() + self.pushes as usize) as f64 * INTENT_CPU_COST
     }
+}
+
+const fn capped_global_name(intent: &GlobalIntent) -> Option<&'static str> {
+    Some(match intent {
+        GlobalIntent::Market(action) => match action {
+            MarketAction::CancelOrder(_) => "cancelOrder",
+            MarketAction::ChangeOrderPrice { .. } => "changeOrderPrice",
+            MarketAction::ExtendOrder { .. } => "extendOrder",
+            MarketAction::CreateOrder { .. } | MarketAction::Deal { .. } => return None,
+        },
+        GlobalIntent::PowerCreep(action) => match action {
+            PowerCreepGlobalAction::Create { .. } => "createPowerCreep",
+            PowerCreepGlobalAction::Upgrade { .. } => "upgradePowerCreep",
+            PowerCreepGlobalAction::Spawn { .. } => "spawnPowerCreep",
+            PowerCreepGlobalAction::Suicide(_) => "suicidePowerCreep",
+            PowerCreepGlobalAction::Delete { .. } | PowerCreepGlobalAction::CancelDelete { .. } => {
+                "deletePowerCreep"
+            }
+            PowerCreepGlobalAction::Rename { .. } => "renamePowerCreep",
+        },
+        GlobalIntent::Flag(_) => return None,
+    })
 }
 
 /// Official `intents.set(id, name)` key; `None` for `push`/`pushByName` intents.
@@ -162,6 +218,22 @@ mod tests {
         cpu.charge_push();
         cpu.charge_push();
         assert!((cpu.billed() - 3.0 * INTENT_CPU_COST).abs() < 1e-9);
+        assert!((cpu.running() - cpu.billed()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_global_list_is_charged_up_to_its_limit_and_safe_mode_once() {
+        let order = ObjId::from_u64(1);
+        let mut cpu = IntentCpu::default();
+        let cancel = GlobalIntent::Market(MarketAction::CancelOrder(order));
+        assert_eq!((0..60).filter(|_| cpu.charge_global(&cancel)).count(), 50);
+        let extend = MarketAction::ExtendOrder { order_id: order, add_amount: 1 };
+        assert!(cpu.charge_global(&GlobalIntent::Market(extend)));
+        for actor in [2, 3, 3] {
+            let (actor, action) = (ObjId::from_u64(actor), ControllerAction::ActivateSafeMode);
+            cpu.charge(&Intent::Controller { actor, action });
+        }
+        assert!((cpu.billed() - 52.0 * INTENT_CPU_COST).abs() < 1e-9);
         assert!((cpu.running() - cpu.billed()).abs() < 1e-9);
     }
 }

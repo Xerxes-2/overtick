@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use overtick_pathfinder::{
     Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
+use overtick_rules::GlobalPushes;
 use overtick_types::{
     BotOutput, CpuInfo, Creep, ErrorCode, ForeignSegment, GlobalIntent, Intent, MarketOrder, ObjId,
     RoomName, ServerRules, Structure, StructureType, Terrain, TickSnapshot, UserId,
@@ -13,8 +14,8 @@ use crate::{
     meter::{CpuMeter, NoopMod, RuleMod, UnlimitedMeter},
     state::{RoomState, TickReport, UserState, World, creation_order},
     validate::{
-        GlobalValidationCtx, IntentValidationCtx, validate_global_intent, validate_visible_intent,
-        validation_ctx_for_world,
+        GlobalValidationCtx, IntentValidationCtx, validate_global_intent_in,
+        validate_visible_intent, validation_ctx_for_world,
     },
 };
 
@@ -411,6 +412,7 @@ pub struct IntentSink<'a> {
     meter: &'a mut dyn CpuMeter,
     ctx: IntentValidationCtx,
     global_ctx: GlobalValidationCtx,
+    global_pushes: GlobalPushes,
     output: SinkOutput,
 }
 
@@ -426,11 +428,17 @@ impl std::fmt::Debug for IntentSink<'_> {
 
 impl<'a> IntentSink<'a> {
     pub fn new(snapshot: &'a WorldSnapshot<'a>, meter: &'a mut dyn CpuMeter) -> Self {
+        let mut ctx = validation_ctx_for_world(snapshot.world);
+        ctx.reserve_visible_spawn_names(
+            snapshot.user_id(),
+            snapshot.visible_rooms.values().copied(),
+        );
         Self {
-            ctx: validation_ctx_for_world(snapshot.world),
+            ctx,
             snapshot,
             meter,
             global_ctx: GlobalValidationCtx::default(),
+            global_pushes: GlobalPushes::default(),
             output: SinkOutput::default(),
         }
     }
@@ -547,12 +555,13 @@ impl<'a> IntentSink<'a> {
         self.output.globals.extend(global_intents);
     }
 
-    pub fn submit(&mut self, room_name: RoomName, intent: Intent) -> Result<(), ErrorCode> {
+    pub fn submit(&mut self, room_name: RoomName, mut intent: Intent) -> Result<(), ErrorCode> {
         if self.meter.is_exhausted() {
             return Err(ErrorCode::Busy);
         }
         let user = self.snapshot.user_id();
         if let Some(room) = self.snapshot.room(room_name) {
+            intent = self.ctx.named_spawn_site(room, user, &intent).unwrap_or(intent);
             validate_visible_intent(
                 room,
                 &self.snapshot.visible_rooms,
@@ -577,10 +586,14 @@ impl<'a> IntentSink<'a> {
             return Err(ErrorCode::Busy);
         }
         let user = self.snapshot.user_id();
-        validate_global_intent(self.snapshot.world, user, &intent, &self.global_ctx)?;
+        validate_global_intent_in(self.snapshot.world, user, &intent, &self.global_ctx, |name| {
+            self.snapshot.room(name)
+        })?;
         self.global_ctx.record(user, &intent);
-        self.meter.charge_intent();
-        self.output.globals.push((user, intent));
+        if self.global_pushes.take(&intent) {
+            self.meter.charge_intent();
+            self.output.globals.push((user, intent));
+        }
         Ok(())
     }
 

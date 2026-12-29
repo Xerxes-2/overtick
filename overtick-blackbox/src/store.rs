@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, TryLockError},
     io::Write as _,
     path::{Path, PathBuf},
@@ -14,7 +14,10 @@ use compio::{
     io::AsyncWriteAtExt,
 };
 use overtick_types::{RoomName, Terrain};
-use overtick_wire::codec::{Reader, Writer};
+use overtick_wire::{
+    codec::{Reader, Writer},
+    record::fnv1a64,
+};
 
 use crate::{
     BlackboxError,
@@ -26,7 +29,8 @@ use crate::{
 
 const WAL_MAGIC: u32 = 0x4F54_574C;
 const WAL_NAME: &str = "active.wal";
-/// A tick further back than this is not a repeat: the server was reset or restored.
+/// How far back a server may send a tick again. Further back, or with another record than the one
+/// stored, it was reset or restored.
 const MAX_REPEATED_TICKS: u32 = 20;
 const MAX_CONSOLE_ROWS: usize = 20_000;
 const MAX_SLICE_BYTES: usize = 256 * 1024 * 1024;
@@ -67,6 +71,8 @@ struct StoreInner {
     flush_at: usize,
     console_buf: Vec<ConsoleRow>,
     wal_pos: u64,
+    /// The hash of each record among the last `MAX_REPEATED_TICKS` ticks.
+    recent: BTreeMap<u32, u64>,
     stats: StoreStats,
     /// `None` for a reader.
     _lock: Option<File>,
@@ -81,6 +87,7 @@ impl StoreInner {
             tick_buf: rows.into_iter().map(Arc::new).collect(),
             console_buf: Vec::new(),
             wal_pos: 0,
+            recent: BTreeMap::new(),
             stats: StoreStats::default(),
             _lock: lock,
         }
@@ -107,13 +114,23 @@ impl Store {
         }
         let ticks_dir = cfg.dir.join("ticks").join(&cfg.shard);
         let recovered = recover_wal(&ticks_dir.join(WAL_NAME)).await?;
-        let archived = list_tick_parquet_files(&ticks_dir)?.into_iter().map(|(_, _, hi)| hi).max();
-        let last_tick = recovered.last().map(|r| r.meta.tick).max(archived);
-        let mut inner = StoreInner::new(cfg, ticks_dir, recovered, Some(lock));
-        inner.stats.last_tick = last_tick;
+        let inner = StoreInner::new(cfg, ticks_dir.clone(), recovered, Some(lock));
         let store = Self { inner: Arc::new(Mutex::new(inner)) };
         if store.stats().buffered_ticks > 0 {
             store.flush_ticks().await?;
+        }
+        let files = list_tick_parquet_files(&ticks_dir)?;
+        if let Some(last) = files.iter().map(|&(_, _, hi)| hi).max() {
+            let from = last.saturating_sub(MAX_REPEATED_TICKS);
+            let mut st = store.lock();
+            st.stats.last_tick = Some(last);
+            let rows: Option<Vec<_>> = files
+                .iter()
+                .filter(|&&(_, _, hi)| hi >= from)
+                .map(|(path, ..)| read_or_skip(path, |raw| read_tick_rows(raw, from, last)))
+                .collect();
+            let rows = rows.iter().flatten().flatten();
+            st.recent = rows.map(|row| (row.meta.tick, fnv1a64(&row.packet))).collect();
         }
         store.open_fresh_wal().await?;
         Ok(store)
@@ -145,9 +162,14 @@ impl Store {
 
     pub async fn push_tick(&self, row: TickRow) -> Result<Pushed, BlackboxError> {
         let tick = row.meta.tick;
-        let mut last = self.lock().stats.last_tick;
+        let hash = fnv1a64(&row.packet);
+        let (mut last, is_known) = {
+            let st = self.lock();
+            // None are known if a file of these ticks is damaged.
+            (st.stats.last_tick, st.recent.is_empty() || st.recent.get(&tick) == Some(&hash))
+        };
         if let Some(prev) = last.filter(|&prev| tick <= prev) {
-            if tick.saturating_add(MAX_REPEATED_TICKS) >= prev {
+            if tick.saturating_add(MAX_REPEATED_TICKS) >= prev && is_known {
                 return Ok(Pushed::Repeat);
             }
             self.end_recording(prev, tick).await?;
@@ -158,6 +180,8 @@ impl Store {
             let mut st = self.lock();
             st.stats.total_ticks += 1;
             st.stats.last_tick = Some(tick);
+            st.recent.insert(tick, hash);
+            st.recent = st.recent.split_off(&tick.saturating_sub(MAX_REPEATED_TICKS));
             if row.meta.is_keyframe {
                 st.stats.last_keyframe = Some(tick);
             }
@@ -182,7 +206,11 @@ impl Store {
         let ended = dir.with_file_name(format!("{shard}-ended-{}", now_ms()));
         rename(&dir, &ended).await?;
         eprintln!("blackbox: t{tick} after t{last}; what came before is in {}", ended.display());
-        self.lock().stats.last_tick = None;
+        {
+            let mut st = self.lock();
+            st.stats.last_tick = None;
+            st.recent.clear();
+        }
         create_dir_all(&dir).await?;
         self.open_fresh_wal().await
     }
@@ -831,6 +859,35 @@ mod tests {
         let rows = load_tick_rows(Path::new(ended), None, None).unwrap();
         assert_eq!(rows.iter().map(|r| r.meta.tick).collect::<Vec<_>>(), [5000, 5001]);
         let _ = std::fs::remove_dir_all(&cfg.dir);
+    }
+
+    #[compio::test]
+    async fn a_short_way_back_is_a_reset_if_the_records_differ() {
+        let differs = |row: &mut TickRow| row.packet[0] = 0;
+        // Tick 47 was missed, so what it was is not known.
+        let missed = |_: &mut TickRow| {};
+        for (reopened, is_missed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let cfg = config(&format!("restored-{reopened}-{is_missed}"), "s", 100);
+            let mut store = Store::open(cfg.clone()).await.unwrap();
+            for tick in (1..=50).filter(|&t| t != 47 || !is_missed) {
+                store.push_tick(mk_row(tick, tick == 1)).await.unwrap();
+            }
+            if reopened {
+                drop(store);
+                store = Store::open(cfg.clone()).await.unwrap();
+            }
+            assert_eq!(store.push_tick(mk_row(46, false)).await.unwrap(), Pushed::Repeat);
+            let mut other = mk_row(47, true);
+            if is_missed {
+                missed(&mut other)
+            } else {
+                differs(&mut other)
+            }
+            assert_eq!(store.push_tick(other).await.unwrap(), Pushed::AfterGap);
+            assert_eq!(store.push_tick(mk_row(48, false)).await.unwrap(), Pushed::Next);
+            assert_eq!(ticks(&store), [47, 48]);
+            let _ = std::fs::remove_dir_all(&cfg.dir);
+        }
     }
 
     #[compio::test]

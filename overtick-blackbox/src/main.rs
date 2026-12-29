@@ -353,6 +353,17 @@ fn print_missing_terrain(rooms: &[RoomName]) {
 }
 
 #[cfg(feature = "replay")]
+fn print_missing(missing: &overtick_blackbox::replay::Missing) {
+    print_missing_terrain(&missing.terrain.iter().copied().collect::<Vec<_>>());
+    if !missing.channels.is_empty() {
+        println!(
+            "read empty, as the recorded bot did not read them on that tick: {:?}",
+            missing.channels
+        );
+    }
+}
+
+#[cfg(feature = "replay")]
 fn panicked(bots: &[(&str, bool)]) -> String {
     let dead: Vec<_> = bots.iter().filter(|(_, died)| *died).map(|(name, _)| *name).collect();
     if dead.is_empty() { String::new() } else { format!(" PANICKED: {}", dead.join(", ")) }
@@ -377,7 +388,7 @@ fn run_replay(
 ) -> Result<(), BlackboxError> {
     let report = overtick_blackbox::replay::replay_parquet(wasm, input, &opts)?;
     println!("replayed {} ticks: {} mismatches", report.ticks, report.mismatches.len());
-    print_missing_terrain(&report.without_terrain);
+    print_missing(&report.missing);
     for m in report.mismatches.iter().take(10) {
         println!(
             "  DIFFER t{}: out {:016x} != {:016x}, mem {:016x} != {:016x}{}",
@@ -456,7 +467,7 @@ fn run_diff(
         report.head_live_mem_matches,
         report.ticks_compared,
     );
-    print_missing_terrain(&report.without_terrain);
+    print_missing(&report.missing);
     print_deaths(&report.deaths);
     for d in report.diffs.iter().take(max_diffs) {
         println!(

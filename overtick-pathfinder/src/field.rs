@@ -65,6 +65,8 @@ fn steps(from: WPos, how: Entry, to: WPos) -> bool {
 
 struct FieldRoom {
     base: (u32, u32),
+    /// Counts towards `max_rooms`; else only its tiles were looked at.
+    is_open: bool,
     costs: [u8; TILE_COUNT],
     dist: Box<[[u32; 2]; TILE_COUNT]>,
 }
@@ -91,6 +93,7 @@ struct Flood<'a, 'm, T, F: FnMut(RoomName) -> RoomDecision<'m>> {
     field: DistanceField,
     quads: Vec<[u8; 4]>,
     max_rooms: usize,
+    open_rooms: usize,
     terrains: &'a T,
     room_callback: F,
     heap: BinaryHeap<Reverse<(u32, u32, u16, Entry)>>,
@@ -115,6 +118,7 @@ impl DistanceField {
             field,
             quads: quads([opts.plain_cost, WALL, opts.swamp_cost, WALL]),
             max_rooms: opts.max_rooms,
+            open_rooms: 0,
             terrains,
             room_callback,
             heap: BinaryHeap::new(),
@@ -147,13 +151,14 @@ impl DistanceField {
         Some(path)
     }
 
-    /// The cost from `from` and its first step, `None` for a goal already in range. As for the
-    /// search, a room the field could not open holds no origin.
+    /// The cost from `from` and its first step, `None` for a goal already in range. Else, as for
+    /// the search, a room the field could not open holds no origin.
     fn first_step(&self, from: WPos) -> Option<(u32, Option<(WPos, Entry)>)> {
-        self.room(from)?;
         if self.goals.iter().any(|&(g, range)| from.range_to(g) <= range) {
             return Some((0, None));
         }
+        // Of a room with only walls next to the flood, the way out may still start on one of them.
+        self.room_map.get(&(from.x / 50, from.y / 50)).filter(|&&i| i != NO_ROOM)?;
         DIRS.iter()
             .filter_map(|&(dx, dy)| {
                 let to = from.add(dx, dy);
@@ -175,7 +180,7 @@ impl DistanceField {
 
     fn room(&self, p: WPos) -> Option<&FieldRoom> {
         let i = *self.room_map.get(&(p.x / 50, p.y / 50))?;
-        self.rooms.get(i as usize)
+        self.rooms.get(i as usize).filter(|r| r.is_open)
     }
 
     /// The cost of entering `p`, `None` where it cannot be entered.
@@ -195,21 +200,36 @@ fn index(p: WPos) -> usize {
 }
 
 impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> Flood<'_, 'm, T, F> {
+    /// The room of `p` if it can be entered there; a wall takes no place among `max_rooms`.
     fn open(&mut self, p: WPos) -> Option<u32> {
-        let key = (p.x / 50, p.y / 50);
+        let i = self.load((p.x / 50, p.y / 50))?;
+        let is_full = self.is_full();
+        let room = self.field.rooms.get_mut(i as usize).filter(|r| r.costs[index(p)] != WALL)?;
+        if !room.is_open {
+            if is_full {
+                return None;
+            }
+            room.is_open = true;
+            self.open_rooms += 1;
+        }
+        Some(i)
+    }
+
+    const fn is_full(&self) -> bool {
+        self.open_rooms >= self.max_rooms
+    }
+
+    fn load(&mut self, key: (u32, u32)) -> Option<u32> {
         if let Some(&i) = self.field.room_map.get(&key) {
             return (i != NO_ROOM).then_some(i);
         }
-        let opened = self.open_new(key);
-        self.field.room_map.insert(key, opened.unwrap_or(NO_ROOM));
-        opened
+        let loaded = if self.is_full() { None } else { self.load_new(key) };
+        self.field.room_map.insert(key, loaded.unwrap_or(NO_ROOM));
+        loaded
     }
 
     #[cold]
-    fn open_new(&mut self, (rx, ry): (u32, u32)) -> Option<u32> {
-        if self.field.rooms.len() >= self.max_rooms {
-            return None;
-        }
+    fn load_new(&mut self, (rx, ry): (u32, u32)) -> Option<u32> {
         let name = room_name_from_plane(rx, ry)?;
         let terrain = self.terrains.terrain(name)?;
         let matrix = match (self.room_callback)(name) {
@@ -219,34 +239,42 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> Flood<'_, '
         };
         let costs = tile_costs(&terrain, matrix.as_deref(), &self.quads);
         let dist = Box::new([[UNREACHED; 2]; TILE_COUNT]);
-        self.field.rooms.push(FieldRoom { base: (rx, ry), costs, dist });
+        self.field.rooms.push(FieldRoom { base: (rx, ry), is_open: false, costs, dist });
         u32::try_from(self.field.rooms.len() - 1).ok()
     }
 
     fn seed(&mut self) {
-        // Before `max_rooms` is spent on neighbors a goal's range reaches into.
-        for (g, _) in self.field.goals.clone() {
-            self.open(g);
-        }
-        for (g, range) in self.field.goals.clone() {
+        let mut rooms = Vec::new();
+        for &(g, range) in &self.field.goals {
             let r = range.min(MAX_SEED_RANGE);
             let lo = WPos { x: g.x.saturating_sub(r), y: g.y.saturating_sub(r) };
             let hi = WPos { x: g.x.saturating_add(r), y: g.y.saturating_add(r) };
             for ry in lo.y / 50..=hi.y / 50 {
                 for rx in lo.x / 50..=hi.x / 50 {
-                    self.seed_room(rx, ry, lo, hi);
+                    let nearest = WPos {
+                        x: g.x.clamp(rx * 50, rx * 50 + 49),
+                        y: g.y.clamp(ry * 50, ry * 50 + 49),
+                    };
+                    rooms.push((g.range_to(nearest), rx, ry, lo, hi));
                 }
             }
+        }
+        // Nearest first, as `max_rooms` may not reach all.
+        rooms.sort_by_key(|&(range, ..)| range);
+        for (_, rx, ry, lo, hi) in rooms {
+            self.seed_room(rx, ry, lo, hi);
         }
     }
 
     /// Every tile of room `(rx, ry)` within the square from `lo` to `hi`.
     fn seed_room(&mut self, rx: u32, ry: u32, lo: WPos, hi: WPos) {
-        let Some(room) = self.open(WPos { x: rx * 50, y: ry * 50 }) else { return };
         for y in (ry * 50).max(lo.y)..=(ry * 50 + 49).min(hi.y) {
             for x in (rx * 50).max(lo.x)..=(rx * 50 + 49).min(hi.x) {
-                self.settle(room, WPos { x, y }, Entry::In, 0);
-                self.settle(room, WPos { x, y }, Entry::Out, 0);
+                let p = WPos { x, y };
+                if let Some(room) = self.open(p) {
+                    self.settle(room, p, Entry::In, 0);
+                    self.settle(room, p, Entry::Out, 0);
+                }
             }
         }
     }
@@ -254,7 +282,7 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> Flood<'_, '
     fn settle(&mut self, room: u32, p: WPos, how: Entry, d: u32) {
         let r = &mut self.field.rooms[room as usize];
         let i = index(p);
-        if r.costs[i] == WALL || d >= r.dist[i][how as usize] || d > self.field.max_cost {
+        if d >= r.dist[i][how as usize] || d > self.field.max_cost {
             return;
         }
         r.dist[i][how as usize] = d;

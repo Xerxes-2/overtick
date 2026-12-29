@@ -22,7 +22,7 @@ use overtick_types::{
     BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, GlobalIntent,
     Intent, Nuke, ObjId, Pos, PowerCreepAction, PowerCreepGlobalAction, ResourceType, RoomAction,
     RoomEvent, RoomName, RoomStatusInfo, RoomStatusKind, Structure, StructureData, StructureType,
-    TerminalNetwork, UserId,
+    TerminalNetwork, TowerAction, UserId,
     constants::{LAB_MINERAL_CAPACITY, creep_life_time},
 };
 use rayon::prelude::*;
@@ -1134,6 +1134,8 @@ fn record_validated_global_name(
     creep_names: &mut BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
     spawn_names: &mut BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
 ) {
+    let named = ctx.named_spawn_site(room, user, intent);
+    let intent = named.as_ref().unwrap_or(intent);
     match intent {
         Intent::Spawn { action: overtick_types::SpawnAction::SpawnCreep { name, .. }, .. }
             if !name.is_empty()
@@ -1149,15 +1151,6 @@ fn record_validated_global_name(
         }) if validate_intent_with_network(room, time, user, intent, ctx, None).is_ok() => {
             ctx.record_accepted_intent(room, user, intent);
             spawn_names.entry(user).or_default().insert(name.clone());
-        }
-        Intent::Room(RoomAction::CreateConstructionSite {
-            structure_type: StructureType::Spawn,
-            name: None,
-            ..
-        }) if validate_intent_with_network(room, time, user, intent, ctx, None).is_ok() => {
-            let chosen = ctx.next_unique_spawn_name(room, user);
-            ctx.record_accepted_intent(room, user, intent);
-            spawn_names.entry(user).or_default().insert(chosen);
         }
         _ => {}
     }
@@ -1194,11 +1187,26 @@ fn collect_intents(
                     record_valid_intent(room, *user, intent, &mut ctx, &mut table);
                 }
             }
-            Err(code) => codes.push(code),
+            Err(code) => {
+                // Accepted for a target in another room in sight, it hits nothing but takes the
+                // place of what the tower would do here.
+                if let Intent::Tower { actor, action } = intent
+                    && code == ErrorCode::InvalidTarget
+                    && is_target_elsewhere(room, action)
+                {
+                    table.record_tower(*user, *actor, action);
+                }
+                codes.push(code);
+            }
         }
     }
 
     (codes, table)
+}
+
+fn is_target_elsewhere(room: &RoomState, action: &TowerAction) -> bool {
+    let (TowerAction::Attack(id) | TowerAction::Heal(id) | TowerAction::Repair(id)) = *action;
+    room.creep(id).is_none() && room.power_creep(id).is_none() && room.structure(id).is_none()
 }
 
 fn record_valid_intent(
@@ -1208,19 +1216,8 @@ fn record_valid_intent(
     ctx: &mut IntentValidationCtx,
     table: &mut RoomIntentTable,
 ) {
-    let resolved_intent = match intent {
-        Intent::Room(RoomAction::CreateConstructionSite {
-            pos,
-            structure_type: StructureType::Spawn,
-            name: None,
-        }) => Some(Intent::Room(RoomAction::CreateConstructionSite {
-            pos: *pos,
-            structure_type: StructureType::Spawn,
-            name: Some(ctx.next_unique_spawn_name(room, user)),
-        })),
-        _ => None,
-    };
-    let intent = resolved_intent.as_ref().unwrap_or(intent);
+    let named = ctx.named_spawn_site(room, user, intent);
+    let intent = named.as_ref().unwrap_or(intent);
     ctx.record_accepted_intent(room, user, intent);
     match intent {
         Intent::Creep { actor, action } => {

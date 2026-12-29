@@ -20,13 +20,14 @@ pub(crate) mod guest {
         PowerCreepAccount, RoomName, RoomState, RoomStatusInfo, RoomStatusKind, ServerRules,
         TERRAIN_BYTES, TerminalNetwork, Terrain, UserId, UserState,
         constants::{
-            validate_active_segments, validate_raw_memory, validate_segment_id,
-            validate_segment_ids, validate_segment_write,
+            ROOM_VISUAL_MAX_LENGTH, append_visual, validate_active_segments, validate_raw_memory,
+            validate_segment_id, validate_segment_ids, validate_segment_write,
         },
     };
     use overtick_wire::{
         CHANNEL_COUNT, ChannelId, FrameCache, HOST_EXT_KEYFRAME_FLAG, HOST_EXT_ROOM_STATUS,
-        TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK, TickBatch, TickFrame,
+        MAX_FLUSH_BATCH_BYTES, TICK_ERR_DECODE, TICK_ERR_INVALID_PTR, TICK_OK, TickBatch,
+        TickFrame,
         codec::Writer,
         frame::{
             decode_custom_resources, decode_flags, decode_market_history, decode_market_orders,
@@ -528,6 +529,9 @@ pub(crate) mod guest {
         }
     }
 
+    /// Memory, segments and the map visual may take 12.4 MB: their limits count UTF-16 units.
+    const MAX_VISUAL_BYTES: usize = MAX_FLUSH_BATCH_BYTES - 13 * 1024 * 1024;
+
     struct WasmWriteBackend<'a> {
         /// `None` in the panic hook: the tick that owned it is dead.
         read: Option<&'a WasmReadBackend>,
@@ -535,6 +539,8 @@ pub(crate) mod guest {
         room_slots: Vec<u32>,
         global_slots: Vec<u32>,
         pushed_count: u32,
+        /// Of the visuals in `batch`.
+        visual_bytes: usize,
         /// Of the whole tick, past what is flushed.
         written_segments: Vec<u8>,
         #[cfg(feature = "local-validate")]
@@ -553,6 +559,7 @@ pub(crate) mod guest {
                 room_slots: Vec::new(),
                 global_slots: Vec::new(),
                 pushed_count: 0,
+                visual_bytes: 0,
                 written_segments: Vec::new(),
                 #[cfg(feature = "local-validate")]
                 val_ctx: None,
@@ -578,13 +585,8 @@ pub(crate) mod guest {
             })
         }
 
-        fn flush_now(&mut self) -> Vec<IntentRefusal> {
-            if self.batch.is_empty() {
-                self.room_slots.clear();
-                self.global_slots.clear();
-                self.pushed_count = 0;
-                return Vec::new();
-            }
+        /// Hands the batch to the host and returns its refusals, `None` if it took nothing.
+        fn send(&mut self) -> Option<Vec<IntentRefusal>> {
             let total_intents = self.batch.intents.len() + self.batch.global_intents.len();
             let max_refusal_bytes = refusals_capacity(total_intents).max(4096);
             if self.refusal_buf.len() < max_refusal_bytes {
@@ -600,16 +602,24 @@ pub(crate) mod guest {
                     self.refusal_buf.len() as i32,
                 )
             };
-            let room_count = self.room_slots.len();
-            let room_slots = std::mem::take(&mut self.room_slots);
-            let global_slots = std::mem::take(&mut self.global_slots);
-            self.pushed_count = 0;
             let refusal_slice = usize::try_from(n).ok().and_then(|n| self.refusal_buf.get(..n));
             #[cfg(feature = "blackbox")]
             capture(|cap| cap.record_flush(&self.batch, refusal_slice.unwrap_or(&[])));
             self.batch.clear();
-            let decoded = refusal_slice.and_then(|bytes| decode_refusals(bytes).ok());
-            let Some(mut refusals) = decoded else {
+            refusal_slice.and_then(|bytes| decode_refusals(bytes).ok())
+        }
+
+        fn flush_now(&mut self) -> Vec<IntentRefusal> {
+            let total_intents = self.batch.intents.len() + self.batch.global_intents.len();
+            let room_count = self.room_slots.len();
+            let room_slots = std::mem::take(&mut self.room_slots);
+            let global_slots = std::mem::take(&mut self.global_slots);
+            self.pushed_count = 0;
+            self.visual_bytes = 0;
+            if self.batch.is_empty() {
+                return Vec::new();
+            }
+            let Some(mut refusals) = self.send() else {
                 return (0..total_intents as u32)
                     .map(|index| IntentRefusal { index, code: ErrorCode::InvalidArgs })
                     .collect();
@@ -746,10 +756,24 @@ pub(crate) mod guest {
         }
 
         fn add_room_visual(&mut self, room: RoomName, data: &str) {
-            if data.is_empty() {
+            // The host would refuse one over the limit, so it must not fill the batch.
+            let mut visual = String::new();
+            if append_visual(&mut visual, data, ROOM_VISUAL_MAX_LENGTH).is_err()
+                || visual.is_empty()
+            {
                 return;
             }
-            self.batch.visuals.push((room.to_string(), data.to_owned()));
+            // Many rooms' visuals go ahead, or the batch would be too large for the host.
+            if self.visual_bytes + data.len() > MAX_VISUAL_BYTES {
+                let visuals = std::mem::take(&mut self.batch.visuals);
+                let rest =
+                    std::mem::replace(&mut self.batch, TickBatch { visuals, ..Default::default() });
+                let _ = self.send();
+                self.batch = rest;
+                self.visual_bytes = 0;
+            }
+            self.visual_bytes += data.len();
+            self.batch.visuals.push((room.to_string(), visual));
         }
 
         fn add_map_visual(&mut self, data: &str) {
@@ -757,11 +781,7 @@ pub(crate) mod guest {
                 return;
             }
             let entry = self.batch.map_visual.get_or_insert_with(String::new);
-            let _ = overtick_types::constants::append_visual(
-                entry,
-                data,
-                overtick_types::constants::MAP_VISUAL_MAX_LENGTH,
-            );
+            let _ = append_visual(entry, data, overtick_types::constants::MAP_VISUAL_MAX_LENGTH);
         }
 
         fn log(&mut self, message: &str) {

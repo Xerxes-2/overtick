@@ -1716,6 +1716,43 @@ fn diff_controller_upgrade_levelup_reserve_attack_and_downgrade() {
 }
 
 #[test]
+fn diff_a_tower_call_at_another_room_replaces_the_one_here() {
+    let (home, away): (RoomName, RoomName) = ("W1N1".parse().unwrap(), "W2N1".parse().unwrap());
+    let at = |x, y| Pos::new(x, y).unwrap();
+    let id = ObjId::from_u64;
+    let creep = |n, name| {
+        let mut c = Creep::new(id(n), name, U2, at(15, 10), &[BodyPartType::Move; 20]);
+        c.age_time = Some(1500);
+        c
+    };
+    let mut room = RoomState::empty(home, Terrain::plain());
+    room.structures.push(make_controller(1, at(5, 5), Some(U1), 5, None));
+    room.structures.push(make_tower(2, at(10, 10), U1, 500));
+    room.creeps.push(creep(3, "here"));
+    let mut other = RoomState::empty(away, Terrain::plain());
+    other.creeps.push(creep(4, "there"));
+    let mut start = world_of(&room, 100);
+    start.insert_room(other);
+
+    let attack = |n| TowerAction::Attack(id(n));
+    for (last, hits) in [(attack(3), 1400), (attack(4), 2000), (TowerAction::Heal(id(4)), 2000)] {
+        let batch = [attack(3), last.clone()]
+            .map(|action| (U1, Intent::Tower { actor: id(2), action }))
+            .to_vec();
+        let rooms: BTreeMap<_, _> = [(home, batch)].into();
+        let tick = WorldTick { room: rooms.clone(), global: Vec::new() };
+        let official = run_world_oracle(&start, &[tick]);
+        let foe = id(3).to_string();
+        let objects = official["objects"].as_array().unwrap();
+        let foe = objects.iter().find(|o| o.get_str("_id") == Some(&foe)).unwrap();
+        let mut world = start.clone();
+        world.step(&rooms);
+        let ours = world.rooms[&home].creep(id(3)).unwrap().hits;
+        assert_eq!((ours, foe["hits"].as_u64()), (hits, Some(hits.into())), "{last:?}");
+    }
+}
+
+#[test]
 fn diff_tower_attack_heal_repair_falloff_and_priority() {
     let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
     // RCL 5 allows 2 towers; a 3rd farther tower is inactive (RclNotEnough)
@@ -5915,6 +5952,154 @@ fn diff_ownerless_timed_walls_keep_hits_under_every_attack() {
     assert_eq!(room.creep(ObjId::from_u64(10)).map(|c| c.store.used()), Some(0));
 }
 
+/// What the calls of U1 return, one after the other, with both rooms in sight. `o(5)` is the object
+/// with id 5.
+fn official_codes(
+    home: &RoomState,
+    away: &RoomState,
+    power_creep: Option<(Value, Value)>,
+    calls: &[String],
+) -> Vec<i64> {
+    let (accounts, in_room) = power_creep.unzip();
+    let mut objs = room_to_oracle_objects(home);
+    objs.extend(room_to_oracle_objects(away));
+    objs.extend(in_room);
+    let room_objs: Map =
+        objs.into_iter().map(|o| (o.get_str("_id").unwrap().to_owned(), o)).collect();
+    let probe_fn = format!(
+        "function() {{ const o = (n) => Game.getObjectById(n.toString(16).padStart(24, '0')); \
+         return [{}]; }}",
+        calls.join(",")
+    );
+    let req = json!({
+        "mode": "game_api",
+        "time": 100,
+        "roomName": home.name.to_string(),
+        "extraRooms": [{ "name": away.name.to_string(), "terrain": away.terrain.to_screeps_str() }],
+        "userId": uid_str(U1),
+        "users": {
+            uid_str(U1): { "_id": uid_str(U1), "username": "p1", "gcl": 1_000_000_000, "power": 1_000_000, "rooms": [] },
+            uid_str(U2): { "_id": uid_str(U2), "username": "p2", "gcl": 0, "power": 0, "rooms": [] }
+        },
+        "userPowerCreeps": accounts.unwrap_or_else(|| json!({})),
+        "terrain": home.terrain.to_screeps_str(),
+        "roomObjects": Value::from(room_objs),
+        "probeFn": probe_fn,
+    })
+    .encode();
+    let mut child = Command::new("node")
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/api_diff_probe.cjs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(req.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "oracle stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let mut bytes = out.stdout;
+    let codes = simd_json::to_owned_value(&mut bytes).unwrap();
+    codes.as_array().unwrap().iter().map(|code| code.as_i64().unwrap()).collect()
+}
+
+#[test]
+fn diff_structures_and_site_names_look_into_other_visible_rooms() {
+    use overtick_engine::{IntentSink, UnlimitedMeter, WorldSnapshot};
+
+    let (home, away): (RoomName, RoomName) = ("W1N1".parse().unwrap(), "W2N1".parse().unwrap());
+    let at = |x, y| Pos::new(x, y).unwrap();
+    let id = ObjId::from_u64;
+    let mut a = RoomState::empty(home, Terrain::plain());
+    let mut b = RoomState::empty(away, Terrain::plain());
+    let (h, o) = (ResourceType::Hydrogen, ResourceType::Oxygen);
+    a.structures.push(make_controller(1, at(40, 40), Some(U1), 8, None));
+    a.structures.push(make_tower(2, at(20, 20), U1, 1000));
+    a.structures.push(make_lab(3, at(25, 25), U1, 2000, Some((ResourceType::UtriumHydride, 100))));
+    a.structures.push(make_lab(4, at(25, 26), U1, 2000, Some((h, 100))));
+    a.structures.push(make_lab(5, at(26, 26), U1, 2000, None));
+    a.structures.push(make_link(6, at(30, 30), U1, 400, 0));
+    a.structures.push(make_spawn(7, at(35, 35), U1, "Mine", 300, false));
+    b.structures.push(make_controller(20, at(40, 40), Some(U1), 8, None));
+    b.structures.push(make_tower(21, at(21, 20), U2, 0));
+    b.structures.push(make_lab(22, at(25, 24), U1, 0, Some((o, 100))));
+    b.structures.push(make_link(23, at(31, 30), U1, 0, 0));
+    b.structures.push(make_link(24, at(32, 30), U2, 0, 0));
+    b.structures.push(make_link(25, at(33, 30), U1, 800, 0));
+    b.structures.push(make_spawn(26, at(10, 10), U2, "Spawn1", 300, false));
+    let body = [BodyPartType::Attack, BodyPartType::Move];
+    let mut mine = Creep::new(id(30), "near", U1, at(36, 36), &body);
+    mine.age_time = Some(500);
+    b.creeps.push(mine);
+    let mut boosted = Creep::new(id(31), "boosted", U1, at(24, 24), &body);
+    boosted.age_time = Some(500);
+    boosted.body[0].boost = Some(ResourceType::UtriumHydride);
+    b.creeps.push(boosted);
+
+    let tower = |action| Intent::Tower { actor: id(2), action };
+    let lab = |actor, action| Intent::Lab { actor: id(actor), action };
+    let spawn = |action| Intent::Spawn { actor: id(7), action };
+    let link = |target, amount| Intent::LinkTransfer { actor: id(6), target: id(target), amount };
+    let site = |x, name: Option<&str>| {
+        Intent::Room(RoomAction::CreateConstructionSite {
+            pos: at(x, 5),
+            structure_type: StructureType::Spawn,
+            name: name.map(Into::into),
+        })
+    };
+    let run = |lab1, lab2| LabAction::RunReaction { lab1: id(lab1), lab2: id(lab2) };
+    let reverse = |lab1, lab2| LabAction::ReverseReaction { lab1: id(lab1), lab2: id(lab2) };
+    let cases = [
+        ("o(2).attack(o(30))", tower(TowerAction::Attack(id(30)))),
+        ("o(2).attack(o(21))", tower(TowerAction::Attack(id(21)))),
+        ("o(2).heal(o(30))", tower(TowerAction::Heal(id(30)))),
+        ("o(2).repair(o(23))", tower(TowerAction::Repair(id(23)))),
+        ("o(5).runReaction(o(4), o(22))", lab(5, run(4, 22))),
+        ("o(5).runReaction(o(22), o(23))", lab(5, run(22, 23))),
+        ("o(3).reverseReaction(o(4), o(22))", lab(3, reverse(4, 22))),
+        ("o(3).reverseReaction(o(22), o(22))", lab(3, reverse(22, 22))),
+        (
+            "o(3).boostCreep(o(30))",
+            lab(3, LabAction::BoostCreep { target: id(30), body_parts_count: None }),
+        ),
+        ("o(3).unboostCreep(o(30))", lab(3, LabAction::UnboostCreep(id(30)))),
+        ("o(3).unboostCreep(o(31))", lab(3, LabAction::UnboostCreep(id(31)))),
+        ("o(6).transferEnergy(o(23))", link(23, None)),
+        ("o(6).transferEnergy(o(24))", link(24, None)),
+        ("o(6).transferEnergy(o(25), 100)", link(25, Some(100))),
+        ("o(7).renewCreep(o(30))", spawn(SpawnAction::RenewCreep(id(30)))),
+        ("o(7).recycleCreep(o(30))", spawn(SpawnAction::RecycleCreep(id(30)))),
+        ("site(5, 5, 'spawn', 'Spawn1')", site(5, Some("Spawn1"))),
+        ("site(5, 5, 'spawn')", site(5, None)),
+        ("site(8, 5, 'spawn', 'Spawn2')", site(8, Some("Spawn2"))),
+        ("site(8, 5, 'spawn', 'Spawn3')", site(8, Some("Spawn3"))),
+    ];
+
+    let room = format!("Game.rooms.{home}.createConstructionSite");
+    let calls: Vec<_> = cases.iter().map(|(js, _)| js.replace("site", &room)).collect();
+    let official = official_codes(&a, &b, None, &calls);
+    let mut world = World::new(100);
+    world.register_user(U1, "p1");
+    world.register_user(U2, "p2");
+    world.users.get_mut(&U1).unwrap().gcl = 1_000_000_000;
+    world.insert_room(a);
+    world.insert_room(b);
+    let snapshot = WorldSnapshot::for_user(&world, U1);
+    let mut meter = UnlimitedMeter::default();
+    let mut sink = IntentSink::new(&snapshot, &mut meter);
+    let ours = |intent| i64::from(sink.submit(home, intent).err().map_or(0, ErrorCode::as_i8));
+    let (names, intents): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+    let ours: Vec<_> = names.iter().zip(intents.into_iter().map(ours)).collect();
+    assert_eq!(ours, names.iter().zip(official).collect::<Vec<_>>());
+
+    let sites: Vec<_> = sink.into_output().intents[&home]
+        .iter()
+        .filter_map(|(_, intent)| match intent {
+            Intent::Room(RoomAction::CreateConstructionSite { name, .. }) => name.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sites, ["Spawn2", "Spawn3"], "an unnamed site is named when the bot calls");
+}
+
 #[test]
 fn diff_power_creep_cross_room_targets_fail_range() {
     use overtick_engine::validate::{IntentValidationCtx, validate_visible_intent};
@@ -5958,6 +6143,7 @@ fn diff_power_creep_cross_room_targets_fail_range() {
         off: false,
         data: StructureData::PowerSpawn,
     });
+    b.creeps.push(Creep::new(id(24), "near", U1, at(25, 24), &[BodyPartType::Move]));
 
     let cases = [
         (
@@ -5967,55 +6153,23 @@ fn diff_power_creep_cross_room_targets_fail_range() {
         ("enableRoom(o(20))", PowerCreepAction::EnableRoom(id(20))),
         ("renew(o(22))", PowerCreepAction::Renew(id(22))),
         ("renew(o(23))", PowerCreepAction::Renew(id(23))),
+        ("move(o(24))", PowerCreepAction::MoveToCreep(id(24))),
     ];
 
-    let mut objs = room_to_oracle_objects(&a);
-    objs.extend(room_to_oracle_objects(&b));
-    objs.push(json!({
+    let account = json!({
+        id(10).to_string(): {
+            "_id": id(10).to_string(), "name": "pc", "className": "operator", "user": uid_str(U1),
+            "level": 1, "hitsMax": 1000, "storeCapacity": 1000,
+            "powers": { "2": { "level": 1 } },
+        }
+    });
+    let in_room = json!({
         "_id": id(10).to_string(), "type": "powerCreep", "room": home.to_string(), "x": 25, "y": 25,
         "user": uid_str(U1), "name": "pc", "hits": 1000, "hitsMax": 1000, "ageTime": 5000,
         "store": { "ops": 100 }, "storeCapacity": 1000,
-    }));
-    let room_objs: Map =
-        objs.into_iter().map(|o| (o.get_str("_id").unwrap().to_owned(), o)).collect();
-    let calls = cases.iter().map(|(js, _)| format!("pc.{js}")).collect::<Vec<_>>().join(",");
-    let probe_fn = format!(
-        "function() {{ const o = (n) => Game.getObjectById(n.toString(16).padStart(24, '0')); \
-         const pc = Game.powerCreeps.pc; return [{calls}]; }}"
-    );
-    let req = json!({
-        "mode": "game_api",
-        "time": 100,
-        "roomName": home.to_string(),
-        "extraRooms": [{ "name": away.to_string(), "terrain": b.terrain.to_screeps_str() }],
-        "userId": uid_str(U1),
-        "users": {
-            uid_str(U1): { "_id": uid_str(U1), "username": "p1", "gcl": 1_000_000_000, "power": 1_000_000, "rooms": [] },
-            uid_str(U2): { "_id": uid_str(U2), "username": "p2", "gcl": 0, "power": 0, "rooms": [] }
-        },
-        "userPowerCreeps": {
-            id(10).to_string(): {
-                "_id": id(10).to_string(), "name": "pc", "className": "operator", "user": uid_str(U1),
-                "level": 1, "hitsMax": 1000, "storeCapacity": 1000,
-                "powers": { "2": { "level": 1 } },
-            }
-        },
-        "terrain": a.terrain.to_screeps_str(),
-        "roomObjects": Value::from(room_objs),
-        "probeFn": probe_fn,
-    })
-    .encode();
-    let mut child = Command::new("node")
-        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/api_diff_probe.cjs"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(req.as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "oracle stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let mut bytes = out.stdout;
-    let oracle = simd_json::to_owned_value(&mut bytes).unwrap();
+    });
+    let calls: Vec<_> = cases.iter().map(|(js, _)| format!("Game.powerCreeps.pc.{js}")).collect();
+    let oracle = official_codes(&a, &b, Some((account, in_room)), &calls);
 
     let visible: BTreeMap<RoomName, RoomState> = [(home, a.clone()), (away, b)].into();
     let ctx = IntentValidationCtx::default();
@@ -6024,7 +6178,7 @@ fn diff_power_creep_cross_room_targets_fail_range() {
         let ours = validate_visible_intent(&a, &visible, 100, U1, &intent, &ctx, None)
             .err()
             .map_or(0, |e| i64::from(e.as_i8()));
-        assert_eq!(Some(ours), oracle[i].as_i64(), "{js}");
+        assert_eq!(ours, oracle[i], "{js}");
         assert_eq!(ours, i64::from(ErrorCode::NotInRange.as_i8()), "{js}");
     }
 }

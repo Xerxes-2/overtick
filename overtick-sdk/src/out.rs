@@ -85,6 +85,8 @@ impl<'a> TickOut<'a> {
         self.backend.flush()
     }
 
+    /// UTF-8, if the bot is to run on the official server: there Memory is a string, and
+    /// `bridge.js` refuses to save other bytes.
     pub fn set_raw_memory(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
         self.backend.set_raw_memory(bytes)
     }
@@ -664,6 +666,10 @@ impl MarketCmd<'_, '_> {
         total_amount: u32,
         room_name: impl Into<Option<RoomName>>,
     ) -> Result<(), ErrorCode> {
+        // The rules take it: there it stands for the negative total official lets through.
+        if total_amount == 0 {
+            return Err(ErrorCode::InvalidArgs);
+        }
         self.out.try_submit_global(GlobalIntent::Market(MarketAction::CreateOrder {
             order_type,
             resource_type,

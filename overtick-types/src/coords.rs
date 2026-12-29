@@ -331,7 +331,8 @@ impl FromStr for RoomName {
         };
         let wx = i16::try_from(wx_i32).map_err(|_| RoomNameParseError)?;
         let wy = i16::try_from(wy_i32).map_err(|_| RoomNameParseError)?;
-        Ok(Self { wx, wy })
+        // Else it would come back as "sim".
+        Some(Self { wx, wy }).filter(|&room| room != Self::SIM).ok_or(RoomNameParseError)
     }
 }
 
@@ -579,6 +580,8 @@ mod tests {
         assert_eq!(w0n0.offset(-1, 0).unwrap().to_string(), "W1N0");
         assert_eq!(w0n0.offset(0, -1).unwrap().to_string(), "W0N1");
         assert_eq!(w0n0.offset(0, 1).unwrap().to_string(), "W0S0");
+        assert_eq!("sim".parse(), Ok(RoomName::SIM));
+        assert!("W32767N32767".parse::<RoomName>().is_err());
     }
 
     #[test]

@@ -2,6 +2,40 @@
 
 What a bot or a server owner has to change, newest first.
 
+## 0.2.9 — Unreleased
+
+**Bots**
+
+- Memory that is not UTF-8 is not saved on the official server: the new `bridge.js` logs an error
+  and leaves the old. It used to save it with such bytes replaced. Encode the data as text there.
+- Room visuals of many rooms no longer cost a Wasm bot its intents and Memory of that flush, once it
+  is built with the new SDK. A visual over the 500 KB of a room is dropped alone. The server takes a
+  flush of 16 MB instead of 8, and logs one it refuses.
+- Return codes match the official ones:
+  - a tower, lab, link or spawn finds a target in another visible room, and answers that it is too
+    far away, not that the target is wrong; a tower takes it. `PowerCreep.move(creep)` likewise.
+  - `create_order` of nothing is `InvalidArgs`, `create_flag` in an unseen room `NotFound`.
+- In native bots, a spawn site cannot have the name of another player's spawn or site in sight. In
+  native and Wasm bots, an unnamed one gets a name nobody in sight has, when the bot places it.
+- In native bots, `flush` counts the intents of `try_submit`, as in Wasm: the index of a refusal was
+  too low after one.
+- Of each account call on power creeps, a bot's first 50 in a tick count, as of `cancelOrder`,
+  `changeOrderPrice` and `extendOrder`, and it pays for no more. Wasm and JavaScript bots pay for
+  one `activateSafeMode`.
+- `bridge.js` gives the density of a mineral that changed out of sight, the capacity of a new
+  extension in a room without controller level, and the name of a new trade partner in the same
+  tick, from the second on which the bot reads trades.
+- `"custom_7"` parses as a `ResourceType`, `"W32767N32767"` no longer as a `RoomName`.
+- `DistanceField` spends `max_rooms` on the nearest rooms a goal can be reached in, costs 0 for an
+  origin in range in a room it did not open. In `overtick-screeps`, `max_rooms(0)` is unset.
+
+**Blackbox**
+
+- `collect` gives a server that does not answer 20 seconds, then goes on.
+- `collect` ends a recording when the server went back a few ticks and played them otherwise, or
+  played some the recording lacks. It mixed the two.
+- `replay` and `diff` list the terrain and the data the recording lacks and the bot asked for.
+
 ## 0.2.8 — 2026-12-29
 
 **Bots**

@@ -291,19 +291,8 @@ impl World {
     pub fn existing_spawn_names(&self) -> BTreeMap<UserId, BTreeSet<SmolStr>> {
         let mut names: BTreeMap<UserId, BTreeSet<SmolStr>> = BTreeMap::new();
         for room in self.rooms.values() {
-            for st in &room.structures {
-                if let (Some(owner), overtick_types::StructureData::Spawn { name, .. }) =
-                    (st.owner, &st.data)
-                {
-                    names.entry(owner).or_default().insert(name.clone());
-                }
-            }
-            for site in &room.sites {
-                if site.structure_type == overtick_types::StructureType::Spawn
-                    && let Some(name) = &site.name
-                {
-                    names.entry(site.owner).or_default().insert(name.clone());
-                }
+            for (owner, name) in overtick_rules::spawn_names(room) {
+                names.entry(owner).or_default().insert(name.clone());
             }
         }
         names

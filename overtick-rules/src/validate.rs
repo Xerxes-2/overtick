@@ -102,7 +102,6 @@ impl IntentValidationCtx {
         self
     }
 
-    /// Generates official `"Spawn1"`, `"Spawn2"`, ... avoiding existing spawns, sites, and pending creations.
     #[must_use]
     pub fn next_unique_spawn_name(&self, room: &RoomState, user: UserId) -> smol_str::SmolStr {
         let mut idx = 1u32;
@@ -113,6 +112,37 @@ impl IntentValidationCtx {
             }
             idx += 1;
         }
+    }
+
+    /// `intent` with a name, if it is a spawn site without one. Official chooses it when the bot
+    /// calls, so a later call cannot take it.
+    #[must_use]
+    pub fn named_spawn_site(
+        &self,
+        room: &RoomState,
+        user: UserId,
+        intent: &Intent,
+    ) -> Option<Intent> {
+        let &Intent::Room(RoomAction::CreateConstructionSite {
+            pos,
+            structure_type: structure_type @ StructureType::Spawn,
+            name: None,
+        }) = intent
+        else {
+            return None;
+        };
+        let name = Some(self.next_unique_spawn_name(room, user));
+        Some(Intent::Room(RoomAction::CreateConstructionSite { pos, structure_type, name }))
+    }
+
+    /// Official refuses the names of all visible spawns and spawn sites, those of others too.
+    pub fn reserve_visible_spawn_names<'a>(
+        &mut self,
+        user: UserId,
+        rooms: impl IntoIterator<Item = &'a RoomState>,
+    ) {
+        let names = rooms.into_iter().flat_map(spawn_names);
+        self.created_spawn_names.extend(names.map(|(_, name)| (user, name.to_string())));
     }
 
     #[must_use]
@@ -154,10 +184,7 @@ impl IntentValidationCtx {
                 ctx.created_spawn_names.push((site.owner, name.to_string()));
             }
         }
-        // Official rooms.js rejects names of any visible spawn or spawn site, hostile ones included.
-        let visible: Vec<_> =
-            ctx.created_spawn_names.iter().map(|(_, n)| (user, n.clone())).collect();
-        ctx.created_spawn_names.extend(visible);
+        ctx.reserve_visible_spawn_names(user, rooms.values());
         let claimed = ctx.claimed_room_counts.get(&user).copied().unwrap_or(0);
         let max_rooms = overtick_types::constants::gcl_level(gcl);
         let mut slots = BTreeMap::new();
@@ -173,20 +200,7 @@ impl IntentValidationCtx {
         for c in &room.creeps {
             self.created_names.push((c.owner, c.name.to_string()));
         }
-        for s in &room.structures {
-            if let Some(owner) = s.owner
-                && let StructureData::Spawn { ref name, .. } = s.data
-            {
-                self.created_spawn_names.push((owner, name.to_string()));
-            }
-        }
-        for site in &room.sites {
-            if site.structure_type == StructureType::Spawn
-                && let Some(ref name) = site.name
-            {
-                self.created_spawn_names.push((site.owner, name.to_string()));
-            }
-        }
+        self.created_spawn_names.extend(spawn_names(room).map(|(o, name)| (o, name.to_string())));
     }
 
     pub fn record_spawn_name(&mut self, user: UserId, name: &str) {
@@ -234,17 +248,8 @@ impl IntentValidationCtx {
     }
 
     fn reserve_spawn_site_name(&mut self, room: &RoomState, user: UserId, name: Option<&str>) {
-        if let Some(n) = name {
-            self.record_spawn_site_name(user, n);
-            return;
-        }
-        for i in 1u32.. {
-            let cand = format!("Spawn{i}");
-            if !self.is_spawn_name_taken(room, user, &cand) {
-                self.record_spawn_site_name(user, &cand);
-                return;
-            }
-        }
+        let name = name.map_or_else(|| self.next_unique_spawn_name(room, user), Into::into);
+        self.record_spawn_site_name(user, &name);
     }
 
     #[must_use]
@@ -283,17 +288,7 @@ impl IntentValidationCtx {
 
     #[must_use]
     pub fn is_spawn_name_taken(&self, room: &RoomState, user: UserId, name: &str) -> bool {
-        let dup_spawn = room.structures.iter().any(|s| {
-            s.owner == Some(user)
-                && matches!(&s.data, StructureData::Spawn { name: sn, .. } if sn == name)
-        });
-        let dup_site = room.sites.iter().any(|s| {
-            s.owner == user
-                && s.structure_type == StructureType::Spawn
-                && s.name.as_deref() == Some(name)
-        });
-        dup_spawn
-            || dup_site
+        spawn_names(room).any(|(owner, n)| owner == user && n == name)
             || self.created_spawn_names.iter().any(|(u, n)| *u == user && n == name)
     }
 }
@@ -321,7 +316,16 @@ pub fn validate_intent_with_network(
     validate_intent_inner(room, None, time, user, intent, ctx, terminal_network)
 }
 
-/// Rooms visible to the acting player, searched for creep/power-creep targets outside the actor's room.
+pub fn spawn_names(room: &RoomState) -> impl Iterator<Item = (UserId, &smol_str::SmolStr)> {
+    let spawns = room.structures.iter().filter_map(|s| match &s.data {
+        StructureData::Spawn { name, .. } => Some((s.owner?, name)),
+        _ => None,
+    });
+    let sites = room.sites.iter().filter(|s| s.structure_type == StructureType::Spawn);
+    spawns.chain(sites.filter_map(|s| Some((s.owner, s.name.as_ref()?))))
+}
+
+/// Rooms visible to the acting player, searched for targets outside the actor's room.
 pub trait VisibleRooms {
     fn room_with_object(&self, id: ObjId) -> Option<&RoomState>;
 }
@@ -332,7 +336,7 @@ impl<R: Borrow<RoomState>> VisibleRooms for BTreeMap<RoomName, R> {
     }
 }
 
-/// Runtime entry point: like [`validate_intent_with_network`], but official `game/creeps.js`
+/// Runtime entry point: like [`validate_intent_with_network`], but official `game/*.js`
 /// resolves targets among all visible rooms, so a foreign-room target yields `ERR_NOT_IN_RANGE`
 /// (after its type checks) instead of `ERR_INVALID_TARGET`.
 pub fn validate_visible_intent(
@@ -368,8 +372,12 @@ impl<'a> Reach<'a> {
         Self { actor, target }
     }
 
+    fn is_same_room(self) -> bool {
+        self.actor.name == self.target.name
+    }
+
     fn in_range(self, from: Pos, to: Pos, range: u8) -> bool {
-        self.actor.name == self.target.name && from.in_range_to(to, range)
+        self.is_same_room() && from.in_range_to(to, range)
     }
 
     fn near(self, from: Pos, to: Pos) -> bool {
@@ -382,6 +390,7 @@ fn power_creep_action_target(action: &PowerCreepAction) -> Option<ObjId> {
         PowerCreepAction::Pickup(id)
         | PowerCreepAction::EnableRoom(id)
         | PowerCreepAction::Renew(id)
+        | PowerCreepAction::MoveToCreep(id)
         | PowerCreepAction::UsePower { target: Some(id), .. } => Some(*id),
         PowerCreepAction::Transfer { target, .. } | PowerCreepAction::Withdraw { target, .. } => {
             Some(*target)
@@ -407,18 +416,23 @@ fn validate_intent_inner(
         }
         Intent::Spawn { actor, action } => {
             let spawn = room.structure(*actor).ok_or(ErrorCode::NotFound)?;
-            validate_spawn_action(room, time, user, spawn, action, ctx)
+            validate_spawn_action(room, visible, time, user, spawn, action, ctx)
         }
         Intent::SetPublic { actor, .. } => {
             validate_owned_structure(room, user, *actor, StructureType::Rampart)
         }
-        Intent::Tower { actor, action } => validate_tower_action(room, user, *actor, action),
-        Intent::Lab { actor, action } => validate_lab_action(room, time, user, *actor, action),
+        Intent::Tower { actor, action } => {
+            validate_tower_action(room, visible, user, *actor, action)
+        }
+        Intent::Lab { actor, action } => {
+            validate_lab_action(room, visible, time, user, *actor, action)
+        }
         Intent::Controller { actor, action } => {
             validate_controller_action(room, time, user, *actor, action, ctx)
         }
         Intent::LinkTransfer { actor, target, amount } => {
-            validate_link_transfer(room, user, *actor, *target, *amount)
+            let reach = Reach::new(room, Some(*target), visible);
+            validate_link_transfer(reach, user, *actor, *target, *amount)
         }
         Intent::TerminalSend { actor, resource, amount, target_room, description } => {
             validate_terminal_send(
@@ -663,6 +677,7 @@ fn check_factory_store(
 
 fn validate_lab_action(
     room: &RoomState,
+    visible: Option<&dyn VisibleRooms>,
     time: u32,
     user: UserId,
     actor: ObjId,
@@ -674,16 +689,37 @@ fn validate_lab_action(
     }
     match *action {
         LabAction::RunReaction { lab1, lab2 } => {
-            validate_lab_reaction(room, time, user, lab, lab1, lab2)
+            let labs = [lab1, lab2].map(|id| (Reach::new(room, Some(id), visible), id));
+            validate_lab_reaction(room, time, user, lab, labs)
         }
         LabAction::ReverseReaction { lab1, lab2 } => {
-            validate_lab_reverse_reaction(room, time, user, lab, lab1, lab2)
+            let labs = [lab1, lab2].map(|id| (Reach::new(room, Some(id), visible), id));
+            validate_lab_reverse_reaction(room, time, user, lab, labs)
         }
         LabAction::BoostCreep { target, body_parts_count } => {
-            validate_lab_boost(room, user, lab, target, body_parts_count)
+            let reach = Reach::new(room, Some(target), visible);
+            validate_lab_boost(reach, user, lab, target, body_parts_count)
         }
-        LabAction::UnboostCreep(target) => validate_lab_unboost(room, time, user, lab, target),
+        LabAction::UnboostCreep(target) => {
+            let reach = Reach::new(room, Some(target), visible);
+            validate_lab_unboost(reach, time, user, lab, target)
+        }
     }
+}
+
+fn reaction_labs<'a>(
+    lab: &Structure,
+    labs: [(Reach<'a>, ObjId); 2],
+) -> Result<[&'a Structure; 2], ErrorCode> {
+    let find = |(reach, id): (Reach<'a>, ObjId)| {
+        let other = reach.target.structure(id).filter(|s| s.structure_type() == StructureType::Lab);
+        other.filter(|s| s.id != lab.id).ok_or(ErrorCode::InvalidTarget)
+    };
+    let found = [find(labs[0])?, find(labs[1])?];
+    let near = |((reach, _), s): (&(Reach<'_>, ObjId), &&Structure)| {
+        reach.in_range(lab.pos, s.pos, overtick_types::constants::LAB_REACTION_RANGE)
+    };
+    if labs.iter().zip(&found).all(near) { Ok(found) } else { Err(ErrorCode::NotInRange) }
 }
 
 fn validate_lab_reverse_reaction(
@@ -691,8 +727,7 @@ fn validate_lab_reverse_reaction(
     time: u32,
     user: UserId,
     lab: &Structure,
-    lab1_id: ObjId,
-    lab2_id: ObjId,
+    labs: [(Reach<'_>, ObjId); 2],
 ) -> Result<(), ErrorCode> {
     if lab.owner != Some(user) {
         return Err(ErrorCode::NotOwner);
@@ -703,20 +738,7 @@ fn validate_lab_reverse_reaction(
     if !room.is_structure_active(lab) {
         return Err(ErrorCode::RclNotEnough);
     }
-    let l1 = room.structure(lab1_id).ok_or(ErrorCode::InvalidTarget)?;
-    let l2 = room.structure(lab2_id).ok_or(ErrorCode::InvalidTarget)?;
-    if l1.structure_type() != StructureType::Lab
-        || l2.structure_type() != StructureType::Lab
-        || l1.id == lab.id
-        || l2.id == lab.id
-    {
-        return Err(ErrorCode::InvalidTarget);
-    }
-    if lab.pos.range_to(l1.pos) > overtick_types::constants::LAB_REACTION_RANGE
-        || lab.pos.range_to(l2.pos) > overtick_types::constants::LAB_REACTION_RANGE
-    {
-        return Err(ErrorCode::NotInRange);
-    }
+    let [l1, l2] = reaction_labs(lab, labs)?;
     if l1.id == l2.id {
         return Err(ErrorCode::InvalidArgs);
     }
@@ -766,8 +788,7 @@ fn validate_lab_reaction(
     time: u32,
     user: UserId,
     lab: &Structure,
-    lab1_id: ObjId,
-    lab2_id: ObjId,
+    labs: [(Reach<'_>, ObjId); 2],
 ) -> Result<(), ErrorCode> {
     if lab.owner != Some(user) {
         return Err(ErrorCode::NotOwner);
@@ -778,20 +799,7 @@ fn validate_lab_reaction(
     if !room.is_structure_active(lab) {
         return Err(ErrorCode::RclNotEnough);
     }
-    let lab1 = room.structure(lab1_id).ok_or(ErrorCode::InvalidTarget)?;
-    let lab2 = room.structure(lab2_id).ok_or(ErrorCode::InvalidTarget)?;
-    if lab1.structure_type() != StructureType::Lab
-        || lab2.structure_type() != StructureType::Lab
-        || lab1.id == lab.id
-        || lab2.id == lab.id
-    {
-        return Err(ErrorCode::InvalidTarget);
-    }
-    if !lab.pos.in_range_to(lab1.pos, overtick_types::constants::LAB_REACTION_RANGE)
-        || !lab.pos.in_range_to(lab2.pos, overtick_types::constants::LAB_REACTION_RANGE)
-    {
-        return Err(ErrorCode::NotInRange);
-    }
+    let [lab1, lab2] = reaction_labs(lab, labs)?;
     check_lab_reaction_stores(room, time, lab, lab1, lab2)
 }
 
@@ -820,7 +828,7 @@ fn check_lab_reaction_stores(
 }
 
 fn validate_lab_boost(
-    room: &RoomState,
+    reach: Reach<'_>,
     user: UserId,
     lab: &Structure,
     target_id: ObjId,
@@ -829,14 +837,14 @@ fn validate_lab_boost(
     if lab.owner != Some(user) {
         return Err(ErrorCode::NotOwner);
     }
-    if !room.is_structure_active(lab) {
+    if !reach.actor.is_structure_active(lab) {
         return Err(ErrorCode::RclNotEnough);
     }
-    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = reach.target.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if target.spawning {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !lab.pos.is_near_to(target.pos) {
+    if !reach.near(lab.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     if lab.store.amount(ResourceType::Energy) < LAB_BOOST_ENERGY {
@@ -857,17 +865,17 @@ fn validate_lab_boost(
 }
 
 fn validate_lab_unboost(
-    room: &RoomState,
+    reach: Reach<'_>,
     time: u32,
     user: UserId,
     lab: &Structure,
     target_id: ObjId,
 ) -> Result<(), ErrorCode> {
-    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = reach.target.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if lab.owner != Some(user) || target.owner != user {
         return Err(ErrorCode::NotOwner);
     }
-    if !room.is_structure_active(lab) {
+    if !reach.actor.is_structure_active(lab) {
         return Err(ErrorCode::RclNotEnough);
     }
     if matches!(lab.data, StructureData::Lab { cooldown_time } if cooldown_time > time) {
@@ -876,7 +884,7 @@ fn validate_lab_unboost(
     if !target.body.iter().any(|p| p.boost.is_some()) {
         return Err(ErrorCode::NotFound);
     }
-    if !lab.pos.is_near_to(target.pos) {
+    if !reach.near(lab.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())
@@ -997,6 +1005,7 @@ fn validate_create_site(
 
 fn validate_tower_action(
     room: &RoomState,
+    visible: Option<&dyn VisibleRooms>,
     user: UserId,
     actor: ObjId,
     action: &TowerAction,
@@ -1008,7 +1017,10 @@ fn validate_tower_action(
     if tower.structure_type() != StructureType::Tower {
         return Err(ErrorCode::InvalidTarget);
     }
-    if !tower_target_valid(room, action) {
+    let (TowerAction::Attack(target) | TowerAction::Heal(target) | TowerAction::Repair(target)) =
+        *action;
+    // Official accepts one in another room too, and then does nothing.
+    if !tower_target_valid(Reach::new(room, Some(target), visible).target, action) {
         return Err(ErrorCode::InvalidTarget);
     }
     if tower.store.amount(ResourceType::Energy) < TOWER_ENERGY_COST {
@@ -1035,14 +1047,15 @@ fn tower_target_valid(room: &RoomState, action: &TowerAction) -> bool {
 }
 
 fn validate_link_transfer(
-    room: &RoomState,
+    reach: Reach<'_>,
     user: UserId,
     actor: ObjId,
     target_id: ObjId,
     amount: Option<u32>,
 ) -> Result<(), ErrorCode> {
+    let room = reach.actor;
     let link = room.structure(actor).ok_or(ErrorCode::NotFound)?;
-    let target = room.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = reach.target.structure(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if link.structure_type() != StructureType::Link
         || target.id == link.id
         || target.structure_type() != StructureType::Link
@@ -1064,7 +1077,8 @@ fn validate_link_transfer(
         link.store.amount(ResourceType::Energy),
         target.store.free_for(ResourceType::Energy),
         amount,
-    )
+    )?;
+    if reach.is_same_room() { Ok(()) } else { Err(ErrorCode::NotInRange) }
 }
 
 fn validate_link_transfer_amount(
@@ -1840,6 +1854,7 @@ fn withdraw_target<'a>(
 
 fn validate_spawn_action(
     room: &RoomState,
+    visible: Option<&dyn VisibleRooms>,
     time: u32,
     user: UserId,
     spawn: &Structure,
@@ -1872,9 +1887,13 @@ fn validate_spawn_action(
             Ok(())
         }
         SpawnAction::RenewCreep(tid) => {
-            validate_spawn_renew(room, time, user, spawn, spawning.is_some(), *tid)
+            let reach = Reach::new(room, Some(*tid), visible);
+            validate_spawn_renew(reach, time, user, spawn, spawning.is_some(), *tid)
         }
-        SpawnAction::RecycleCreep(tid) => validate_spawn_recycle(room, user, spawn, *tid),
+        SpawnAction::RecycleCreep(tid) => {
+            let reach = Reach::new(room, Some(*tid), visible);
+            validate_spawn_recycle(reach, user, spawn, *tid)
+        }
         SpawnAction::SpawnCreep { name, body, directions, energy_structures } => {
             validate_spawn_creep(
                 room,
@@ -1892,7 +1911,7 @@ fn validate_spawn_action(
 }
 
 fn validate_spawn_renew(
-    room: &RoomState,
+    reach: Reach<'_>,
     time: u32,
     user: UserId,
     spawn: &Structure,
@@ -1902,7 +1921,7 @@ fn validate_spawn_renew(
     if is_busy {
         return Err(ErrorCode::Busy);
     }
-    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = reach.target.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
     let body_types: Vec<BodyPartType> = target.body.iter().map(|p| p.kind).collect();
     if target.spawning || body_types.contains(&BodyPartType::Claim) {
         return Err(ErrorCode::InvalidTarget);
@@ -1913,10 +1932,10 @@ fn validate_spawn_renew(
     if spawn.off {
         return Err(ErrorCode::RclNotEnough);
     }
-    if !spawn.pos.is_near_to(target.pos) {
+    if !reach.near(spawn.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
-    if room.energy_available(user) < renew_creep_cost(&body_types) {
+    if reach.actor.energy_available(user) < renew_creep_cost(&body_types) {
         return Err(ErrorCode::NotEnough);
     }
     let ttl = target.age_time.map_or(0, |a| a.saturating_sub(time));
@@ -1927,7 +1946,7 @@ fn validate_spawn_renew(
 }
 
 fn validate_spawn_recycle(
-    room: &RoomState,
+    reach: Reach<'_>,
     user: UserId,
     spawn: &Structure,
     target_id: ObjId,
@@ -1935,7 +1954,7 @@ fn validate_spawn_recycle(
     if spawn.owner != Some(user) {
         return Err(ErrorCode::NotOwner);
     }
-    let target = room.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
+    let target = reach.target.creep(target_id).ok_or(ErrorCode::InvalidTarget)?;
     if target.spawning {
         return Err(ErrorCode::InvalidTarget);
     }
@@ -1945,7 +1964,7 @@ fn validate_spawn_recycle(
     if target.owner != user {
         return Err(ErrorCode::NotOwner);
     }
-    if !spawn.pos.is_near_to(target.pos) {
+    if !reach.near(spawn.pos, target.pos) {
         return Err(ErrorCode::NotInRange);
     }
     Ok(())
@@ -2114,6 +2133,9 @@ pub fn validate_global_intent_view<'a>(
             power_creeps,
             action,
         ),
+        GlobalIntent::Flag(FlagAction::Create { room, .. }) if room_in(*room).is_none() => {
+            Err(ErrorCode::NotFound)
+        }
         GlobalIntent::Flag(action) => validate_flag_global_action(*user, flags, action, ctx),
     }
 }
@@ -2349,15 +2371,14 @@ fn validate_power_creep_action(
     pc: &PowerCreep,
     action: &PowerCreepAction,
 ) -> Result<(), ErrorCode> {
-    let room = r.actor;
     if pc.owner != user {
         return Err(ErrorCode::NotOwner);
     }
     match action {
         PowerCreepAction::Move(_) | PowerCreepAction::Say { .. } => Ok(()),
         PowerCreepAction::MoveToCreep(tid) => {
-            let tpos = room.creep(*tid).map(|c| c.pos).ok_or(ErrorCode::InvalidArgs)?;
-            if !pc.pos.is_near_to(tpos) {
+            let tpos = r.target.creep(*tid).map(|c| c.pos).ok_or(ErrorCode::InvalidArgs)?;
+            if !r.near(pc.pos, tpos) {
                 return Err(ErrorCode::NotInRange);
             }
             Ok(())

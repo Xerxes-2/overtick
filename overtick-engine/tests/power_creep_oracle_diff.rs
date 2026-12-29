@@ -826,6 +826,49 @@ fn rcl8_room_with_power_spawn(room_name: RoomName) -> (RoomState, ObjId, ObjId) 
     (room, ctrl_id, ps_id)
 }
 
+/// Renames its power creep 60 times.
+struct Renamer(ObjId);
+
+impl overtick_engine::Bot for Renamer {
+    fn tick(
+        &mut self,
+        _: &overtick_engine::WorldSnapshot<'_>,
+        sink: &mut overtick_engine::IntentSink<'_>,
+    ) {
+        for n in 1..=60 {
+            let rename =
+                PowerCreepGlobalAction::Rename { id: self.0, name: format!("Op{n}").into() };
+            assert_eq!(sink.submit_global(GlobalIntent::PowerCreep(rename)), Ok(()));
+        }
+    }
+}
+
+/// Not in the oracle's processor: official `pushByName` in the player's runtime drops the rest.
+#[test]
+fn account_calls_on_power_creeps_past_50_a_tick_do_nothing() {
+    let mut world = World::new(100);
+    world.register_user(U1, "alice");
+    let id = ObjId::from_u64(500);
+    let account = PowerCreepAccount {
+        id,
+        name: "Op".into(),
+        owner: U1,
+        class: PowerClass::Operator,
+        level: 0,
+        hits_max: 1000,
+        store_capacity: 100,
+        powers: BTreeMap::new(),
+        spawn_cooldown_time: Some(0),
+        delete_time: None,
+        room: None,
+    };
+    world.power_creeps.insert(id, account);
+    let mut runner = overtick_engine::SimRunner::new(world);
+    runner.seat_bot(U1, "alice", Box::new(Renamer(id)));
+    runner.run_ticks(1);
+    assert_eq!(runner.world().power_creeps[&id].name, "Op50");
+}
+
 #[test]
 fn diff_power_creep_global_lifecycle_create_upgrade_rename_spawn_suicide() {
     let rname: RoomName = "W0N0".parse().unwrap();

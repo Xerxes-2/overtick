@@ -75,14 +75,29 @@ impl Deaths {
     }
 }
 
+/// What a bot asked for that the recording does not hold.
+#[derive(Debug, Default)]
+pub struct Missing {
+    /// It saw plains there.
+    pub terrain: BTreeSet<RoomName>,
+    /// It saw them empty: the recorded bot did not read them on that tick.
+    pub channels: BTreeSet<ChannelId>,
+}
+
+impl Missing {
+    fn append(&mut self, other: &mut Self) {
+        self.terrain.append(&mut other.terrain);
+        self.channels.append(&mut other.channels);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ReplayReport {
     pub ticks: usize,
     pub mismatches: Vec<TickHashes>,
     pub details: Vec<TickReplayDetail>,
     pub deaths: Deaths,
-    /// The bot saw plains there.
-    pub without_terrain: Vec<RoomName>,
+    pub missing: Missing,
 }
 
 impl ReplayReport {
@@ -128,8 +143,7 @@ pub struct DiffReport {
     pub first_diff_tick: Option<u32>,
     pub diffs: Vec<TickDiff>,
     pub deaths: Deaths,
-    /// The bots saw plains there.
-    pub without_terrain: Vec<RoomName>,
+    pub missing: Missing,
 }
 
 #[derive(Debug, Clone)]
@@ -163,7 +177,7 @@ struct ReplayHost {
     host_exts: BTreeMap<(i32, Vec<u8>), Vec<u8>>,
     terrains: BTreeMap<RoomName, Terrain>,
     terrain_dir: Option<PathBuf>,
-    without_terrain: BTreeSet<RoomName>,
+    missing: Missing,
     keyframe_flags: KeyframeFlags,
     last_written_mem: Vec<u8>,
     /// What the guest holds of Memory and at which revision: it asks again only for a new one.
@@ -184,7 +198,7 @@ impl ReplayHost {
             host_exts: BTreeMap::new(),
             terrains: BTreeMap::new(),
             terrain_dir,
-            without_terrain: BTreeSet::new(),
+            missing: Missing::default(),
             keyframe_flags: KeyframeFlags::default(),
             last_written_mem: Vec::new(),
             read_mem: None,
@@ -261,7 +275,7 @@ impl ReplayHost {
 struct WasmRunner {
     pre: InstancePre<ReplayHost>,
     terrain_dir: Option<PathBuf>,
-    without_terrain: BTreeSet<RoomName>,
+    missing: Missing,
     store: WasmStore<ReplayHost>,
     mem: Memory,
     alloc: TypedFunc<i32, i32>,
@@ -300,15 +314,23 @@ impl WasmRunner {
         let tick_fn = instance
             .get_typed_func(&mut store, EXPORT_TICK)
             .map_err(|e| BlackboxError::Msg(format!("missing {EXPORT_TICK}: {e}")))?;
-        let without_terrain = BTreeSet::new();
-        Ok(Self { pre, terrain_dir, without_terrain, store, mem, alloc, tick_fn, panicked: false })
+        Ok(Self {
+            pre,
+            terrain_dir,
+            missing: Missing::default(),
+            store,
+            mem,
+            alloc,
+            tick_fn,
+            panicked: false,
+        })
     }
 
     fn step_tick(&mut self, pkt: &RecordPacket) -> Result<TickRun, BlackboxError> {
         if pkt.is_cold_start() || self.panicked {
-            let without_terrain = std::mem::take(&mut self.without_terrain);
+            let missing = std::mem::take(&mut self.missing);
             *self = Self::start(self.pre.clone(), self.terrain_dir.clone())?;
-            self.without_terrain = without_terrain;
+            self.missing = missing;
         }
         self.store.data_mut().reset_tick(pkt)?;
         let ptr = self
@@ -343,7 +365,7 @@ impl WasmRunner {
         {
             host.last_written_mem = m.clone();
         }
-        self.without_terrain.append(&mut host.without_terrain);
+        self.missing.append(&mut host.missing);
         Ok(TickRun {
             hashes: TickHashes {
                 tick: pkt.tick,
@@ -396,7 +418,7 @@ pub fn replay_parquet(
             report.deaths.record(pkt.tick);
         }
     }
-    report.without_terrain = runner.without_terrain.into_iter().collect();
+    report.missing = runner.missing;
     Ok(report)
 }
 
@@ -447,7 +469,7 @@ pub fn diff_parquet(
         first_diff_tick: None,
         diffs: Vec::new(),
         deaths: Deaths::default(),
-        without_terrain: Vec::new(),
+        missing: Missing::default(),
     };
 
     for row in &rows {
@@ -478,8 +500,8 @@ pub fn diff_parquet(
             report.deaths.record(pkt.tick);
         }
     }
-    base.without_terrain.append(&mut head.without_terrain);
-    report.without_terrain = base.without_terrain.into_iter().collect();
+    base.missing.append(&mut head.missing);
+    report.missing = base.missing;
     Ok(report)
 }
 
@@ -619,7 +641,7 @@ fn host_has_terminal_conn(
 fn host_get_terrain(mut caller: Caller<'_, ReplayHost>, wx: i32, wy: i32, out_ptr: i32) -> i32 {
     let room = RoomName { wx: wx as i16, wy: wy as i16 };
     let Some(bytes) = caller.data_mut().load_terrain(room).map(|t| *t.as_bytes()) else {
-        caller.data_mut().without_terrain.insert(room);
+        caller.data_mut().missing.terrain.insert(room);
         return 0;
     };
     let Some(mem) = caller.get_export(EXPORT_MEMORY).and_then(wasmtime::Extern::into_memory) else {
@@ -637,7 +659,10 @@ fn host_fetch_channel(
     let Some(ch) = ChannelId::from_i32(ch_id) else {
         return 0;
     };
-    let bytes = caller.data().channels.get(&ch).cloned().unwrap_or_default();
+    let bytes = caller.data().channels.get(&ch).cloned().unwrap_or_else(|| {
+        caller.data_mut().missing.channels.insert(ch);
+        Vec::new()
+    });
     if bytes.len() > out_cap.max(0) as usize {
         return -(bytes.len() as i32);
     }

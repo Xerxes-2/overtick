@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use overtick_sdk::{
-    BlackboxConfig, BodyPartType, CreepView, ErrorCode, ObjId, ResourceType, RoomView, ScreepsBot,
-    StructureData, TickOut, WorldView,
+    BlackboxConfig, BodyPartType, CreepView, ErrorCode, ObjId, ResourceType, RoomName, RoomView,
+    ScreepsBot, StructureData, TickOut, WorldView,
 };
 
 #[derive(Debug, Default)]
@@ -76,12 +76,11 @@ impl ScreepsBot for ColonyBot {
         if self.ticks_run == 0 {
             let saved = world.raw_memory();
             self.recording = saved == b"record";
-            if saved.len() == 4 {
-                self.ticks_run = u32::from_le_bytes([saved[0], saved[1], saved[2], saved[3]]);
-            }
+            let saved = std::str::from_utf8(saved).ok();
+            self.ticks_run = saved.and_then(|text| text.parse().ok()).unwrap_or(0);
         }
         self.ticks_run += 1;
-        let _ = out.set_raw_memory(&self.ticks_run.to_le_bytes());
+        let _ = out.set_raw_memory(self.ticks_run.to_string().as_bytes());
 
         let Some(home) = world.rooms().next() else {
             return;
@@ -102,6 +101,13 @@ impl ScreepsBot for ColonyBot {
                 self.ticks_run,
                 world.flags().len()
             );
+        }
+
+        if home.my_creeps().any(|c| c.name() == "painter") {
+            let drawing = "x".repeat(450 * 1024);
+            for x in 0..40 {
+                out.add_room_visual(RoomName::from_coords(x, 0), &drawing);
+            }
         }
 
         if self.ticks_run == 1 {

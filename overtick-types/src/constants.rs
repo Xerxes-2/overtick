@@ -216,6 +216,7 @@ pub const PORTAL_MAX_TIMEOUT: u64 = 1_900_800_000;
 pub const MARKET_FEE: f64 = 0.05;
 pub const MARKET_MAX_ORDERS: usize = 300;
 pub const MARKET_MAX_DEALS_PER_TICK: usize = 10;
+/// For each kind of order edit, and of account call on power creeps.
 pub const MARKET_MAX_MODS_PER_TICK: usize = 50;
 pub const MARKET_ORDER_LIFE_TIME: u64 = 2_592_000_000;
 /// Deterministic tick equivalent of official 30-day `MARKET_ORDER_LIFE_TIME` (at ~3s/tick).
@@ -406,7 +407,6 @@ impl BodyPartType {
     Serialize,
     Deserialize,
     Display,
-    EnumString,
     IntoStaticStr,
     EnumDiscriminants,
 )]
@@ -636,6 +636,32 @@ pub enum ResourceType {
     /// Escape hatch for Season / RuleMod custom resources.
     #[strum(to_string = "custom_{0}")]
     Custom(u16),
+}
+
+/// By hand, as the derive cannot read the number of a `Custom`.
+impl std::str::FromStr for ResourceType {
+    type Err = strum::ParseError;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let custom = || {
+            let id = name.strip_prefix("custom_")?.parse().ok()?;
+            Some(Self::Custom(id)).filter(|r| r.to_string() == name)
+        };
+        let mut known = RESOURCES_ALL.iter().chain(&ACCOUNT_RESOURCES);
+        known
+            .find(|r| r.screeps_name() == Some(name))
+            .copied()
+            .or_else(custom)
+            .ok_or(strum::ParseError::VariantNotFound)
+    }
+}
+
+impl TryFrom<&str> for ResourceType {
+    type Error = strum::ParseError;
+
+    fn try_from(name: &str) -> Result<Self, Self::Error> {
+        name.parse()
+    }
 }
 
 /// Official `@screeps/common` `RESOURCES_ALL` order.
@@ -1190,6 +1216,9 @@ mod tests {
         assert_eq!(ResourceType::Custom(7).index(), 88);
         assert_eq!(ResourceType::Custom(7).to_wire(), (255, 7));
         assert_eq!(ResourceType::Custom(7).to_string(), "custom_7");
+        assert_eq!("custom_7".parse(), Ok(ResourceType::Custom(7)));
+        assert!("custom_007".parse::<ResourceType>().is_err());
+        assert!("custom_70000".parse::<ResourceType>().is_err());
         for &s in StructureType::ALL {
             assert_eq!(s.to_string().parse::<StructureType>(), Ok(s));
         }

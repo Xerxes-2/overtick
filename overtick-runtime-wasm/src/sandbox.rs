@@ -23,7 +23,8 @@ use overtick_wire::{
     ABI_MODULE, CHANNEL_COUNT, ChannelId, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_TICK,
     FLUSH_ERR_DECODE, FLUSH_ERR_REFUSAL_CAP, FN_CPU_USED, FN_FETCH_CHANNEL, FN_FLUSH_BATCH,
     FN_GET_TERRAIN, FN_HAS_TERMINAL_CONN, FN_HOST_EXT, FN_LOG, HOST_EXT_KEYFRAME_FLAG,
-    HOST_EXT_RECORD_EMIT, HOST_EXT_ROOM_STATUS, TICK_OK, TickBatch, TickHeader, WireError,
+    HOST_EXT_RECORD_EMIT, HOST_EXT_ROOM_STATUS, MAX_FLUSH_BATCH_BYTES, TICK_OK, TickBatch,
+    TickHeader, WireError,
     codec::{Reader, Writer},
     frame::{
         encode_custom_resources, encode_flags, encode_market_history, encode_market_orders,
@@ -608,8 +609,6 @@ fn host_fetch_channel(
     written
 }
 
-const MAX_FLUSH_BATCH_BYTES: usize = 8 * 1024 * 1024;
-
 fn host_flush_batch(
     mut caller: Caller<'_, HostState>,
     in_ptr: i32,
@@ -618,10 +617,13 @@ fn host_flush_batch(
     out_cap: i32,
 ) -> i32 {
     let max_batch = caller.data().config.max_memory_bytes.min(MAX_FLUSH_BATCH_BYTES);
-    let Some(bytes) = read_guest_bytes(&mut caller, in_ptr, in_len, max_batch) else {
-        return FLUSH_ERR_DECODE;
-    };
-    let Ok(batch) = decode_tick_batch(&bytes) else {
+    let bytes = read_guest_bytes(&mut caller, in_ptr, in_len, max_batch);
+    let Some(batch) = bytes.and_then(|bytes| decode_tick_batch(&bytes).ok()) else {
+        let host = caller.data_mut();
+        if let Some(active) = host.active.as_mut() {
+            let msg = format!("lost a flush of {in_len} bytes: malformed, or over {max_batch}");
+            push_log(active, host.config, msg);
+        }
         return FLUSH_ERR_DECODE;
     };
     let cap = usize::try_from(out_cap).unwrap_or(0);
@@ -756,19 +758,21 @@ fn validate_and_record_global_intent(
     let user = active.snapshot.user;
     active.global_ctx.record(user, &intent);
     active.accepted_count += 1;
-    active.intent_cpu.charge_push();
-    active.global_accepted.push((user, intent));
+    if active.intent_cpu.charge_global(&intent) {
+        active.global_accepted.push((user, intent));
+    }
     Ok(())
 }
 
 fn validate_and_record_intent(
     state: &mut HostState,
     room_name: RoomName,
-    intent: Intent,
+    mut intent: Intent,
 ) -> Result<(), ErrorCode> {
     let active = state.active.as_mut().ok_or(ErrorCode::Busy)?;
     let user = active.snapshot.user;
     if let Some(room) = active.snapshot.rooms.get(&room_name) {
+        intent = active.validation_ctx.named_spawn_site(room, user, &intent).unwrap_or(intent);
         validate_visible_intent(
             room,
             &active.snapshot.rooms,

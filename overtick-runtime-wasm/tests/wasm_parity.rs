@@ -608,3 +608,17 @@ fn push_sleb(out: &mut Vec<u8>, mut v: i32) {
         }
     }
 }
+
+#[test]
+fn the_visuals_of_many_rooms_do_not_cost_a_bot_its_other_output() {
+    let module = WasmEngine::new().unwrap().compile(build_colony_bot_wasm()).unwrap();
+    let (mut world, home, _hidden, user) = make_test_world();
+    let at = Pos::new(10, 10).unwrap();
+    let painter = Creep::new(ObjId::from_u64(900), "painter", user, at, &[BodyPartType::Move]);
+    world.rooms.get_mut(&home).unwrap().creeps.push(painter);
+    let mut bot = module.instantiate(SandboxConfig::default()).unwrap();
+    let output = bot.run_snapshot(&WorldSnapshot::for_user(&world, user)).unwrap().output;
+    let drawn: Vec<_> = output.visuals.values().map(String::len).collect();
+    assert_eq!(drawn, [450 * 1024; 40]);
+    assert_eq!(output.raw_memory.as_deref(), Some(&b"1"[..]));
+}

@@ -30,6 +30,7 @@ use crate::{
 const KEYFRAME_TRIGGER_COOLDOWN: Duration = Duration::from_secs(300);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ROOM_RESUB_AFTER: Duration = Duration::from_secs(20);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 const RETRY_PAUSE: Duration = Duration::from_secs(60);
 /// The official limits count by the hour, so a longer wait comes from a wrong clock.
 const MAX_WINDOW_SECS: u64 = 3600;
@@ -447,6 +448,16 @@ async fn fetch_terrain(
     cfg: &CollectorConfig,
     room: &str,
 ) -> Result<Answer, BlackboxError> {
+    compio::time::timeout(REQUEST_TIMEOUT, ask_terrain(client, cfg, room))
+        .await
+        .map_err(|_| BlackboxError::Msg(format!("terrain of {room}: no answer")))?
+}
+
+async fn ask_terrain(
+    client: &Client,
+    cfg: &CollectorConfig,
+    room: &str,
+) -> Result<Answer, BlackboxError> {
     let base = cfg.api_url.trim_end_matches('/');
     let url = format!("{base}/api/game/room-terrain?room={room}&encoded=1&shard={}", cfg.shard);
     let resp = client.get(&url)?.header("X-Token", &cfg.token)?.send().await?;
@@ -491,7 +502,8 @@ async fn maybe_trigger_keyframe(
         && let Ok(req) = req.header("X-Token", &cfg.token)
         && let Ok(req) = req.json(&body)
     {
-        let _ = req.send().await;
+        // No message is read until this ends.
+        let _ = compio::time::timeout(REQUEST_TIMEOUT, req.send()).await;
     }
 }
 
@@ -583,16 +595,35 @@ mod tests {
         url
     }
 
-    #[compio::test]
-    async fn terrain_is_fetched_once_paced_and_after_a_refusal_waits() {
-        let asked = Asked::default();
-        let cfg = CollectorConfig {
-            api_url: serve_terrain(asked.clone()).await,
+    fn config(api_url: String) -> CollectorConfig {
+        CollectorConfig {
+            api_url,
             shard: "shard0".into(),
             sink_room: "E1N1".into(),
             token: "t".into(),
-            trigger_keyframe_on_connect: false,
+            trigger_keyframe_on_connect: true,
+        }
+    }
+
+    #[compio::test]
+    async fn a_server_that_never_answers_is_given_up_on() {
+        let silent = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = config(format!("http://{}", silent.local_addr().unwrap()));
+        let client = Client::new().unwrap();
+        let mut session =
+            SessionState { last_trigger: None, needs_keyframe: true, terrains: Rc::default() };
+        let asks = async {
+            maybe_trigger_keyframe(&client, &cfg, &mut session).await;
+            assert!(fetch_terrain(&client, &cfg, "E1N1").await.is_err());
         };
+        compio::time::timeout(Duration::from_secs(20), asks).await.unwrap();
+        assert!(session.last_trigger.is_some());
+    }
+
+    #[compio::test]
+    async fn terrain_is_fetched_once_paced_and_after_a_refusal_waits() {
+        let asked = Asked::default();
+        let cfg = config(serve_terrain(asked.clone()).await);
         let dir = std::env::temp_dir().join(format!("otbb-terrain-{}", now_ms()));
         let (shard, client) = (cfg.shard.clone(), Client::new().unwrap());
         let limits = StoreConfig { dir, shard, flush_ticks: 9, max_days: 0, max_bytes: 0 };

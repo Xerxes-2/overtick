@@ -232,3 +232,65 @@ fn a_goal_near_a_border_opens_its_own_room_first() {
         assert_eq!(field.cost(from), Some(found.cost), "goal at {at}");
     }
 }
+
+#[test]
+fn few_rooms_go_to_the_nearest_a_goal_can_be_reached_in() {
+    let room = RoomName::from_coords;
+    let mut walled = Terrain::plain();
+    for i in (0..6).chain(44..50) {
+        for (x, y) in [(i, 0), (i, 49), (0, i), (49, i)] {
+            walled.set(Pos::new(x, y).unwrap(), TileTerrain::Wall);
+        }
+    }
+    // The way out to the west is nearer the goal than that to the north.
+    for x in 6..30 {
+        walled.set(Pos::new(x, 0).unwrap(), TileTerrain::Wall);
+    }
+    let walled = &walled;
+    let terrains: BTreeMap<_, _> =
+        (-1..=1).flat_map(|x| (-1..=1).map(move |y| (room(x, y), walled.clone()))).collect();
+    let at = |r, x, y| WorldPos::new(r, Pos::new(x, y).unwrap());
+    let cost = |goal, range, max_rooms, from| {
+        let (goals, opts) =
+            ([Goal { pos: goal, range }], SearchOpts { max_rooms, ..SearchOpts::default() });
+        let found = search(from, &goals, &opts, &terrains, |_| RoomDecision::Default);
+        let field = DistanceField::new(&goals, &opts, &terrains, |_| RoomDecision::Default);
+        assert_eq!(field.cost(from).is_some(), field.path(from).is_some());
+        (found.incomplete, field.cost(from), found.cost)
+    };
+    // Of the rooms to the north-west, the range reaches only walls.
+    let (incomplete, field, found) = cost(at(room(0, 0), 2, 2), 3, 2, at(room(-1, 0), 40, 20));
+    assert_eq!((incomplete, field), (false, Some(found)));
+    // The north room is 3 tiles away, the one north-west of it 11.
+    let (incomplete, field, found) = cost(at(room(0, 0), 10, 2), 12, 2, at(room(0, -1), 30, 25));
+    assert_eq!((incomplete, field), (false, Some(found)));
+    // An origin in range needs no way, nor its room.
+    assert_eq!(cost(at(room(0, 0), 1, 20), 3, 1, at(room(-1, 0), 49, 20)), (false, Some(0), 0));
+    assert_eq!(cost(at(room(0, 0), 1, 20), 1, 1, at(room(-1, 0), 48, 20)).1, None);
+}
+
+#[test]
+fn a_room_the_flood_only_finds_walls_in_takes_no_place() {
+    let room = RoomName::from_coords;
+    let terrains: BTreeMap<_, _> =
+        (-1..=1).flat_map(|x| (-1..=1).map(move |y| (room(x, y), Terrain::plain()))).collect();
+    let mut walls = CostMatrix::new();
+    for i in 0..2500 {
+        walls.set(Pos::from_index(i).unwrap(), 255);
+    }
+    let decide = |r| {
+        if r == room(-1, 0) {
+            RoomDecision::Matrix(Cow::Borrowed(&walls))
+        } else {
+            RoomDecision::Default
+        }
+    };
+    let goals = [Goal { pos: WorldPos::new(room(0, 0), Pos::new(5, 12).unwrap()), range: 1 }];
+    let opts = SearchOpts { max_rooms: 3, ..SearchOpts::default() };
+    let field = DistanceField::new(&goals, &opts, &terrains, decide);
+    for (r, x, y) in [(room(0, -1), 10, 40), (room(-1, 0), 49, 12)] {
+        let from = WorldPos::new(r, Pos::new(x, y).unwrap());
+        let found = search(from, &goals, &opts, &terrains, decide);
+        assert_eq!((found.incomplete, field.cost(from)), (false, Some(found.cost)), "{from:?}");
+    }
+}

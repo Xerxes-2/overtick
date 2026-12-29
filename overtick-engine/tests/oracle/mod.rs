@@ -2189,7 +2189,7 @@ fn flag_states(docs: &[Value]) -> Vec<String> {
     out
 }
 
-fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
+pub(crate) fn run_world_oracle(world: &World, ticks: &[WorldTick]) -> Value {
     let mut users = Map::new();
     for (&uid, u) in &world.users {
         users.insert(

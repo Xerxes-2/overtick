@@ -119,6 +119,22 @@ function utf8Decode(bytes, start, len) {
   return out;
 }
 
+function isUtf8(bytes) {
+  const n = bytes.length;
+  for (let i = 0; i < n; ) {
+    const c = bytes[i++];
+    if (c < 0x80) continue;
+    const more = c < 0xc2 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : c < 0xf5 ? 3 : 0;
+    if (more === 0 || i + more > n) return false;
+    const next = bytes[i];
+    // Overlong forms, surrogates and what lies past U+10FFFF.
+    if ((c === 0xe0 && next < 0xa0) || (c === 0xed && next > 0x9f)) return false;
+    if ((c === 0xf0 && next < 0x90) || (c === 0xf4 && next > 0x8f)) return false;
+    for (const end = i + more; i < end; i++) if ((bytes[i] & 0xc0) !== 0x80) return false;
+  }
+  return true;
+}
+
 function utf8EncodeInto(str, dst, pos) {
   const len = str.length;
   if (len >= 32 && TEXT_ENCODER !== null) {
@@ -548,6 +564,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
   const idToUser = new Map([[2, "Invader"], [3, "Source Keeper"]]);
   let nextUserId = 4;
   let usernamesRev = 1;
+  let readsTransactions = false;
 
   function internUser(name) {
     if (!name) return 0;
@@ -1658,7 +1675,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         ? globalThis.CONTROLLER_STRUCTURES
         : null;
     ctrlCtx.extCap =
-      ctrlLevel > 0 && globalThis.EXTENSION_ENERGY_CAPACITY
+      ctrl && globalThis.EXTENSION_ENERGY_CAPACITY
         ? (globalThis.EXTENSION_ENERGY_CAPACITY[ctrlLevel] | 0)
         : -1;
     ctrlCtx.energyState = -1;
@@ -1881,7 +1898,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         if (!id) cacheable = false;
         const [w0, w1, w2] = parseHexId(id);
         const p = m.pos;
-        gMin[i] = { id, w0, w1, w2, x: p.x, y: p.y, mineralType: m.mineralType, density: -1, prevAmt: 0 };
+        gMin[i] = { id, w0, w1, w2, x: p.x, y: p.y, mineralType: m.mineralType, density: -1, prevAmt: 0, seenTick: 0 };
       }
       geom = { sources: gSrc, minerals: gMin };
       if (cacheable) roomGeomCache.set(rname, geom);
@@ -1919,7 +1936,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
       const amt = m.mineralAmount | 0;
       w.u32(amt);
       if (amt > 0) {
-        if (g.density < 0 || g.prevAmt === 0) g.density = m.density | 0;
+        if (g.density < 0 || g.prevAmt === 0 || g.seenTick !== now - 1) g.density = m.density | 0;
         w.u8(g.density);
         w.u8(0); // ticksToRegeneration is null while mineralAmount > 0
       } else {
@@ -1929,6 +1946,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.optU32(regen != null ? now + regen : undefined);
       }
       g.prevAmt = amt;
+      g.seenTick = now;
     }
 
     // Deposits (only exist in controllerless highway rooms)
@@ -2252,6 +2270,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         chanWriter.u128Zero();
       }
     } else if (chId === 4) {
+      readsTransactions = true;
       const inc = (Game.market && Array.isArray(Game.market.incomingTransactions) ? Game.market.incomingTransactions : []);
       const out = (Game.market && Array.isArray(Game.market.outgoingTransactions) ? Game.market.outgoingTransactions : []);
       const seen = new Set();
@@ -2798,8 +2817,12 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         }
         const rawMem = rd.opt(() => rd.bytes());
         if (rawMem !== undefined) {
-          RawMemory.set(utf8Decode(rawMem, 0, rawMem.length));
-          relinkMemory();
+          if (isUtf8(rawMem)) {
+            RawMemory.set(utf8Decode(rawMem, 0, rawMem.length));
+            relinkMemory();
+          } else {
+            console.log("Memory not saved: set_raw_memory was given bytes that are not UTF-8");
+          }
         }
 
         const nSegs = rd.u32();
@@ -3083,6 +3106,15 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
     // Visible rooms
     writer.u32(roomNames.length);
     for (let i = 0; i < roomNames.length; i++) packRoom(writer, Game.rooms[roomNames[i]], now, myCreepsByRoom);
+    // Once the bot reads trades, `encodeChannel` would name a new partner after this revision is out.
+    if (readsTransactions && Game.market) {
+      for (const list of [Game.market.incomingTransactions, Game.market.outgoingTransactions]) {
+        for (const { sender, recipient } of list || []) {
+          internUser(sender && sender.username);
+          internUser(recipient && recipient.username);
+        }
+      }
+    }
     writer.dv.setUint32(usernamesRevPos, usernamesRev >>> 0, true);
     writer.dv.setUint32(usernamesRevPos + 4, Math.floor(usernamesRev / 4294967296) >>> 0, true);
     // The name table only grows, so its length is a revision that moves with every new name.

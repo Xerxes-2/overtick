@@ -48,6 +48,11 @@ fn colony_wasm_bytes() -> &'static [u8] {
     })
 }
 
+/// What colony-bot saves.
+fn ticks_in_memory(state: &ServerState, user: UserId) -> u32 {
+    String::from_utf8(state.raw_memory(user)).unwrap().parse().unwrap()
+}
+
 fn turn(state: &ServerState, user: UserId) -> CodeTurn {
     state.queue_code_change(user).unwrap()
 }
@@ -362,8 +367,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     assert!(state.recent_logs(bob_uid).iter().any(|l| l.contains("count=1")));
 
     // 7b. Hot-reload BOTH alice (.wasm) and bob (JS v2) -> RawMemory must survive Global Reset!
-    let alice_ticks_before_reload =
-        u32::from_le_bytes(state.raw_memory(alice).try_into().expect("4-byte wasm RawMemory"));
+    let alice_ticks_before_reload = ticks_in_memory(&state, alice);
     let (st, _) = http_call(
         app.clone(),
         Request::builder()
@@ -397,8 +401,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     assert_eq!(st, StatusCode::OK);
 
     state.step_once();
-    let alice_ticks_after_reload =
-        u32::from_le_bytes(state.raw_memory(alice).try_into().expect("4-byte wasm RawMemory"));
+    let alice_ticks_after_reload = ticks_in_memory(&state, alice);
     assert_eq!(alice_ticks_after_reload, alice_ticks_before_reload + 1);
     assert!(
         state.recent_logs(bob_uid).iter().any(|l| l.contains("bob-v2") && l.contains("count=2"))
@@ -421,8 +424,7 @@ async fn http_api_wasm_upload_on_demand_diffs_and_redb_recovery() {
     let t_before = recovered.time();
     recovered.step_once();
     assert_eq!(recovered.time(), t_before + 1);
-    let alice_ticks_after_restart =
-        u32::from_le_bytes(recovered.raw_memory(alice).try_into().expect("4-byte wasm RawMemory"));
+    let alice_ticks_after_restart = ticks_in_memory(&recovered, alice);
     assert_eq!(alice_ticks_after_restart, alice_ticks_after_reload + 1);
     assert!(
         recovered

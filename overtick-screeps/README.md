@@ -23,7 +23,8 @@ overtick-screeps = { git = "https://github.com/Xerxes-2/overtick" }
 ```
 
 Swap the import; `search`, `search_many`, `SearchOptions`, `SearchGoal` and
-`SearchResults` keep their signatures.
+`SearchResults` keep their signatures, but for two: `SearchGoal::pos` returns a
+`Position`, and there is no `SearchResults::opaque_path`.
 
 ```rust
 // use screeps::pathfinder::{self, MultiRoomCostResult, SearchOptions};
@@ -37,7 +38,7 @@ let opts = SearchOptions::new(|room| match matrices.get(&room) {
 let res = pathfinder::search(from, to, 1, Some(opts));
 ```
 
-The one change is what a room callback returns: `MultiRoomCostResult<'a>` holds
+The other change is what a room callback returns: `MultiRoomCostResult<'a>` holds
 overtick's `CostMatrix`, borrowed or owned. `.into()` makes one from:
 
 | From | Cost |
@@ -81,7 +82,8 @@ let path = field.path(creep.pos()); // Option<Vec<Position>>, as a search's path
 ```
 
 It takes a search's options, but `flee`, `max_ops` and `heuristic_weight` do not
-apply, and `max_rooms` defaults to all 64 a search may open, nearest first. It
+apply, `max_cost` holds for the last step too, and `max_rooms` defaults to all
+64 a search may open, nearest first. It
 moves as the official search does (border tiles included) and its cost is the
 cheapest such a path can have: equal to the search's on most origins, and
 cheaper where the search's jump points settle for a costlier path or miss a way

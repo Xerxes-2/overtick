@@ -202,11 +202,15 @@ impl WriteBackend for NativeWriteBackend<'_, '_> {
     }
 
     fn try_submit(&mut self, room: RoomName, intent: Intent) -> Result<(), ErrorCode> {
-        self.sink.submit(room, intent)
+        self.sink.submit(room, intent)?;
+        self.pushed_count += 1;
+        Ok(())
     }
 
     fn try_submit_global(&mut self, intent: GlobalIntent) -> Result<(), ErrorCode> {
-        self.sink.submit_global(intent)
+        self.sink.submit_global(intent)?;
+        self.pushed_count += 1;
+        Ok(())
     }
 
     fn flush(&mut self) -> Vec<IntentRefusal> {
@@ -278,5 +282,43 @@ impl<B: ScreepsBot> Bot for NativeBotAdapter<B> {
             let mut out = TickOut::new(&mut write_be);
             self.bot.tick(&world, &mut out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use overtick_engine::{UnlimitedMeter, World};
+    use overtick_types::{Color, OrderType, Pos, ResourceType};
+
+    use super::*;
+
+    #[test]
+    fn a_refusal_names_its_intent_after_a_checked_one() {
+        let user = UserId(1);
+        let mut world = World::new(1);
+        world.register_user(user, "alice");
+        let home: RoomName = "W1N1".parse().unwrap();
+        let at = Pos::new(10, 10).unwrap();
+        let mut room = overtick_types::RoomState::empty(home, Terrain::plain());
+        let body = [overtick_types::BodyPartType::Move];
+        room.creeps.push(overtick_types::Creep::new(ObjId::from_u64(5), "eye", user, at, &body));
+        world.insert_room(room);
+        let snapshot = WorldSnapshot::for_user(&world, user);
+        let mut meter = UnlimitedMeter::default();
+        let mut sink = IntentSink::new(&snapshot, &mut meter);
+        let mut backend = NativeWriteBackend::new(&mut sink);
+        let mut out = TickOut::new(&mut backend);
+
+        let flag = |out: &mut TickOut<'_>, room: &str| {
+            out.create_flag(room.parse().unwrap(), at, "here", Color::Red, Color::Red)
+        };
+        assert_eq!(flag(&mut out, "W5N5"), Err(ErrorCode::NotFound));
+        assert_eq!(flag(&mut out, "W1N1"), Ok(()));
+        out.push_global(GlobalIntent::Flag(overtick_types::FlagAction::Remove {
+            name: "none".into(),
+        }));
+        assert_eq!(out.flush(), [IntentRefusal { index: 1, code: ErrorCode::NotFound }]);
+        let order = out.market().create_order(OrderType::Buy, ResourceType::Energy, 1, 0, home);
+        assert_eq!(order, Err(ErrorCode::InvalidArgs));
     }
 }

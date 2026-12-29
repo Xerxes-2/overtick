@@ -350,7 +350,8 @@ where
 }
 
 /// The cost from every tile it reaches to the nearest of `goals`, under the options a search
-/// takes (save `flee`, `max_ops` and `heuristic_weight`): one flood answers what
+/// takes (save `flee`, `max_ops` and `heuristic_weight`; a search's last step may go over
+/// `max_cost`, here none does): one flood answers what
 /// [`search_many`] would from any origin, as cheaply or cheaper. Rooms without terrain stay
 /// closed, as do those past `max_rooms` (as many as a search may open when unset), nearest first.
 #[derive(Debug)]
@@ -378,7 +379,9 @@ impl DistanceField {
     {
         // A flood opens rooms on every side, so the search's default of 16 runs out early.
         let (opts, decide) = resolve(options, |o| {
-            o.max_rooms.get_or_insert(f64::from(u8::MAX));
+            if o.max_rooms.is_none_or(|n| n == 0.0) {
+                o.max_rooms = Some(f64::from(u8::MAX));
+            }
         });
         Self(overtick_pathfinder::DistanceField::new(&self::goals(goals), &opts, terrain, decide))
     }

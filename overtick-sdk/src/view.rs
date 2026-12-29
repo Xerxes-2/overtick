@@ -331,6 +331,7 @@ impl<'a> WorldView<'a> {
         self.backend.username(user)
     }
 
+    /// As of the start of the tick. After a `set_raw_memory` and `flush` it may be the new one.
     #[must_use]
     pub fn raw_memory(&self) -> &[u8] {
         self.backend.raw_memory()
