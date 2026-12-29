@@ -34,8 +34,8 @@ use overtick_runtime_v8::{
 };
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
-    BotOutput, GlobalIntent, Intent, ObjId, Pos, ResourceType, RoomName, RoomStatusKind, Store,
-    Structure, StructureData, StructureType, TileTerrain, UserId, UserState,
+    BotOutput, CreepAction, GlobalIntent, Intent, ObjId, Pos, ResourceType, RoomName,
+    RoomStatusKind, Store, Structure, StructureData, StructureType, TileTerrain, UserId, UserState,
     constants::{
         CPU_BUCKET_SIZE, FLAGS_LIMIT, NEWBIE_INVADER_GOAL, PLACE_SPAWN_RUIN_DECAY,
         RAW_MEMORY_MAX_BYTES, RESPAWN_RUIN_DECAY, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY,
@@ -2301,6 +2301,7 @@ impl ServerState {
             room_intents,
             global_intents,
         );
+        date_new_signs(&mut world, room_intents, old_time);
         if let Some(before) = before_sigs {
             let after = untouched_room_sigs(&world, &touched);
             touched.extend(
@@ -3537,6 +3538,26 @@ fn wasm_result_to_outcome(res: overtick_runtime_wasm::WasmTickResult) -> BotRunO
     }
 }
 
+/// The engine reads no clock, so to it a sign is of 1970.
+fn date_new_signs(
+    world: &mut World,
+    intents: &BTreeMap<RoomName, Vec<(UserId, Intent)>>,
+    time: u32,
+) {
+    let signs = |(_, intent): &(UserId, Intent)| {
+        matches!(intent, Intent::Creep { action: CreepAction::SignController { .. }, .. })
+    };
+    for (name, _) in intents.iter().filter(|(_, list)| list.iter().any(signs)) {
+        for structure in world.rooms.get_mut(name).into_iter().flat_map(|r| &mut r.structures) {
+            if let StructureData::Controller { sign: Some(sign), .. } = &mut structure.data
+                && sign.time == time
+            {
+                sign.datetime_ms = now_epoch_ms();
+            }
+        }
+    }
+}
+
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3767,6 +3788,64 @@ mod tests {
             world.insert_room(state);
         }
         (world, rooms)
+    }
+
+    #[test]
+    fn a_new_sign_gets_the_date_of_today_and_an_old_one_keeps_its_own() {
+        let (mut world, rooms) = world_of_two_rooms();
+        let target = ObjId::from_u64(5000);
+        for (name, sign_time) in rooms.into_iter().zip([None, Some(0)]) {
+            let sign = sign_time.map(|time| overtick_types::ControllerSign {
+                user: UserId(10),
+                text: "old".into(),
+                time,
+                datetime_ms: 7,
+            });
+            let data = StructureData::Controller {
+                level: 0,
+                progress: 0,
+                downgrade_time: None,
+                safe_mode: None,
+                safe_mode_available: 0,
+                safe_mode_cooldown: None,
+                upgrade_blocked: None,
+                reservation: None,
+                sign,
+            };
+            let pos = Pos::new(4, 6).unwrap();
+            let controller = Structure {
+                id: target,
+                pos,
+                owner: None,
+                hits: 0,
+                hits_max: 0,
+                store: Store::default(),
+                off: false,
+                data,
+            };
+            world.rooms.get_mut(&name).unwrap().structures.push(controller);
+        }
+        let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+        // The creep in the second room is too far away.
+        for (name, creep) in rooms.into_iter().zip([1, 1040]) {
+            let sign = Intent::Creep {
+                actor: ObjId::from_u64(creep),
+                action: CreepAction::SignController { target, text: "new".into() },
+            };
+            state.inner.pending_ui_intents.lock().unwrap().insert(name, vec![(UserId(10), sign)]);
+        }
+        let before = now_epoch_ms();
+        state.step_once();
+        let dates = rooms.map(|name| {
+            state
+                .with_world(|w| match &w.rooms[&name].structures[0].data {
+                    StructureData::Controller { sign: Some(sign), .. } => Some(sign.datetime_ms),
+                    _ => None,
+                })
+                .flatten()
+        });
+        assert!((before..=now_epoch_ms()).contains(&dates[0].unwrap()), "{dates:?}");
+        assert_eq!(dates[1], Some(7));
     }
 
     #[test]

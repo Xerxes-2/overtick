@@ -2,6 +2,13 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- Controller signs show the date they were made, not one in 1970. Older ones keep theirs until the
+  controller is signed again.
+
 ## 0.2.14 — 2026-12-30
 
 **Servers**
