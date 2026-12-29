@@ -2,14 +2,14 @@
 
 What a bot or a server owner has to change, newest first.
 
-## 0.2.11 — Unreleased
+## 0.2.11 — 2026-12-29
 
 **Servers**
 
 - On Linux and macOS, `overtick serve` runs each JavaScript bot in a process of its own, which gets
   no environment variables. A bot that crashes V8 loses a tick, its `global` and 500 CPU; it used to
   stop the server. On Linux such a process can open no file, connection or program. It needs `/proc`
-  and seccomp: where a container forbids them, JavaScript uploads are refused with an error.
+  and seccomp: where a container forbids them, no JavaScript bot starts, and uploads are refused.
 - Such a process takes about 120 MB for a mid-size bot, on top of the server.
 - The limits of time and memory stop loops such as `for (;;) list.push(new Array(1000).fill(1.5))`.
   V8 ignored them there, so that one bot could take all memory of the machine.
