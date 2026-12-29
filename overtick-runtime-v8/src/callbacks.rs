@@ -94,7 +94,7 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, host, "set_intershard_memory", cb_set_intershard_memory);
     bind_fn(scope, host, "get_segments", cb_get_segments);
     bind_fn(scope, host, "set_active_segments", cb_set_active_segments);
-    bind_fn(scope, host, "save_segments", cb_save_segments);
+    bind_fn(scope, host, "save_segment", cb_save_segment);
     bind_fn(scope, host, "get_foreign_segment", cb_get_foreign_segment);
     bind_fn(scope, host, "set_public_segments", cb_set_public_segments);
     bind_fn(scope, host, "set_default_public_segment", cb_set_default_public_segment);
@@ -653,21 +653,23 @@ fn cb_set_raw_memory(
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
 ) {
-    let text = args.get(0).to_rust_string_lossy(scope);
+    // Its length in UTF-16, as the official limit counts.
+    let text = args.get(0).to_string(scope).filter(|text| text.length() <= RAW_MEMORY_MAX_BYTES);
+    let text = text.map(|text| text.to_rust_string_lossy(scope).into_bytes());
     let end_of_tick = args.get(1).boolean_value(scope);
     let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut()) else {
         rv.set_int32(i32::from(ErrorCode::Busy.as_i8()));
         return;
     };
-    if text.encode_utf16().count() > RAW_MEMORY_MAX_BYTES {
+    let Some(text) = text else {
         // Driver `saveUserMemory` rejects an oversized end-of-tick Memory, keeping the stored one.
         if end_of_tick {
             active.out.raw_memory = None;
         }
         rv.set_int32(i32::from(ErrorCode::InvalidArgs.as_i8()));
         return;
-    }
-    active.out.raw_memory = Some(text.into_bytes());
+    };
+    active.out.raw_memory = Some(text);
     rv.set_int32(0);
 }
 
@@ -781,49 +783,43 @@ fn cb_set_active_segments(
     store_segment_ids(scope, &args, MEMORY_SEGMENTS_PER_TICK, |out| &mut out.active_segments);
 }
 
-fn cb_save_segments(
+fn cb_save_segment(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
 ) {
-    let mut raw = args.get(0).to_rust_string_lossy(scope).into_bytes();
-    let entries =
-        simd_json::from_slice::<Vec<(String, Option<String>)>>(&mut raw).unwrap_or_default();
-    let err = match validate_segments(entries) {
-        Ok(segments) => {
+    let key = args.get(0).to_rust_string_lossy(scope);
+    match read_segment(scope, &key, args.get(1)) {
+        Ok((id, data)) => {
             if let Some(active) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| s.active.as_mut())
             {
-                active.out.segments = segments;
+                active.out.segments.insert(id, data);
             }
-            String::new()
         }
-        Err(msg) => msg,
-    };
-    if let Some(s) = v8::String::new(scope, &err) {
-        rv.set(s.into());
+        Err(message) => {
+            if let Some(message) = v8::String::new(scope, &message) {
+                rv.set(message.into());
+            }
+        }
     }
 }
 
 /// Driver runtime.js segment rules; the message becomes the tick-aborting throw.
-fn validate_segments(
-    entries: Vec<(String, Option<String>)>,
-) -> Result<BTreeMap<u8, String>, String> {
-    if entries.len() > MEMORY_SEGMENTS_PER_TICK {
-        return Err("Cannot save more than 10 memory segments on the same tick".to_owned());
+fn read_segment(
+    scope: &v8::PinScope<'_, '_>,
+    key: &str,
+    data: v8::Local<'_, v8::Value>,
+) -> Result<(u8, String), String> {
+    let id = js_parse_int(key)
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|&n| usize::from(n) < MEMORY_SEGMENT_COUNT)
+        .ok_or_else(|| format!("\"{key}\" is not a valid memory segment ID"))?;
+    let data = v8::Local::<v8::String>::try_from(data)
+        .map_err(|_| format!("Memory segment #{key} is not a string"))?;
+    if data.length() > MEMORY_SEGMENT_MAX_LENGTH {
+        return Err(format!("Memory segment #{key} has exceeded 100 KB length limit"));
     }
-    let mut out = BTreeMap::new();
-    for (key, val) in entries {
-        let id = js_parse_int(&key)
-            .and_then(|n| u8::try_from(n).ok())
-            .filter(|&n| usize::from(n) < MEMORY_SEGMENT_COUNT)
-            .ok_or_else(|| format!("\"{key}\" is not a valid memory segment ID"))?;
-        let val = val.ok_or_else(|| format!("Memory segment #{key} is not a string"))?;
-        if val.encode_utf16().count() > MEMORY_SEGMENT_MAX_LENGTH {
-            return Err(format!("Memory segment #{key} has exceeded 100 KB length limit"));
-        }
-        out.insert(id, val);
-    }
-    Ok(out)
+    Ok((id, data.to_rust_string_lossy(scope)))
 }
 
 /// JS `parseInt(s)` restricted to the integer prefix; `None` stands for `NaN`.

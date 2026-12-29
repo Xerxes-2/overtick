@@ -137,7 +137,67 @@ class StructureContainer extends Structure {}
 class StructurePortal extends Structure {}
 class StructureTerminalNode extends Structure {}
 
-class Store {}
+// Symbols, because `defineProperty` is slow and a plain field would show in `Object.keys`.
+const STORE_OBJECT = Symbol('object');
+const POS_X = Symbol('x');
+const POS_Y = Symbol('y');
+const POS_ROOM = Symbol('roomName');
+
+function sumValues(o) {
+  let sum = 0;
+  for (const k in o) sum += o[k];
+  return sum;
+}
+
+function storeCapacityFor(object, res) {
+  return (object.storeCapacityResource && object.storeCapacityResource[res])
+    || Math.max(0, (object.storeCapacity || 0) - sumValues(object.storeCapacityResource));
+}
+
+// engine game/store.js, over the `store`/`storeCapacity`/`storeCapacityResource` of an official object.
+class Store {
+  constructor(object) {
+    Object.assign(this, object.store);
+    this[STORE_OBJECT] = object;
+  }
+  // Official methods are read-only properties of each store, and work without it.
+  get getCapacity() {
+    const object = this[STORE_OBJECT];
+    return (res) => {
+      if (!res) return object.storeCapacityResource ? null : object.storeCapacity || null;
+      return storeCapacityFor(object, res) || null;
+    };
+  }
+  set getCapacity(_) {}
+  get getUsedCapacity() {
+    const object = this[STORE_OBJECT];
+    return (res) => {
+      const isRefused = !!object.storeCapacityResource && storeCapacityFor(object, res) === 0;
+      if (!res) return isRefused ? null : sumValues(object.store);
+      return object.store[res] || (isRefused ? null : 0);
+    };
+  }
+  set getUsedCapacity(_) {}
+  get getFreeCapacity() {
+    const object = this[STORE_OBJECT];
+    return (res) => {
+      if (storeCapacityFor(object, res) === 0) return null;
+      if (!object.storeCapacity) return this.getCapacity(res) - this.getUsedCapacity(res);
+      const capacity = this.getCapacity(res);
+      if (!capacity) return null;
+      if (object.storeCapacityResource) return capacity - this.getUsedCapacity(res);
+      return capacity - sumValues(object.store);
+    };
+  }
+  set getFreeCapacity(_) {}
+}
+const STORE_HANDLER = {
+  get(store, prop) {
+    const value = store[prop];
+    if (value !== undefined) return value;
+    return RESOURCES_SET.has(prop) ? 0 : undefined;
+  },
+};
 
 Object.assign(globalThis, {
   Room, RoomObject, Creep, PowerCreep, Flag, Source, Mineral, Deposit, Resource,
@@ -390,25 +450,26 @@ function validateCoord(v, label) {
 }
 
 // The packed position spans W127..E128 and N127..S128.
+const __validRoomNames = new Set();
 function validateRoomName(rn, label) {
+  if (__validRoomNames.has(rn)) return rn;
   const s = String(rn);
   const m = /^([WE])(\d+)([NS])(\d+)$/.exec(s);
   const inWorld = m && Number(m[2]) <= (m[1] === 'W' ? 127 : 128) && Number(m[4]) <= (m[3] === 'N' ? 127 : 128);
   if (s !== 'sim' && !inWorld) throw new Error(label);
+  __validRoomNames.add(s);
   return s;
 }
 
 class RoomPosition {
   constructor(x, y, roomName) {
     const rn = validateRoomName(roomName, 'Invalid arguments in RoomPosition constructor');
-    const xi = validateCoord(x, 'Invalid arguments in RoomPosition constructor');
-    const yi = validateCoord(y, 'Invalid arguments in RoomPosition constructor');
-    Object.defineProperty(this, '_x', { value: xi, writable: true, enumerable: false, configurable: true });
-    Object.defineProperty(this, '_y', { value: yi, writable: true, enumerable: false, configurable: true });
-    Object.defineProperty(this, '_roomName', { value: rn, writable: true, enumerable: false, configurable: true });
+    this[POS_X] = validateCoord(x, 'Invalid arguments in RoomPosition constructor');
+    this[POS_Y] = validateCoord(y, 'Invalid arguments in RoomPosition constructor');
+    this[POS_ROOM] = rn;
   }
   toJSON() {
-    return Object.assign({ x: this._x, y: this._y, roomName: this._roomName }, this);
+    return Object.assign({ x: this[POS_X], y: this[POS_Y], roomName: this[POS_ROOM] }, this);
   }
   toString() {
     return `[room ${this.roomName} pos ${this.x},${this.y}]`;
@@ -541,35 +602,34 @@ class RoomPosition {
 }
 Object.defineProperties(RoomPosition.prototype, {
   x: {
-    get() { return this._x; },
-    set(v) { this._x = validateCoord(v, 'Invalid coordinate'); },
+    get() { return this[POS_X]; },
+    set(v) { this[POS_X] = validateCoord(v, 'Invalid coordinate'); },
     enumerable: true,
     configurable: true,
   },
   y: {
-    get() { return this._y; },
-    set(v) { this._y = validateCoord(v, 'Invalid coordinate'); },
+    get() { return this[POS_Y]; },
+    set(v) { this[POS_Y] = validateCoord(v, 'Invalid coordinate'); },
     enumerable: true,
     configurable: true,
   },
   roomName: {
-    get() { return this._roomName; },
-    set(v) { this._roomName = validateRoomName(v, 'Invalid roomName'); },
+    get() { return this[POS_ROOM]; },
+    set(v) { this[POS_ROOM] = validateRoomName(v, 'Invalid roomName'); },
     enumerable: true,
     configurable: true,
   },
   // engine rooms.js packing; screeps-game-api builds positions as `Object.create` + this setter.
   __packedPos: {
     get() {
-      const [rx, ry] = this._roomName === 'sim' ? [-128, -128] : roomNameToXY(this._roomName);
-      return (rx + 128) << 24 | (ry + 128) << 16 | this._x << 8 | this._y;
+      const [rx, ry] = this[POS_ROOM] === 'sim' ? [-128, -128] : roomNameToXY(this[POS_ROOM]);
+      return (rx + 128) << 24 | (ry + 128) << 16 | this[POS_X] << 8 | this[POS_Y];
     },
     set(v) {
       const room = v >>> 16;
-      const name = room === 0 ? 'sim' : roomNameFromXY((v >>> 24) - 128, (room & 0xff) - 128);
-      for (const [key, value] of [['_x', v >> 8 & 0xff], ['_y', v & 0xff], ['_roomName', name]]) {
-        Object.defineProperty(this, key, { value, writable: true, enumerable: false, configurable: true });
-      }
+      this[POS_X] = v >> 8 & 0xff;
+      this[POS_Y] = v & 0xff;
+      this[POS_ROOM] = room === 0 ? 'sim' : roomNameFromXY((v >>> 24) - 128, (room & 0xff) - 128);
     },
     configurable: true,
   },
@@ -581,8 +641,6 @@ function roomNameFromXY(x, y) {
   return (x < 0 ? `W${-x - 1}` : `E${x}`) + (y < 0 ? `N${-y - 1}` : `S${y}`);
 }
 
-// engine game/store.js, over the `store`/`storeCapacity`/`storeCapacityResource` fields an
-// official object holds, rebuilt from overtick's capacity.
 function makeStore(raw, isLab) {
   const held = {};
   if (raw && Array.isArray(raw.held)) {
@@ -605,43 +663,7 @@ function makeStore(raw, isLab) {
     object.storeCapacityResource[mineral] = LAB_MINERAL_CAPACITY;
     delete object.storeCapacity;
   }
-  const sum = (o) => Object.values(o || {}).reduce((a, b) => a + b, 0);
-  const capacityFor = (res) => (object.storeCapacityResource && object.storeCapacityResource[res])
-    || Math.max(0, (object.storeCapacity || 0) - sum(object.storeCapacityResource));
-  const target = Object.assign(Object.create(Store.prototype), held);
-  Object.defineProperties(target, {
-    getCapacity: {
-      value(res) {
-        if (!res) return object.storeCapacityResource ? null : object.storeCapacity || null;
-        return capacityFor(res) || null;
-      },
-    },
-    getUsedCapacity: {
-      value(res) {
-        if (!res) {
-          if (!!object.storeCapacityResource && capacityFor(res) === 0) return null;
-          return sum(object.store);
-        }
-        return object.store[res] || (!!object.storeCapacityResource && capacityFor(res) === 0 ? null : 0);
-      },
-    },
-    getFreeCapacity: {
-      value(res) {
-        if (capacityFor(res) === 0) return null;
-        if (!object.storeCapacity) return this.getCapacity(res) - this.getUsedCapacity(res);
-        const capacity = this.getCapacity(res);
-        if (!capacity) return null;
-        if (object.storeCapacityResource) return capacity - this.getUsedCapacity(res);
-        return capacity - sum(object.store);
-      },
-    },
-  });
-  return new Proxy(target, {
-    get(obj, prop) {
-      if (obj[prop] !== undefined) return obj[prop];
-      return RESOURCES_SET.has(prop) ? 0 : undefined;
-    },
-  });
+  return new Proxy(new Store(object), STORE_HANDLER);
 }
 
 function posFromPacked(packed, roomName) {
@@ -1287,46 +1309,26 @@ function wrapCreep(raw, room, myUserId, rawEffects) {
   return c;
 }
 
+// The names that are not the official one in upper case.
+const STRUCTURE_TYPE_NAMES = {
+  ConstructedWall: 'constructedWall',
+  InvaderCore: 'invaderCore',
+  KeeperLair: 'keeperLair',
+  PowerBank: 'powerBank',
+  PowerSpawn: 'powerSpawn',
+  TerminalNode: 'terminalNode',
+};
+
 function structureTypeFromData(data) {
-  if (typeof data === 'string') {
-    const map = {
-      Extension: 'extension',
-      ConstructedWall: 'constructedWall',
-      Tower: 'tower',
-      Storage: 'storage',
-      Observer: 'observer',
-      PowerSpawn: 'powerSpawn',
-    };
-    return map[data] || data.toLowerCase();
-  }
-  const key = Object.keys(data)[0];
-  const map = {
-    Spawn: 'spawn',
-    Road: 'road',
-    ConstructedWall: 'constructedWall',
-    Rampart: 'rampart',
-    Controller: 'controller',
-    Link: 'link',
-    Container: 'container',
-    Lab: 'lab',
-    Terminal: 'terminal',
-    Extractor: 'extractor',
-    Nuker: 'nuker',
-    Factory: 'factory',
-    KeeperLair: 'keeperLair',
-    InvaderCore: 'invaderCore',
-    PowerBank: 'powerBank',
-    Portal: 'portal',
-    TerminalNode: 'terminalNode',
-  };
-  return map[key] || key.toLowerCase();
+  const name = typeof data === 'string' ? data : Object.keys(data)[0];
+  return STRUCTURE_TYPE_NAMES[name] || name.toLowerCase();
 }
 
 function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
   const stype = structureTypeFromData(raw.data);
   const s = Object.create(STRUCTURE_PROTOTYPES[stype] || Structure.prototype);
   const hasStore = STORE_STRUCTURE_TYPES.has(stype);
-  const store = makeStore(raw.store, stype === 'lab');
+  const store = hasStore || stype === 'powerBank' ? makeStore(raw.store, stype === 'lab') : undefined;
   const now = globalThis.Game.time;
   const indestructible = stype === 'controller' || stype === 'keeperLair' || stype === 'portal';
   const eff = hydrateEffects(rawEffects, raw.id);
@@ -1342,7 +1344,7 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
   });
   if (eff) s.effects = eff;
   if (hasStore) s.store = store;
-  Object.defineProperty(s, '_off', { value: !!raw.off, enumerable: false, configurable: true });
+  if (raw.off) Object.defineProperty(s, '_off', { value: true, enumerable: false, configurable: true });
   if (raw.data && raw.data.Spawn) {
     s.name = raw.data.Spawn.name;
     s.energy = store[RESOURCE_ENERGY] || 0;
@@ -2825,9 +2827,12 @@ function hydrateMarket(snap) {
   };
 }
 
+let __loadedSegments = Object.create(null);
+
 function runTick(snapshotJson, consoleJson) {
   __defaultCostMatrixCache = Object.create(null);
-  globalThis.RawMemory.segments = JSON.parse(host.get_segments() || '{}');
+  globalThis.RawMemory.segments = _JSON_parse(host.get_segments());
+  __loadedSegments = Object.assign(Object.create(null), globalThis.RawMemory.segments);
   const rawForeign = host.get_foreign_segment();
   globalThis.RawMemory.foreignSegment = rawForeign ? JSON.parse(rawForeign) : undefined;
   delete globalThis.RawMemory._parsed;
@@ -3077,11 +3082,15 @@ function finishTick() {
   if (globalThis.RawMemory._parsed) {
     host.set_raw_memory(JSON.stringify(globalThis.RawMemory._parsed), true);
   }
-  const segs = globalThis.RawMemory.segments;
-  const segErr = host.save_segments(
-    JSON.stringify(Object.keys(segs).map((k) => [k, typeof segs[k] === 'string' ? segs[k] : null])),
-  );
-  if (segErr) throw segErr;
+  const { segments } = globalThis.RawMemory;
+  const ids = Object.keys(segments);
+  if (ids.length > MEMORY_SEGMENTS_PER_TICK) throw 'Cannot save more than 10 memory segments on the same tick';
+  for (const id of ids) {
+    // Loading a segment that was never written creates it.
+    if (segments[id] && segments[id] === __loadedSegments[id]) continue;
+    const error = host.save_segment(id, segments[id]);
+    if (error) throw error;
+  }
 }
 
 return { registerModule, registerBinaryModule, runTick, finishTick };
