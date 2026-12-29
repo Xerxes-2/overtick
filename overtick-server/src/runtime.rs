@@ -1,5 +1,6 @@
 mod admin;
 mod code_queue;
+mod segments;
 mod shared_world;
 
 use std::{
@@ -36,6 +37,7 @@ use overtick_types::{
 };
 use overtick_wire::record::KEYFRAME_EXPRESSION;
 use rayon::prelude::*;
+use segments::{SegmentCalls, Segments};
 use shared_world::SharedWorld;
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
 use thiserror::Error;
@@ -50,8 +52,7 @@ use crate::{
     history_archive::HistoryConfig,
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
     persistence::{
-        NewAccount, PersistedUserExtras, PersistedUserSegments, StorageError, UserCodeBranches,
-        WorldSave, WorldStore,
+        NewAccount, PersistedUserExtras, StorageError, UserCodeBranches, WorldSave, WorldStore,
     },
     steam::SteamConfig,
 };
@@ -270,11 +271,7 @@ struct BotTickBatch {
     visuals: BTreeMap<UserId, BTreeMap<String, String>>,
     map_visuals: BTreeMap<UserId, String>,
     updated_memories: BTreeMap<UserId, Vec<u8>>,
-    updated_segments: BTreeMap<UserId, BTreeMap<u8, String>>,
-    updated_active_segments: BTreeMap<UserId, Vec<u8>>,
-    updated_public_segments: BTreeMap<UserId, Vec<u8>>,
-    updated_default_public_segments: BTreeMap<UserId, Option<u8>>,
-    updated_foreign_requests: BTreeMap<UserId, (String, Option<u8>)>,
+    segment_calls: BTreeMap<UserId, SegmentCalls>,
 }
 
 const TOO_MANY_INTENTS: ServerError = ServerError::Rejected("too many actions in one tick");
@@ -497,11 +494,7 @@ struct ServerInner {
     seated_wasm: RwLock<BTreeMap<UserId, WasmDigest>>,
     user_branches: RwLock<BTreeMap<UserId, UserCodeBranches>>,
     user_memories: RwLock<BTreeMap<UserId, Vec<u8>>>,
-    user_segments: RwLock<BTreeMap<UserId, BTreeMap<u8, String>>>,
-    user_active_segments: RwLock<BTreeMap<UserId, Vec<u8>>>,
-    user_public_segments: RwLock<BTreeMap<UserId, BTreeSet<u8>>>,
-    user_default_public_segment: RwLock<BTreeMap<UserId, u8>>,
-    user_foreign_requests: RwLock<BTreeMap<UserId, (String, Option<u8>)>>,
+    segments: RwLock<Segments>,
     room_visuals: RwLock<BTreeMap<UserId, BTreeMap<String, String>>>,
     map_visuals: RwLock<BTreeMap<UserId, String>>,
     tokens: RwLock<BTreeMap<String, UserId>>,
@@ -519,17 +512,12 @@ struct ServerInner {
     recent_logs: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_console: Mutex<BTreeMap<UserId, Vec<String>>>,
     pending_memory_edits: Mutex<BTreeMap<UserId, PendingMemoryEdits>>,
-    /// Segments written over HTTP since this tick's bots started; they win over the bots' saves.
-    http_segment_writes: Mutex<BTreeSet<(UserId, u8)>>,
-    /// The same, for the JS bots to hear of before they run: they keep their own copy.
-    unsynced_segments: Mutex<BTreeSet<(UserId, u8)>>,
     /// As last counted.
     player_count: AtomicUsize,
     pending_ui_intents: Mutex<RoomIntentsMap>,
     pending_ui_globals: Mutex<GlobalIntentsVec>,
     dirty_rooms: Mutex<BTreeSet<RoomName>>,
     dirty_memories: Mutex<BTreeSet<UserId>>,
-    dirty_segments: Mutex<BTreeSet<UserId>>,
     last_tick_ms: AtomicU64,
     last_tick_at: Mutex<Option<Instant>>,
     persisted_once: AtomicBool,
@@ -562,11 +550,7 @@ impl ServerState {
         let mut seated_wasm = BTreeMap::new();
         let mut user_branches = BTreeMap::new();
         let mut user_memories = BTreeMap::new();
-        let mut user_segments = BTreeMap::new();
-        let mut user_active_segments = BTreeMap::new();
-        let mut user_public_segments = BTreeMap::new();
-        let mut user_default_public_segment = BTreeMap::new();
-        let mut user_foreign_requests = BTreeMap::new();
+        let mut segments = Segments::default();
 
         let mut loaded_from_db = false;
         let mut extras = PersistedUserExtras::default();
@@ -589,14 +573,7 @@ impl ServerState {
             for (uid, mem) in db.list_user_memories()? {
                 user_memories.insert(uid, mem);
             }
-            load_persisted_segments(
-                db,
-                &mut user_segments,
-                &mut user_active_segments,
-                &mut user_public_segments,
-                &mut user_default_public_segment,
-                &mut user_foreign_requests,
-            )?;
+            segments = Segments::new(db.list_user_segments()?);
             reload_persisted_bots(
                 db,
                 &wasm_engine,
@@ -606,7 +583,7 @@ impl ServerState {
                 &mut seated_wasm,
                 &mut user_branches,
             )?;
-            seed_all_v8_segments(&bots, &user_segments, &user_active_segments);
+            seed_all_v8_segments(&bots, &segments);
         }
 
         let room_history = RoomHistory::start(config.history.clone())?;
@@ -628,11 +605,7 @@ impl ServerState {
                 seated_wasm: RwLock::new(seated_wasm),
                 user_branches: RwLock::new(user_branches),
                 user_memories: RwLock::new(user_memories),
-                user_segments: RwLock::new(user_segments),
-                user_active_segments: RwLock::new(user_active_segments),
-                user_public_segments: RwLock::new(user_public_segments),
-                user_default_public_segment: RwLock::new(user_default_public_segment),
-                user_foreign_requests: RwLock::new(user_foreign_requests),
+                segments: RwLock::new(segments),
                 room_visuals: RwLock::new(BTreeMap::new()),
                 map_visuals: RwLock::new(BTreeMap::new()),
                 tokens: RwLock::new(tokens),
@@ -652,14 +625,11 @@ impl ServerState {
                 recent_logs: Mutex::new(BTreeMap::new()),
                 pending_console: Mutex::new(BTreeMap::new()),
                 pending_memory_edits: Mutex::new(BTreeMap::new()),
-                http_segment_writes: Mutex::new(BTreeSet::new()),
-                unsynced_segments: Mutex::new(BTreeSet::new()),
                 player_count: AtomicUsize::new(0),
                 pending_ui_intents: Mutex::new(BTreeMap::new()),
                 pending_ui_globals: Mutex::new(Vec::new()),
                 dirty_rooms: Mutex::new(BTreeSet::new()),
                 dirty_memories: Mutex::new(BTreeSet::new()),
-                dirty_segments: Mutex::new(BTreeSet::new()),
                 last_tick_ms: AtomicU64::new(200),
                 last_tick_at: Mutex::new(None),
                 persisted_once: AtomicBool::new(loaded_from_db),
@@ -1065,17 +1035,8 @@ impl ServerState {
     }
 
     fn seed_worker_state(&self, user: UserId, worker: &V8BotWorker) {
-        let segs = self
-            .inner
-            .user_segments
-            .read()
-            .ok()
-            .and_then(|m| m.get(&user).cloned())
-            .unwrap_or_default();
-        let active =
-            self.inner.user_active_segments.read().ok().and_then(|m| m.get(&user).cloned());
-        if !segs.is_empty() || active.is_some() {
-            worker.sync_segments(segs, active);
+        if let Ok(segments) = self.inner.segments.read() {
+            seed_v8_segments(user, worker, &segments);
         }
         if let Ok(world) = self.inner.world.now()
             && let Some(u) = world.users.get(&user)
@@ -1428,7 +1389,7 @@ impl ServerState {
 
     #[must_use]
     pub fn get_user_segment(&self, user: UserId, segment: u8) -> Option<String> {
-        self.inner.user_segments.read().ok()?.get(&user)?.get(&segment).cloned()
+        self.inner.segments.read().ok()?.of(user)?.segments.get(&segment).cloned()
     }
 
     pub fn set_user_segment(
@@ -1440,18 +1401,8 @@ impl ServerState {
         if validate_segment_write(segment, data.as_deref().unwrap_or(""), []).is_err() {
             return Err(ServerError::MemoryTooLarge);
         }
-        extend_set(&self.inner.http_segment_writes, BTreeSet::from([(user, segment)]));
-        if let Ok(mut segs) = self.inner.user_segments.write() {
-            let map = segs.entry(user).or_default();
-            match data {
-                Some(val) => map.insert(segment, val),
-                None => map.remove(&segment),
-            };
-        }
-        extend_set(&self.inner.unsynced_segments, BTreeSet::from([(user, segment)]));
-        if let Ok(mut dirty) = self.inner.dirty_segments.lock() {
-            dirty.insert(user);
-        }
+        let mut segments = self.inner.segments.write().map_err(|_| ServerError::LockPoisoned)?;
+        segments.write_from_http(user, segment, data);
         Ok(())
     }
 
@@ -2076,13 +2027,13 @@ impl ServerState {
             let world = self.inner.world.hold().map_err(|_| StorageError::LockPoisoned)?;
             let rooms = take_set(&self.inner.dirty_rooms);
             let mems = take_set(&self.inner.dirty_memories);
-            let segs = take_set(&self.inner.dirty_segments);
             let extras_dirty = self.inner.extras_dirty.swap(false, Ordering::Relaxed);
             let memories = self.collect_memories_to_write(already_persisted, &mems);
-            let seg_users =
-                if already_persisted { segs.clone() } else { self.collect_all_segment_users() };
-            let segments: BTreeMap<UserId, PersistedUserSegments> =
-                seg_users.iter().map(|&uid| (uid, self.snapshot_user_segments(uid))).collect();
+            let segments = &self.inner.segments;
+            let segs = segments.write().map_or_default(|mut s| s.take_unsaved(!already_persisted));
+            // Locked for one player at a time: requests go on while many are copied.
+            let copy = |&user| Some((user, segments.read().ok()?.of(user)?.clone()));
+            let segments: BTreeMap<_, _> = segs.iter().filter_map(copy).collect();
             (Arc::clone(&world), rooms, mems, segs, extras_dirty, memories, segments)
         };
         let extras = (extras_dirty || !already_persisted).then(|| self.snapshot_extras());
@@ -2098,7 +2049,9 @@ impl ServerState {
         if saved.is_err() {
             extend_set(&self.inner.dirty_rooms, rooms);
             extend_set(&self.inner.dirty_memories, mems);
-            extend_set(&self.inner.dirty_segments, segs);
+            if let Ok(mut unsaved) = self.inner.segments.write() {
+                unsaved.mark_unsaved(segs);
+            }
             self.inner.extras_dirty.fetch_or(extras_dirty, Ordering::Relaxed);
             return saved;
         }
@@ -2143,60 +2096,14 @@ impl ServerState {
         })
     }
 
-    fn collect_all_segment_users(&self) -> BTreeSet<UserId> {
-        let mut all = BTreeSet::new();
-        extend_keys(&self.inner.user_segments, &mut all);
-        extend_keys(&self.inner.user_active_segments, &mut all);
-        extend_keys(&self.inner.user_public_segments, &mut all);
-        extend_keys(&self.inner.user_default_public_segment, &mut all);
-        extend_keys(&self.inner.user_foreign_requests, &mut all);
-        all
-    }
-
-    fn snapshot_user_segments(&self, uid: UserId) -> PersistedUserSegments {
-        PersistedUserSegments {
-            segments: self
-                .inner
-                .user_segments
-                .read()
-                .ok()
-                .and_then(|m| m.get(&uid).cloned())
-                .unwrap_or_default(),
-            active_segments: self
-                .inner
-                .user_active_segments
-                .read()
-                .ok()
-                .and_then(|m| m.get(&uid).cloned())
-                .unwrap_or_default(),
-            public_segments: self
-                .inner
-                .user_public_segments
-                .read()
-                .ok()
-                .and_then(|m| m.get(&uid).cloned())
-                .unwrap_or_default(),
-            default_public_segment: self
-                .inner
-                .user_default_public_segment
-                .read()
-                .ok()
-                .and_then(|m| m.get(&uid).copied()),
-            foreign_request: self
-                .inner
-                .user_foreign_requests
-                .read()
-                .ok()
-                .and_then(|m| m.get(&uid).cloned()),
-        }
-    }
-
     /// Advances the simulation by one tick, runs all seated bots, pushes diffs ONLY for
     /// observed rooms, and persists periodic snapshots. Returns the new `world.time`.
     pub fn step_once(&self) -> u32 {
         self.record_tick_interval();
         let edit_errors = self.apply_pending_memory_edits();
-        drop(take_set(&self.inner.http_segment_writes));
+        if let Ok(mut segments) = self.inner.segments.write() {
+            segments.forget_http_writes();
+        }
 
         let mut batch = self.run_all_bots();
         for (user, errors) in edit_errors {
@@ -2259,7 +2166,7 @@ impl ServerState {
         inner.world.is_poisoned()
             || inner.bots.is_poisoned()
             || inner.user_memories.is_poisoned()
-            || inner.user_segments.is_poisoned()
+            || inner.segments.is_poisoned()
             || inner.user_branches.is_poisoned()
             || inner.accounts.is_poisoned()
             || inner.hub.is_poisoned()
@@ -2272,7 +2179,7 @@ impl ServerState {
             || self.inner.extras_dirty.load(Ordering::Relaxed)
             || self.inner.dirty_rooms.lock().is_ok_and(|d| !d.is_empty())
             || self.inner.dirty_memories.lock().is_ok_and(|d| !d.is_empty())
-            || self.inner.dirty_segments.lock().is_ok_and(|d| !d.is_empty())
+            || self.inner.segments.read().is_ok_and(|s| s.has_unsaved())
     }
 
     /// Reports the first failure and the recovery; what a failed save left out stays queued.
@@ -2306,13 +2213,9 @@ impl ServerState {
     fn advance_world_tick(&self, batch: &mut BotTickBatch) -> Option<(u32, BTreeSet<RoomName>)> {
         let mut world = self.inner.world.change().ok()?;
         self.apply_updated_memories(std::mem::take(&mut batch.updated_memories));
-        self.apply_segment_updates(
-            std::mem::take(&mut batch.updated_segments),
-            std::mem::take(&mut batch.updated_active_segments),
-            std::mem::take(&mut batch.updated_public_segments),
-            std::mem::take(&mut batch.updated_default_public_segments),
-            std::mem::take(&mut batch.updated_foreign_requests),
-        );
+        if let Ok(mut segments) = self.inner.segments.write() {
+            segments.apply(std::mem::take(&mut batch.segment_calls));
+        }
         let BotTickBatch { bucket_by_user, room_intents, global_intents, .. } = &*batch;
         for (uid, bucket) in bucket_by_user {
             if let Some(u) = world.users.get_mut(uid) {
@@ -2368,95 +2271,8 @@ impl ServerState {
         }
     }
 
-    fn apply_segment_updates(
-        &self,
-        segments: BTreeMap<UserId, BTreeMap<u8, String>>,
-        active_ids: BTreeMap<UserId, Vec<u8>>,
-        public_ids: BTreeMap<UserId, Vec<u8>>,
-        default_public: BTreeMap<UserId, Option<u8>>,
-        foreign_reqs: BTreeMap<UserId, (String, Option<u8>)>,
-    ) {
-        let mut touched_users = BTreeSet::new();
-        let http_writes = take_set(&self.inner.http_segment_writes);
-        apply_map_updates(&self.inner.user_segments, segments, &mut touched_users, |m, u, v| {
-            let fresh = v.into_iter().filter(|(id, _)| !http_writes.contains(&(u, *id)));
-            m.entry(u).or_default().extend(fresh);
-        });
-        apply_map_updates(
-            &self.inner.user_active_segments,
-            active_ids,
-            &mut touched_users,
-            |m, u, v| {
-                m.insert(u, v);
-            },
-        );
-        apply_map_updates(
-            &self.inner.user_public_segments,
-            public_ids,
-            &mut touched_users,
-            |m, u, v| {
-                m.insert(u, v.into_iter().collect());
-            },
-        );
-        apply_map_updates(
-            &self.inner.user_default_public_segment,
-            default_public,
-            &mut touched_users,
-            |m, u, id_opt| {
-                if let Some(id) = id_opt {
-                    m.insert(u, id);
-                } else {
-                    m.remove(&u);
-                }
-            },
-        );
-        apply_map_updates(
-            &self.inner.user_foreign_requests,
-            foreign_reqs,
-            &mut touched_users,
-            |m, u, req| {
-                if req.0.is_empty() {
-                    m.remove(&u);
-                } else {
-                    m.insert(u, req);
-                }
-            },
-        );
-        if !touched_users.is_empty()
-            && let Ok(mut dirty) = self.inner.dirty_segments.lock()
-        {
-            dirty.extend(touched_users);
-        }
-    }
-
-    fn active_segments_map(&self, user: UserId) -> BTreeMap<u8, String> {
-        let active = self
-            .inner
-            .user_active_segments
-            .read()
-            .ok()
-            .and_then(|m| m.get(&user).cloned())
-            .unwrap_or_default();
-        let Ok(all) = self.inner.user_segments.read() else {
-            return BTreeMap::new();
-        };
-        let segs = all.get(&user);
-        active
-            .into_iter()
-            .map(|id| (id, segs.and_then(|s| s.get(&id)).cloned().unwrap_or_default()))
-            .collect()
-    }
-
     fn resolve_foreign_segment(&self, world: &World, requester: UserId) -> Option<ForeignSegment> {
-        let (username, id_opt) =
-            self.inner.user_foreign_requests.read().ok()?.get(&requester)?.clone();
-        let owner = world.users.values().find(|u| u.username == username)?.id;
-        let pub_ids = self.inner.user_public_segments.read().ok()?.get(&owner)?.clone();
-        let default_id = self.inner.user_default_public_segment.read().ok()?.get(&owner).copied();
-        let seg_id =
-            overtick_rules::foreign_segment_id(id_opt, default_id, |id| pub_ids.contains(&id))?;
-        let data = self.inner.user_segments.read().ok()?.get(&owner)?.get(&seg_id)?.clone();
-        Some(ForeignSegment { username: username.into(), id: seg_id, data })
+        self.inner.segments.read().ok()?.foreign_for(world, requester)
     }
 
     fn run_all_bots(&self) -> BotTickBatch {
@@ -2487,7 +2303,7 @@ impl ServerState {
             is_season12: self.inner.config.enable_season12,
             controller_structures: BTreeMap::new(),
         };
-        let unsynced = take_set(&self.inner.unsynced_segments);
+        let unsynced = self.inner.segments.write().map_or_default(|mut s| s.take_unsynced());
         let mut local = Vec::new();
         for (&user, seated) in bots.iter_mut() {
             let SeatedBot::V8(worker) = seated else {
@@ -2533,7 +2349,7 @@ impl ServerState {
     ) -> (usize, BotRunOutcome) {
         let mem = self.raw_memory(user);
         let foreign = self.resolve_foreign_segment(world, user);
-        let segments = self.active_segments_map(user);
+        let segments = self.inner.segments.read().map_or_default(|s| s.active_of(user));
         let bucket = world.users.get(&user).map_or(CPU_BUCKET_SIZE, UserState::cpu_bucket);
         let limit = self.inner.config.sandbox.cpu_limit;
         let cpu_info = overtick_types::CpuInfo {
@@ -2970,22 +2786,6 @@ impl ServerState {
     }
 }
 
-fn apply_map_updates<M, V>(
-    lock: &RwLock<M>,
-    updates: BTreeMap<UserId, V>,
-    touched: &mut BTreeSet<UserId>,
-    mut apply: impl FnMut(&mut M, UserId, V),
-) {
-    if !updates.is_empty()
-        && let Ok(mut guard) = lock.write()
-    {
-        for (uid, val) in updates {
-            touched.insert(uid);
-            apply(&mut guard, uid, val);
-        }
-    }
-}
-
 fn leaves_respawn_ruin(s: &Structure, user: UserId) -> bool {
     s.owner == Some(user) && s.structure_type().is_constructible()
 }
@@ -3243,47 +3043,17 @@ fn add_user(world: &mut World, username: &str) -> UserId {
     user
 }
 
-fn load_persisted_segments(
-    db: &WorldStore,
-    user_segments: &mut BTreeMap<UserId, BTreeMap<u8, String>>,
-    user_active_segments: &mut BTreeMap<UserId, Vec<u8>>,
-    user_public_segments: &mut BTreeMap<UserId, BTreeSet<u8>>,
-    user_default_public_segment: &mut BTreeMap<UserId, u8>,
-    user_foreign_requests: &mut BTreeMap<UserId, (String, Option<u8>)>,
-) -> Result<(), ServerError> {
-    for (uid, segs) in db.list_user_segments()? {
-        if !segs.segments.is_empty() {
-            user_segments.insert(uid, segs.segments);
-        }
-        if !segs.active_segments.is_empty() {
-            user_active_segments.insert(uid, segs.active_segments);
-        }
-        if !segs.public_segments.is_empty() {
-            user_public_segments.insert(uid, segs.public_segments);
-        }
-        if let Some(def_id) = segs.default_public_segment {
-            user_default_public_segment.insert(uid, def_id);
-        }
-        if let Some(req) = segs.foreign_request {
-            user_foreign_requests.insert(uid, req);
+fn seed_all_v8_segments(bots: &BTreeMap<UserId, SeatedBot>, segments: &Segments) {
+    for (&user, bot) in bots {
+        if let SeatedBot::V8(worker) = bot {
+            seed_v8_segments(user, worker, segments);
         }
     }
-    Ok(())
 }
 
-fn seed_all_v8_segments(
-    bots: &BTreeMap<UserId, SeatedBot>,
-    user_segments: &BTreeMap<UserId, BTreeMap<u8, String>>,
-    user_active_segments: &BTreeMap<UserId, Vec<u8>>,
-) {
-    for (&uid, bot) in bots {
-        if let SeatedBot::V8(worker) = bot {
-            let segs = user_segments.get(&uid).cloned().unwrap_or_default();
-            let active = user_active_segments.get(&uid).cloned();
-            if !segs.is_empty() || active.is_some() {
-                worker.sync_segments(segs, active);
-            }
-        }
+fn seed_v8_segments(user: UserId, worker: &V8BotWorker, segments: &Segments) {
+    if let Some(own) = segments.of(user) {
+        worker.sync_segments(own.segments.clone(), Some(own.active_segments.clone()));
     }
 }
 
@@ -3468,12 +3238,6 @@ fn extend_set<T: Ord>(lock: &Mutex<BTreeSet<T>>, items: BTreeSet<T>) {
     }
 }
 
-fn extend_keys<V>(lock: &RwLock<BTreeMap<UserId, V>>, out: &mut BTreeSet<UserId>) {
-    if let Ok(m) = lock.read() {
-        out.extend(m.keys().copied());
-    }
-}
-
 fn collect_global_intent_rooms(
     world: &World,
     global_intents: &GlobalIntentsVec,
@@ -3584,7 +3348,11 @@ fn step_world_with_configured_mods(
     }
 }
 
-fn record_bot_output(batch: &mut BotTickBatch, user: UserId, out: BotOutput) {
+fn record_bot_output(batch: &mut BotTickBatch, user: UserId, mut out: BotOutput) {
+    let calls = SegmentCalls::take(&mut out);
+    if calls != SegmentCalls::default() {
+        batch.segment_calls.insert(user, calls);
+    }
     if !out.visuals.is_empty() {
         merge_visuals(batch.visuals.entry(user).or_default(), out.visuals);
     }
@@ -3595,21 +3363,6 @@ fn record_bot_output(batch: &mut BotTickBatch, user: UserId, out: BotOutput) {
     }
     if let Some(bytes) = out.raw_memory {
         batch.updated_memories.insert(user, bytes);
-    }
-    if !out.segments.is_empty() {
-        batch.updated_segments.insert(user, out.segments);
-    }
-    if let Some(act_ids) = out.active_segments {
-        batch.updated_active_segments.insert(user, act_ids);
-    }
-    if let Some(pub_ids) = out.public_segments {
-        batch.updated_public_segments.insert(user, pub_ids);
-    }
-    if let Some(def_pub) = out.default_public_segment {
-        batch.updated_default_public_segments.insert(user, def_pub);
-    }
-    if let Some(req) = out.foreign_request {
-        batch.updated_foreign_requests.insert(user, req);
     }
 }
 
@@ -3810,6 +3563,27 @@ mod tests {
         assert!(state.resolve_branch(user, Some("notes")).is_some());
         state.upload_user_wasm(user, BOT).unwrap();
         assert!(state.seated_wasm(user).is_some());
+    }
+
+    #[test]
+    fn segments_that_could_not_be_saved_are_saved_later() {
+        let dir = std::env::temp_dir().join(format!("overtick-segs-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("world.redb");
+        let store = WorldStore::open(&db).unwrap();
+        let state = ServerState::new(World::new(1), Some(store), ServerConfig::default()).unwrap();
+        state.flush_snapshot().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(state.inner.store.as_ref().unwrap().lock().unwrap().reopen().is_err());
+        state.set_user_segment(UserId(10), 1, Some("kept".into())).unwrap();
+        assert!(state.flush_snapshot().is_err());
+        std::fs::create_dir(&dir).unwrap();
+        state.flush_snapshot().unwrap();
+        drop(state);
+        let saved = WorldStore::open(&db).unwrap().list_user_segments().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].1.segments[&1], "kept");
     }
 
     #[test]
