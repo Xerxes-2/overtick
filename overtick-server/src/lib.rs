@@ -49,12 +49,10 @@ pub use crate::{
 /// keeping the single-threaded `compio` I/O loop unblocked during bot runs and snapshots.
 pub async fn serve(
     state: ServerState,
-    bind_addr: SocketAddr,
+    listener: std::net::TcpListener,
     tick_interval: Duration,
 ) -> Result<(), ServerError> {
-    let listener = TcpListener::bind(bind_addr)
-        .await
-        .map_err(|source| ServerError::Bind { addr: bind_addr, source })?;
+    let listener = TcpListener::from_std(listener)?;
     let app = build_router(state.clone());
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -71,7 +69,9 @@ pub async fn serve(
     let served = serve_until_shutdown(listener, app, ticks_ended).await;
 
     stop.store(true, Ordering::Relaxed);
-    let ticks_stopped = tick_thread.join().is_err() || state.is_broken();
+    // Not a plain join: until this loop runs again, the kernel takes one more connection for it.
+    let joined = compio::runtime::spawn_blocking(move || tick_thread.join().is_err()).await;
+    let ticks_stopped = joined.unwrap_or(true) || state.is_broken();
     state.settle_memory_edits();
     let saved = state.flush_snapshot();
     state.finish_room_history();

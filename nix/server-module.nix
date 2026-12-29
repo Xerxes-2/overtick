@@ -79,6 +79,8 @@ in
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      # A stop and a start would close the port that systemd holds during a restart.
+      stopIfChanged = false;
 
       serviceConfig = {
         DynamicUser = true;
@@ -89,6 +91,7 @@ in
         RestartSec = "5s";
         # One per open connection; the usual 1024 is soon reached by clients that never close theirs.
         LimitNOFILE = 65536;
+        FileDescriptorStoreMax = 1;
         # Without memory, the system ends the process of a bot first, not a reason to stop them all.
         OOMPolicy = "continue";
         NoNewPrivileges = true;

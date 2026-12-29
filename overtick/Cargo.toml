@@ -12,6 +12,7 @@ base64.workspace = true
 clap.workspace = true
 compio.workspace = true
 jiff.workspace = true
+listenfd.workspace = true
 mimalloc.workspace = true
 overtick-engine.workspace = true
 overtick-runtime-wasm.workspace = true
@@ -21,6 +22,9 @@ overtick-types.workspace = true
 serde.workspace = true
 simd-json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sd-notify.workspace = true
 
 [lints]
 workspace = true

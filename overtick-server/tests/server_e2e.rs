@@ -3509,11 +3509,11 @@ fn world_stands_still_until_its_start() {
     let state = ServerState::new(world, Some(WorldStore::open(&db).unwrap()), config).unwrap();
     let serving = state.clone();
     std::thread::spawn(move || {
-        let bind = "127.0.0.1:0".parse().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let tick = Duration::from_millis(10);
         compio::runtime::Runtime::new()
             .unwrap()
-            .block_on(overtick_server::serve(serving, bind, tick))
+            .block_on(overtick_server::serve(serving, listener, tick))
             .unwrap();
     });
     let (tx, mut rx) = client_channel();
@@ -3834,8 +3834,11 @@ fn a_server_whose_ticks_die_stops_with_an_error() {
     state.seat_native_bot(alice, "alice", Box::new(Broken));
     let (tx, served) = mpsc::channel();
     std::thread::spawn(move || {
-        let serving =
-            overtick_server::serve(state, "127.0.0.1:0".parse().unwrap(), Duration::from_millis(5));
+        let serving = overtick_server::serve(
+            state,
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            Duration::from_millis(5),
+        );
         let _ = tx.send(compio::runtime::Runtime::new().unwrap().block_on(serving));
     });
     let result = served.recv_timeout(Duration::from_secs(20)).expect("the server stops");

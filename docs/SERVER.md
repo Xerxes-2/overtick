@@ -53,6 +53,12 @@ compiles the server.
 Create `/etc/overtick.env` yourself, readable by root only. The world is saved
 in `/var/lib/overtick/world.redb`, and `journalctl -u overtick` shows the log.
 
+**In your own systemd unit**, set `Restart=on-failure`, `OOMPolicy=continue` and
+`FileDescriptorStoreMax=1`. With the last, the port stays open during
+`systemctl restart`. Without it the official client signs out whoever opens
+another page meanwhile, and says to restart Steam; opening the map again once
+the server is back signs in.
+
 The first line the server prints must say `steam=true`. If it says
 `steam=false`, it did not get the key.
 

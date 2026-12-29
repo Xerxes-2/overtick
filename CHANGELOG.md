@@ -2,6 +2,18 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- While systemd restarts the server, players wait instead of being refused, which made the official
+  client sign them out if they opened another page. The NixOS module does this; in your own unit, set
+  `FileDescriptorStoreMax=1` and use `systemctl restart`, not `stop` and `start`.
+
+**Tests and simulators**
+
+- `overtick_server::serve` takes a listener instead of an address.
+
 ## 0.2.11 — 2026-12-29
 
 **Servers**

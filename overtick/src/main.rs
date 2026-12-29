@@ -2,6 +2,7 @@
 
 mod admin;
 mod bot;
+mod port;
 mod scenario;
 
 use std::{
@@ -15,6 +16,7 @@ use std::{
 
 use base64::Engine as _;
 use clap::{Args, Parser, Subcommand};
+use listenfd::ListenFd;
 use overtick_engine::{
     LoadedScreepsWorld, SectorConfig, SimRunner, World, WorldLoadError, generate_sector_world,
     load_screeps_world_json,
@@ -255,8 +257,13 @@ fn run_bench_command(cfg: BenchArgs) {
 }
 
 fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
+    // Changes the environment, so before any thread starts.
+    let held = ListenFd::from_env();
     cfg.tick_ms = cfg.tick_ms.max(1);
     let store = cfg.db_path.as_ref().map(WorldStore::open).transpose()?;
+    // Before any bot: its process would inherit what systemd passed.
+    let listener = port::listen(cfg.bind, held)
+        .map_err(|source| ServerError::Bind { addr: cfg.bind, source })?;
     let loaded = cfg.load.as_ref().map(|path| load_world_file(path, cfg.tick_ms)).transpose()?;
     if loaded.is_some()
         && store.as_ref().map(WorldStore::load_world).transpose()?.flatten().is_some()
@@ -318,7 +325,7 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
                 Err(e) => eprintln!("`overtick admin` will not work: {e}"),
             }
         }
-        overtick_server::serve(state, cfg.bind, Duration::from_millis(cfg.tick_ms)).await
+        overtick_server::serve(state, listener, Duration::from_millis(cfg.tick_ms)).await
     })?;
     Ok(())
 }
