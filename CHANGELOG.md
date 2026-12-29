@@ -2,7 +2,7 @@
 
 What a bot or a server owner has to change, newest first.
 
-## 0.2.8 — Unreleased
+## 0.2.8 — 2026-12-29
 
 **Bots**
 
@@ -24,12 +24,12 @@ What a bot or a server owner has to change, newest first.
 
 **Servers**
 
+- Upgrade a server with players you do not know: this release closes ways for one player to stop it
+  or to exhaust its memory.
 - JavaScript bots have the official `console.addVisual`. `bridge.js` draws and records the blackbox
   with it, so such bots showed no visuals and were never recorded.
 - A server with many busy rooms takes about a third less CPU: replays are written from what changed
   in a room instead of all that is in it.
-- Upgrade a server with players you do not know: this release closes ways for one player to stop it
-  or to exhaust its memory.
 - `serve` exits with an error when its ticks stop after an internal error, instead of standing
   still. Have a supervisor restart it.
 - Editing a path of a `Memory` the server cannot parse fails with a console error. It used to
