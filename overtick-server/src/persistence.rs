@@ -10,7 +10,10 @@ use overtick_types::{
     Flag, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomStatusInfo,
     UserId, UserState,
 };
-use redb::{Database, Key, ReadableDatabase, ReadableTable, TableDefinition, Value as RedbValue};
+use redb::{
+    Database, Key, ReadableDatabase, ReadableTable, TableDefinition, Value as RedbValue,
+    WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -75,6 +78,16 @@ pub(crate) struct NewAccount<'a> {
     pub email_lower: Option<&'a str>,
     pub steam_id: Option<u64>,
     pub token: &'a str,
+}
+
+pub(crate) struct WorldSave<'a> {
+    pub world: &'a World,
+    /// `None` writes every room.
+    pub dirty_rooms: Option<&'a BTreeSet<RoomName>>,
+    pub memories: &'a BTreeMap<UserId, Vec<u8>>,
+    pub segments: &'a BTreeMap<UserId, PersistedUserSegments>,
+    pub extras: Option<&'a PersistedUserExtras>,
+    pub account: Option<&'a NewAccount<'a>>,
 }
 
 /// Backend `users` / `users.messages` / `users.code` fields outside the world.
@@ -181,122 +194,50 @@ impl WorldStore {
         self.db.as_ref().ok_or(StorageError::Storage(redb::StorageError::DatabaseClosed))
     }
 
-    /// Atomically persists `World` metadata, dirty rooms, user memories, and user segments
-    /// in a single ACID `redb` write transaction so crashes never split world vs memory state.
-    pub fn save_world_atomic(
-        &self,
-        world: &World,
-        dirty_rooms: Option<&BTreeSet<RoomName>>,
-        memories: &BTreeMap<UserId, Vec<u8>>,
-        segments: &BTreeMap<UserId, PersistedUserSegments>,
-    ) -> Result<(), StorageError> {
+    /// Writes `save` in a single transaction, so a crash never splits what belongs together.
+    pub(crate) fn save_atomic(&self, save: &WorldSave<'_>) -> Result<(), StorageError> {
+        let world = save.world;
         let meta_bytes = encode_world_meta(world)?;
-        let encoded_segments: Vec<(UserId, Vec<u8>)> = segments
+        let rooms = match save.dirty_rooms {
+            Some(dirty) => encode_selected_rooms(world, dirty.iter().copied())?,
+            None => encode_selected_rooms(world, world.rooms.keys().copied())?,
+        };
+        let segments: Vec<(UserId, Vec<u8>)> = save
+            .segments
             .iter()
             .map(|(&uid, seg)| postcard::to_allocvec(seg).map(|b| (uid, b)))
             .collect::<Result<_, _>>()?;
-
-        let (rooms_to_write, rooms_to_delete) = match dirty_rooms {
-            Some(dirty) => (
-                encode_selected_rooms(world, dirty.iter().copied())?,
-                dirty
-                    .iter()
-                    .filter(|r| !world.rooms.contains_key(r))
-                    .map(|&r| pack_room_key(r))
-                    .collect::<Vec<_>>(),
-            ),
-            None => (encode_selected_rooms(world, world.rooms.keys().copied())?, Vec::new()),
-        };
+        let extras = save.extras.map(simd_json::serde::to_vec).transpose()?;
 
         let tx = self.db()?.begin_write()?;
+        tx.open_table(META_TABLE)?.insert(META_KEY, meta_bytes.as_slice())?;
         {
-            let mut mtbl = tx.open_table(META_TABLE)?;
-            mtbl.insert(META_KEY, meta_bytes.as_slice())?;
-
             let mut rtbl = tx.open_table(ROOMS_TABLE)?;
-            if dirty_rooms.is_none() {
-                let live_keys: BTreeSet<i32> =
-                    world.rooms.keys().map(|&r| pack_room_key(r)).collect();
-                let stale: Vec<i32> = rtbl
-                    .iter()?
-                    .filter_map(|e| e.ok().map(|(k, _)| k.value()))
-                    .filter(|k| !live_keys.contains(k))
-                    .collect();
-                for k in stale {
-                    let _ = rtbl.remove(k)?;
+            match save.dirty_rooms {
+                Some(dirty) => {
+                    for &gone in dirty.iter().filter(|r| !world.rooms.contains_key(r)) {
+                        rtbl.remove(pack_room_key(gone))?;
+                    }
                 }
+                None => rtbl.retain(|_, _| false)?,
             }
-            for k in &rooms_to_delete {
-                let _ = rtbl.remove(*k)?;
-            }
-            for (key, bytes) in &rooms_to_write {
+            for (key, bytes) in &rooms {
                 rtbl.insert(*key, bytes.as_slice())?;
             }
-            if !memories.is_empty() {
-                let mut mem_tbl = tx.open_table(MEMORY_TABLE)?;
-                for (&uid, bytes) in memories {
-                    mem_tbl.insert(uid.0, bytes.as_slice())?;
-                }
+            let mut mem_tbl = tx.open_table(MEMORY_TABLE)?;
+            for (&uid, bytes) in save.memories {
+                mem_tbl.insert(uid.0, bytes.as_slice())?;
             }
-            if !encoded_segments.is_empty() {
-                let mut seg_tbl = tx.open_table(SEGMENTS_TABLE)?;
-                for (uid, bytes) in &encoded_segments {
-                    seg_tbl.insert(uid.0, bytes.as_slice())?;
-                }
+            let mut seg_tbl = tx.open_table(SEGMENTS_TABLE)?;
+            for (uid, bytes) in &segments {
+                seg_tbl.insert(uid.0, bytes.as_slice())?;
             }
         }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Atomically persists a newly registered user (`META_TABLE`, `ROOMS_TABLE` delta/full,
-    /// password, email, and auth token) in a single write transaction so a crash never splits
-    /// `META_TABLE` from `ROOMS_TABLE` or leaves an orphaned token without `UserState`.
-    pub(crate) fn save_new_user_atomic(
-        &self,
-        world: &World,
-        dirty_rooms: Option<&BTreeSet<RoomName>>,
-        account: NewAccount<'_>,
-    ) -> Result<(), StorageError> {
-        let NewAccount { user, password, email_lower, steam_id, token } = account;
-        let meta_bytes = encode_world_meta(world)?;
-        let (rooms_to_write, rooms_to_delete) = match dirty_rooms {
-            Some(dirty) => (
-                encode_selected_rooms(world, dirty.iter().copied())?,
-                dirty
-                    .iter()
-                    .filter(|r| !world.rooms.contains_key(r))
-                    .map(|&r| pack_room_key(r))
-                    .collect::<Vec<_>>(),
-            ),
-            None => (encode_selected_rooms(world, world.rooms.keys().copied())?, Vec::new()),
-        };
-        let tx = self.db()?.begin_write()?;
-        {
-            let mut mtbl = tx.open_table(META_TABLE)?;
-            mtbl.insert(META_KEY, meta_bytes.as_slice())?;
-            let mut rtbl = tx.open_table(ROOMS_TABLE)?;
-            for k in &rooms_to_delete {
-                let _ = rtbl.remove(*k)?;
-            }
-            for (key, bytes) in &rooms_to_write {
-                rtbl.insert(*key, bytes.as_slice())?;
-            }
-            if let Some(rec) = password {
-                let mut ptbl = tx.open_table(PASSWORD_TABLE)?;
-                ptbl.insert(user.0, rec.as_slice())?;
-            }
-            if let Some(email) = email_lower
-                && !email.is_empty()
-            {
-                let mut etbl = tx.open_table(EMAIL_TABLE)?;
-                etbl.insert(email, user.0)?;
-            }
-            if let Some(id) = steam_id {
-                tx.open_table(STEAM_TABLE)?.insert(id, user.0)?;
-            }
-            let mut ttbl = tx.open_table(TOKEN_TABLE)?;
-            ttbl.insert(token, user.0)?;
+        if let Some(bytes) = &extras {
+            tx.open_table(USER_EXTRAS_TABLE)?.insert(META_KEY, bytes.as_slice())?;
+        }
+        if let Some(account) = save.account {
+            insert_account(&tx, account)?;
         }
         tx.commit()?;
         Ok(())
@@ -396,38 +337,6 @@ impl WorldStore {
         Ok(())
     }
 
-    pub fn save_user_js(&self, user: UserId, modules: &JsModuleBundle) -> Result<(), StorageError> {
-        let mut text_mods: BTreeMap<String, String> = BTreeMap::new();
-        let mut bin_mods: BTreeMap<String, String> = BTreeMap::new();
-        for (name, entry) in modules {
-            match entry {
-                JsModule::Text(src) => {
-                    text_mods.insert(name.clone(), src.clone());
-                }
-                JsModule::Binary { binary } => {
-                    bin_mods.insert(name.clone(), binary.clone());
-                }
-            }
-        }
-        let encoded_text = postcard::to_allocvec(&text_mods)?;
-        let encoded_bin = postcard::to_allocvec(&bin_mods)?;
-        let tx = self.db()?.begin_write()?;
-        {
-            let mut jtbl = tx.open_table(JS_TABLE)?;
-            jtbl.insert(user.0, encoded_text.as_slice())?;
-            let mut btbl = tx.open_table(JS_BIN_TABLE)?;
-            if bin_mods.is_empty() {
-                let _ = btbl.remove(user.0)?;
-            } else {
-                btbl.insert(user.0, encoded_bin.as_slice())?;
-            }
-            let mut wtbl = tx.open_table(WASM_TABLE)?;
-            let _ = wtbl.remove(user.0)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     pub fn list_user_wasms(&self) -> Result<Vec<(UserId, Vec<u8>)>, StorageError> {
         self.scan_entries(WASM_TABLE, |k, v| (UserId(k), v.to_vec()))
     }
@@ -444,6 +353,7 @@ impl WorldStore {
         Ok(out)
     }
 
+    /// Scripts of players from before there were branches.
     pub fn list_user_js(&self) -> Result<Vec<(UserId, JsModuleBundle)>, StorageError> {
         let text_rows: Vec<(UserId, BTreeMap<String, String>)> = self.scan_decoded(JS_TABLE)?;
         let bin_rows: BTreeMap<UserId, BTreeMap<String, String>> =
@@ -466,6 +376,7 @@ impl WorldStore {
         &self,
         user: UserId,
         data: &UserCodeBranches,
+        replaces_wasm: bool,
     ) -> Result<(), StorageError> {
         let stored = StoredUserBranches {
             active_branch: data.active_branch.clone(),
@@ -492,6 +403,9 @@ impl WorldStore {
         {
             tx.open_table(BRANCHES_TABLE)?.insert(user.0, bytes.as_slice())?;
             tx.open_table(ACTIVE_SIM_TABLE)?.insert(user.0, data.active_sim.as_str())?;
+            if replaces_wasm {
+                tx.open_table(WASM_TABLE)?.remove(user.0)?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -535,11 +449,6 @@ impl WorldStore {
 
     pub fn list_user_segments(&self) -> Result<Vec<(UserId, PersistedUserSegments)>, StorageError> {
         self.scan_decoded(SEGMENTS_TABLE)
-    }
-
-    pub fn save_user_extras(&self, extras: &PersistedUserExtras) -> Result<(), StorageError> {
-        let bytes = simd_json::serde::to_vec(extras)?;
-        self.put_entry(USER_EXTRAS_TABLE, META_KEY, bytes.as_slice())
     }
 
     pub fn load_user_extras(&self) -> Result<PersistedUserExtras, StorageError> {
@@ -619,7 +528,28 @@ impl WorldStore {
     }
 }
 
+fn insert_account(tx: &WriteTransaction, account: &NewAccount<'_>) -> Result<(), StorageError> {
+    let NewAccount { user, password, email_lower, steam_id, token } = *account;
+    if let Some(record) = password {
+        tx.open_table(PASSWORD_TABLE)?.insert(user.0, record.as_slice())?;
+    }
+    if let Some(email) = email_lower.filter(|e| !e.is_empty()) {
+        tx.open_table(EMAIL_TABLE)?.insert(email, user.0)?;
+    }
+    if let Some(id) = steam_id {
+        tx.open_table(STEAM_TABLE)?.insert(id, user.0)?;
+    }
+    tx.open_table(TOKEN_TABLE)?.insert(token, user.0)?;
+    Ok(())
+}
+
 fn open_database(path: &Path) -> Result<Database, StorageError> {
+    // It holds tokens and the players' code. An existing file keeps the mode its owner chose.
+    #[cfg(unix)]
+    let _ = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+    };
     let db = Database::create(path)?;
     let tx = db.begin_write()?;
     {

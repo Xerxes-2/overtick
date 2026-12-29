@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicUsize;
+
 use axum::{
     Router,
     extract::State,
@@ -19,7 +21,7 @@ use crate::{
         parse_uint,
     },
     http_extra::{api_user_power_creeps, js_to_number},
-    runtime::{ServerError, ServerState},
+    runtime::{CodeTurn, Permit, ServerError, ServerState},
 };
 
 type ApiResult = Result<Value, ServerError>;
@@ -42,7 +44,7 @@ pub(crate) fn mount_game_routes(router: Router<ServerState>) -> Router<ServerSta
         .route("/api/game/remove-invader", post(api_remove_invader))
 }
 
-fn respond(result: ApiResult) -> (StatusCode, Json<Value>) {
+pub(crate) fn respond(result: ApiResult) -> (StatusCode, Json<Value>) {
     match result {
         Ok(mut body) => {
             let _ = body.insert("ok", 1);
@@ -61,6 +63,44 @@ pub(crate) fn authed(
         Some(uid) => respond(f(uid)),
         None => (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))),
     }
+}
+
+pub(crate) async fn code_change(
+    state: ServerState,
+    headers: &HeaderMap,
+    f: impl FnOnce(&ServerState, &CodeTurn) -> ApiResult + Send + 'static,
+) -> (StatusCode, Json<Value>) {
+    // Queued here, as the other threads run in no fixed order. Basic auth is checked on one before
+    // this, so its requests may still swap.
+    match extract_auth_user(&state, headers).map(|uid| state.queue_code_change(uid)) {
+        Some(Ok(turn)) => respond_blocking(move || f(&state, &turn)).await,
+        Some(Err(e)) => respond(Err(e)),
+        None => (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))),
+    }
+}
+
+pub(crate) async fn respond_blocking(
+    work: impl FnOnce() -> ApiResult + Send + 'static,
+) -> (StatusCode, Json<Value>) {
+    respond(blocking(work).await.flatten())
+}
+
+/// Runs what computes long, or waits for a tick's bots or a save, off the one thread that serves
+/// everyone.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ServerError> {
+    // With its 256 threads all taken, compio would wait for one on the thread that serves everyone.
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    let running = Permit::up_to(128, &RUNNING).ok_or(reject("the server is busy, try again"))?;
+    // A `JoinHandle` is not `Send`, which handlers have to be.
+    let (tx, rx) = futures_channel::oneshot::channel();
+    compio::runtime::spawn_blocking(move || {
+        let _running = running;
+        let _ = tx.send(work());
+    })
+    .detach();
+    rx.await.map_err(|_| reject("internal error"))
 }
 
 const fn reject(msg: &'static str) -> ServerError {

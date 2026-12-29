@@ -177,7 +177,8 @@ fn execute(command: AdminCommand, state: &ServerState, dir: &Path) -> Reply {
             registration(state).to_owned()
         }
         AdminCommand::Backup { .. } => {
-            let copy = dir.join(format!("{BACKUP_PREFIX}{}", generate_token()));
+            let copy = dir
+                .join(format!("{BACKUP_PREFIX}{}", generate_token().map_err(|e| e.to_string())?));
             state.backup(&copy).map_err(|e| {
                 let _ = fs::remove_file(&copy);
                 refused(e)

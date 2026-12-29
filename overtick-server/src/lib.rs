@@ -36,7 +36,8 @@ pub use crate::{
     http::build_router,
     persistence::{StorageError, WorldStore},
     runtime::{
-        MemoryEdit, PlayerSummary, SeatedBot, ServerConfig, ServerError, ServerState, WasmDigest,
+        CodeTurn, MemoryEdit, PlayerSummary, SeatedBot, ServerConfig, ServerError, ServerState,
+        WasmDigest,
     },
     steam::SteamConfig,
 };
@@ -57,24 +58,37 @@ pub async fn serve(
     let stop_flag = Arc::clone(&stop);
     let tick_state = state.clone();
     state.set_tick_interval(tick_interval);
-    let tick_thread = std::thread::spawn(move || run_ticks(&tick_state, &stop_flag));
+    let (ticking, ticks_ended) = futures_channel::oneshot::channel::<()>();
+    let tick_thread = std::thread::spawn(move || {
+        // Dropped even by a panic.
+        let _ticking = ticking;
+        run_ticks(&tick_state, &stop_flag);
+    });
 
-    serve_until_shutdown(listener, app).await?;
+    let served = serve_until_shutdown(listener, app, ticks_ended).await;
 
     stop.store(true, Ordering::Relaxed);
-    let _ = tick_thread.join();
+    let ticks_stopped = tick_thread.join().is_err() || state.is_broken();
     state.settle_memory_edits();
     let saved = state.flush_snapshot();
     state.finish_room_history();
+    served?;
+    if ticks_stopped {
+        if let Err(e) = saved {
+            eprintln!("Nothing since the last periodic save could be saved: {e}");
+        }
+        return Err(ServerError::TicksStopped);
+    }
     saved?;
     Ok(())
 }
 
+/// Ends early only when the state is broken: a supervisor can then restart the server.
 fn run_ticks(state: &ServerState, stop: &AtomicBool) {
     // Sleeping no longer than this lets a new interval, a pause or a stop take effect soon.
     const MAX_SLEEP: Duration = Duration::from_millis(250);
     let mut last = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !state.is_broken() {
         if let Some(wait) = state.frozen_for() {
             std::thread::sleep(wait);
             state.refresh_frozen();
@@ -101,17 +115,21 @@ pub async fn serve_passive(state: ServerState, bind_addr: SocketAddr) -> Result<
         .await
         .map_err(|source| ServerError::Bind { addr: bind_addr, source })?;
     let app = build_router(state.clone());
-    serve_until_shutdown(listener, app).await?;
+    serve_until_shutdown(listener, app, std::future::pending::<()>()).await?;
     state.flush_snapshot()?;
     Ok(())
 }
 
 /// Open requests get a moment to finish: one that never does must not hold up the last save.
-async fn serve_until_shutdown(listener: TcpListener, app: axum::Router) -> std::io::Result<()> {
+async fn serve_until_shutdown(
+    listener: TcpListener,
+    app: axum::Router,
+    broken: impl Future + 'static,
+) -> std::io::Result<()> {
     const DRAIN: Duration = Duration::from_secs(3);
     let (stopping, stopped) = futures_channel::oneshot::channel();
     let signal = async move {
-        shutdown().await;
+        select(pin!(shutdown()), pin!(broken)).await;
         let _ = stopping.send(());
     };
     let serving = cyper_axum::serve(listener, app).with_graceful_shutdown(signal).into_future();

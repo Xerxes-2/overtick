@@ -44,6 +44,10 @@ use crate::config::{SandboxConfig, TickOutcome, WasmError, WasmTickResult};
 
 const EPOCH_MS: u64 = 5;
 
+/// Rust bots have two of about a thousand elements each.
+const MAX_TABLES: usize = 4;
+const MAX_TABLE_ELEMENTS: usize = 1 << 18;
+
 /// Shared Wasmtime engine with canonical NaNs, whose epoch advances every `EPOCH_MS`.
 #[derive(Clone)]
 pub struct WasmEngine {
@@ -185,7 +189,13 @@ impl WasmBotInstance {
         module: &Module,
         config: SandboxConfig,
     ) -> Result<InstantiatedGuest, WasmError> {
-        let limits = StoreLimitsBuilder::new().memory_size(config.max_memory_bytes).build();
+        // `memory_size` holds for each memory and counts no table.
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(config.max_memory_bytes)
+            .memories(1)
+            .tables(MAX_TABLES)
+            .table_elements(MAX_TABLE_ELEMENTS)
+            .build();
         let state = HostState {
             config,
             limits,

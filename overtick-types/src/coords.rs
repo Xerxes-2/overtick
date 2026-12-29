@@ -81,7 +81,16 @@ impl Direction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u16")]
 pub struct Pos(u16);
+
+impl TryFrom<u16> for Pos {
+    type Error = &'static str;
+
+    fn try_from(index: u16) -> Result<Self, Self::Error> {
+        Self::from_index(index).ok_or("no such tile")
+    }
+}
 
 impl Pos {
     #[must_use]

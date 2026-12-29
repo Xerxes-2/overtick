@@ -10,6 +10,7 @@ What a bot or a server owner has to change, newest first.
   Copy the new file into your bot.
 - The blackbox records the tick a bot panics in, once the bot is built with the new SDK. Call
   `set_blackbox` first in the tick. A panic hook of your own replaces this.
+- A raw `.wasm` bot may have one memory and up to 4 tables of 262,144 elements each.
 
 **Blackbox**
 
@@ -27,6 +28,24 @@ What a bot or a server owner has to change, newest first.
   with it, so such bots showed no visuals and were never recorded.
 - A server with many busy rooms takes about a third less CPU: replays are written from what changed
   in a room instead of all that is in it.
+- Upgrade a server with players you do not know: this release closes ways for one player to stop it
+  or to exhaust its memory.
+- `serve` exits with an error when its ticks stop after an internal error, instead of standing
+  still. Have a supervisor restart it.
+- Editing a path of a `Memory` the server cannot parse fails with a console error. It used to
+  replace all of it, also for bots that keep their own binary format there.
+- A player can place a spawn 180 seconds after a respawn at the earliest, as on the official server.
+  Not so while the world is paused or has yet to start.
+- Everything a save writes is one transaction, a sign-up included, and a failed sign-up leaves no
+  player behind whose name is then taken.
+- An upload or branch switch that fails changes nothing. The code a player had goes on running.
+- A new database can be read by its owner only. For an existing one: `chmod 600 world.redb`.
+- The log names players whose saved code does not start after a restart.
+- `--wasm-only` accepts the keyframe request of `overtick-blackbox`.
+- One player can keep 64 MB of code in all branches, send 4 uploads at a time and queue 1000 room
+  actions and 1000 others a tick from the client. A client that reads nothing for 30 seconds is
+  disconnected.
+- Passwords are checked one at a time. With 32 waiting, sign-ins get status 503.
 
 ## 0.2.7 — 2026-12-28
 

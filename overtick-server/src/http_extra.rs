@@ -18,7 +18,7 @@ use crate::{
         Json, Query, build_room_status_doc, extract_auth_user, iso_date, js_truthy, optional_name,
         parse_interior_pos, parse_room_name, tick_to_epoch_ms,
     },
-    http_game::authed,
+    http_game::{authed, respond_blocking},
     runtime::ServerState,
     steam::verify_ticket,
 };
@@ -111,10 +111,12 @@ async fn api_auth_steam_ticket(
         Ok(id) => id,
         Err(e) => return Json(json!({ "error": e })),
     };
-    match state.signin_with_steam(steam_id) {
-        Ok(token) => Json(json!({ "ok": 1, "token": token, "steamid": steam_id.to_string() })),
-        Err(e) => Json(json!({ "error": e.to_string() })),
-    }
+    let (_, body) = respond_blocking(move || {
+        let token = state.signin_with_steam(steam_id)?;
+        Ok(json!({ "token": token, "steamid": steam_id.to_string() }))
+    })
+    .await;
+    body
 }
 
 #[derive(Deserialize)]
@@ -905,16 +907,11 @@ async fn api_set_username(
     if let Err(e) = check_set_username(&req, has_username) {
         return (StatusCode::OK, Json(json!({ "error": e })));
     }
-    if req.email.as_deref().is_some_and(|e| state.email_exists(e)) {
-        return (StatusCode::OK, Json(json!({ "error": "email already exists" })));
-    }
-    let named = state
-        .rename_user(uid, &req.username)
-        .and_then(|()| req.email.as_deref().map_or(Ok(()), |e| state.set_user_email(uid, e)));
-    match named {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
-        Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
-    }
+    respond_blocking(move || {
+        state.rename_user(uid, &req.username, req.email.as_deref())?;
+        Ok(json!({}))
+    })
+    .await
 }
 
 #[derive(Deserialize)]

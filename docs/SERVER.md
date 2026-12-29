@@ -71,7 +71,7 @@ any replaces the module's defaults, `sector`, `director` and `tick-ms = 1000`.
 | `--tick-ms N` | Milliseconds per tick; the default is 200 |
 | `--season12` | Season 12 rules |
 | `--closed-registration` | Nobody new can make an account; see step 4 |
-| `--wasm-only` | Runs only bots uploaded as a raw `.wasm`. JavaScript uploads and console commands are refused; saved scripts stay, but do not run |
+| `--wasm-only` | Runs only bots uploaded as a raw `.wasm`. JavaScript uploads and console commands are refused, but for the keyframe request of the blackbox; saved scripts stay, but do not run |
 | `--start-at TIME` | Holds the world still until then; see below |
 | `--history-dir DIR`, `--history-ticks N` | Keeps room replays on disk, all of them or the last `N` ticks; see below |
 

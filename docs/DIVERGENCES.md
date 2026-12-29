@@ -121,8 +121,11 @@ ordering:
 | `place-spawn` location | `checkConstructionSpot` blocker list only | Also rejects non-constructible structures, sources, minerals and deposits on the tile | `overtick-server/src/runtime.rs` |
 | `world-size` | The square the rooms span (`calcWorldSize`) | The square around `(0, 0)` that holds them, as the client's map takes it; `Game.map.getWorldSize` stays official | `overtick-server/src/http.rs` |
 | `world-start-room` | Random owned room, else `W5N5` | Owned room, else first claimable room, else first world room (`W5N5` only for an empty world) | `overtick-server/src/http.rs` |
-| `POST /user/memory` | Hidden console expression run in the user's next tick | Applied before the next tick's bots run, even for users without code; a `gz:` string replaces raw memory bytes | `overtick-server/src/runtime.rs` |
+| `POST /user/memory` | Hidden console expression run in the user's next tick | Applied before the next tick's bots run, even for users without code; a `gz:` string replaces raw memory bytes. A `path` in a Memory the server cannot parse fails, and without a `path` such a Memory is replaced | `overtick-server/src/runtime.rs` |
 | `POST /user/memory-segment` | Written directly; a bot saving the same segment that tick overwrites it | Written directly; a write during a running tick wins over the bot's save | `overtick-server/src/runtime.rs` |
+| Actions of the client (`add-object-intent`, `add-global-intent` and the like) | Unbounded | At most 1000 for rooms and 1000 others a tick per user | `overtick-server/src/runtime.rs` |
+| Code | 5 MB per branch | 64 MB in all branches of a user, and 4 changes at a time | `overtick-server/src/runtime.rs` |
+| `place-spawn` within 180 s of a respawn | Refused | Refused, but not after a respawn before the world starts or while it is paused, nor once the server has restarted | `overtick-server/src/runtime.rs` |
 | Console queue | Unbounded | At most 32 pending commands per user; extras get `{error:"too many console commands"}` | `overtick-server/src/http.rs` |
 | Money history | `users.money` rows for deals, fees and fee refunds | Deals only (the engine logs no fee rows), as far back as the transaction log's purge leaves them; each row's `balance` is derived backwards from the current balance | `overtick-server/src/http_extra.rs` |
 | `/api/version` `users` | `active != 0`, `cpu > 0`, not a bot | Accounts with seated JS/Wasm code (native bots excluded) | `overtick-server/src/runtime.rs` |

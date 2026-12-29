@@ -63,26 +63,24 @@ impl RoomHistory {
     }
 
     /// Official `history.upload` needs the full snapshot at the base and stops at the first
-    /// missing tick, so a chunk only grows from its base without gaps.
-    pub(crate) fn record(&self, world: &World, rooms: &BTreeSet<RoomName>) {
+    /// missing tick, so a chunk only grows from its base without gaps. The finished ones are to
+    /// [`Self::pack`].
+    #[must_use]
+    pub(crate) fn record(&self, world: &World, rooms: &BTreeSet<RoomName>) -> Vec<ChunkKey> {
         let offset = world.time % HISTORY_CHUNK_SIZE;
         let base = world.time - offset;
-        let finished = {
-            let Ok(mut chunks) = self.chunks.lock() else {
-                return;
-            };
-            for (&name, room) in rooms.iter().filter_map(|name| world.rooms.get_key_value(name)) {
-                chunks.record_room((base, name), offset as usize, room);
-            }
-            if offset == 0 { chunks.recorded_before(base) } else { Vec::new() }
+        let Ok(mut chunks) = self.chunks.lock() else {
+            return Vec::new();
         };
-        if !finished.is_empty() {
-            self.pack(finished);
+        for (&name, room) in rooms.iter().filter_map(|name| world.rooms.get_key_value(name)) {
+            chunks.record_room((base, name), offset as usize, room);
         }
+        if offset == 0 { chunks.recorded_before(base) } else { Vec::new() }
     }
 
-    fn pack(&self, finished: Vec<ChunkKey>) {
-        if let Ok(packer) = self.packer.lock()
+    pub(crate) fn pack(&self, finished: Vec<ChunkKey>) {
+        if !finished.is_empty()
+            && let Ok(packer) = self.packer.lock()
             && let Some(packer) = packer.as_ref()
         {
             let _ = packer.finished.send(finished);
@@ -210,9 +208,9 @@ mod tests {
         let history = RoomHistory::start(None).unwrap();
         let rooms: BTreeSet<RoomName> = (0..ROOMS).map(|x| RoomName::from_coords(x, 0)).collect();
         let (first, last) = (*rooms.first().unwrap(), *rooms.last().unwrap());
-        history.record(&world_at(19), &rooms);
+        history.pack(history.record(&world_at(19), &rooms));
         for time in 20..=60 {
-            history.record(&world_at(time), &rooms);
+            history.pack(history.record(&world_at(time), &rooms));
         }
         while history.chunks.lock().unwrap().packed.len() < 2 * rooms.len() {
             thread::sleep(Duration::from_millis(1));
@@ -237,7 +235,7 @@ mod tests {
         let room = RoomName::from_coords(0, 0);
         let rooms = BTreeSet::from([room]);
         for time in [20, 21, 23, 24] {
-            history.record(&world_at(time), &rooms);
+            history.pack(history.record(&world_at(time), &rooms));
         }
         assert_eq!(history.ticks(room, 20).unwrap().as_object().unwrap().len(), 2);
     }
@@ -257,7 +255,7 @@ mod tests {
                 room.state.name = RoomName::from_coords(x, -1);
                 world.rooms.insert(room.name, room);
             }
-            first.record(&world, &rooms);
+            first.pack(first.record(&world, &rooms));
         }
         for &room in &rooms {
             expected.push((first.ticks(room, 20).unwrap(), first.ticks(room, 40).unwrap()));
@@ -273,7 +271,7 @@ mod tests {
         assert!(second.ticks(RoomName::from_coords(0, -1), 60).is_none());
 
         let pruning = RoomHistory::start(config(Some(20))).unwrap();
-        pruning.record(&world_at(60), &BTreeSet::from([RoomName::from_coords(0, 0)]));
+        pruning.pack(pruning.record(&world_at(60), &BTreeSet::from([RoomName::from_coords(0, 0)])));
         pruning.finish();
         assert!(second.ticks(RoomName::from_coords(0, -1), 20).is_none());
         assert!(second.ticks(RoomName::from_coords(0, -1), 40).is_some());

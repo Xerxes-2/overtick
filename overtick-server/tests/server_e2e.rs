@@ -14,7 +14,7 @@ use axum::{
 use compio::io::{AsyncReadExt, AsyncWriteExt};
 use overtick_engine::{RoomState, World};
 use overtick_server::{
-    MemoryEdit, ServerConfig, ServerState, SteamConfig, WorldStore, build_router,
+    CodeTurn, MemoryEdit, ServerConfig, ServerState, SteamConfig, WorldStore, build_router,
     hub::{ClientRx, client_channel},
 };
 use overtick_types::{
@@ -46,6 +46,10 @@ fn colony_wasm_bytes() -> &'static [u8] {
         assert!(status.success(), "building colony-bot.wasm failed");
         std::fs::read(target_dir.join("wasm32-unknown-unknown/release/colony_bot.wasm")).unwrap()
     })
+}
+
+fn turn(state: &ServerState, user: UserId) -> CodeTurn {
+    state.queue_code_change(user).unwrap()
 }
 
 fn make_server_world(user: UserId) -> (World, RoomName, RoomName) {
@@ -1168,6 +1172,7 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     state.place_spawn(alice, r1, Pos::new(25, 25).unwrap(), Some("A1")).unwrap();
     state.place_spawn(bob, r2, Pos::new(25, 25).unwrap(), Some("B1")).unwrap();
     assert_eq!(status_of(alice_tok.clone()).await, "normal");
+    let spawned = state.world_clone();
 
     // Remove Alice's spawn while keeping her owned controller -> "lost"
     let mut w_lost = state.world_clone();
@@ -1193,8 +1198,10 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(status_of(alice_tok.clone()).await, "empty");
 
-    // Re-place Alice spawn for visual & WS tests
-    state.place_spawn(alice, r1, Pos::new(25, 25).unwrap(), Some("A1")).unwrap();
+    // Official `place-spawn` waits 180 s: each respawn leaves the last spawn's energy in a ruin.
+    let again = state.place_spawn(alice, r1, Pos::new(25, 25).unwrap(), Some("A1"));
+    assert_eq!(again.unwrap_err().to_string(), "too soon after last respawn");
+    state.sync_world_snapshot(spawned);
 
     // 2. Per-user RoomVisual isolation + Game.map.visual streaming
     let cid_alice = state.alloc_client_id();
@@ -1261,8 +1268,8 @@ async fn world_status_per_user_visuals_map_visual_and_ws_channels() {
     let code_msg = code_rx.try_recv().unwrap();
     assert!(code_msg.contains("/code") && code_msg.contains("timestamp"), "code_msg={code_msg}");
 
-    state.clone_user_branch(alice, Some("default"), "prod", None).unwrap();
-    state.set_active_branch(alice, "prod").unwrap();
+    state.clone_user_branch(&turn(&state, alice), Some("default"), "prod", None).unwrap();
+    state.set_active_branch(&turn(&state, alice), "prod", false).unwrap();
     let br_msg = br_rx.try_recv().unwrap();
     assert!(br_msg.contains("/set-active-branch") && br_msg.contains("prod"), "br_msg={br_msg}");
 
@@ -3561,6 +3568,8 @@ async fn wasm_only_runs_no_javascript_and_keeps_saved_scripts() {
         let answer = post_json(&app, &token, uri, &body).await;
         assert_eq!(answer["error"], "this server runs only .wasm bots", "{uri}");
     }
+    let keyframe = json!({ "expression": overtick_wire::record::KEYFRAME_EXPRESSION });
+    assert_eq!(post_json(&app, &token, "/api/user/console", &keyframe).await["ok"], 1);
     state.step_once();
     assert_eq!(state.recent_logs(alice), Vec::<String>::new());
     drop((app, state));
@@ -3589,7 +3598,7 @@ fn a_new_branch_leaves_a_wasm_bot_seated_after_a_restart() {
     };
     let state = start();
     state.upload_user_wasm(alice, colony_wasm_bytes()).unwrap();
-    state.clone_user_branch(alice, None, "notes", None).unwrap();
+    state.clone_user_branch(&turn(&state, alice), None, "notes", None).unwrap();
     state.flush_snapshot().unwrap();
     drop(state);
     let state = start();
@@ -3646,8 +3655,10 @@ fn memory_edits_of_one_tick_are_bounded() {
 
     state.queue_memory_edit(alice, MemoryEdit::Raw(b"not json".to_vec())).unwrap();
     set("a.b", Value::from(1)).unwrap();
+    set("a", Value::from(1)).unwrap();
     state.step_once();
     assert_eq!(state.raw_memory(alice), b"not json", "an edit that throws changes nothing");
+    assert!(state.recent_logs(alice).iter().any(|l| l.contains("not JSON")));
 
     for i in 0..100 {
         set("n", Value::from(i)).unwrap();
@@ -3701,4 +3712,120 @@ async fn a_client_that_does_not_read_is_dropped() {
 
 fn drain_count(rx: &mut ClientRx) -> usize {
     std::iter::from_fn(|| rx.try_recv()).count()
+}
+
+#[test]
+fn the_code_of_a_player_is_bounded() {
+    let alice = UserId(1);
+    let (world, ..) = make_server_world(alice);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let script = |c: &str| {
+        let source = c.repeat(15 * 1024 * 1024);
+        std::collections::BTreeMap::from([(
+            "notes".to_owned(),
+            overtick_server::JsModule::Text(source),
+        )])
+    };
+    for branch in ["a", "b", "c", "d"] {
+        state.clone_user_branch(&turn(&state, alice), None, branch, Some(script(branch))).unwrap();
+    }
+    assert!(state.clone_user_branch(&turn(&state, alice), None, "e", Some(script("e"))).is_err());
+    assert_eq!(state.resolve_branch(alice, Some("e")), None, "a refused branch does not show");
+    state.clone_user_branch(&turn(&state, alice), None, "a", Some(script("z"))).unwrap();
+    state.delete_user_branch(&turn(&state, alice), "b").unwrap();
+}
+
+#[test]
+fn queued_client_actions_are_bounded() {
+    let alice = UserId(1);
+    let (world, room, _) = make_server_world(alice);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let destroy = || {
+        overtick_types::Intent::Room(overtick_types::RoomAction::DestroyStructure(ObjId::from_u64(
+            2,
+        )))
+    };
+    for _ in 0..1000 {
+        state.queue_ui_intent(alice, room, destroy()).unwrap();
+    }
+    assert!(state.queue_ui_intent(alice, room, destroy()).is_err());
+}
+
+#[compio::test]
+async fn basic_auth_signs_in_and_its_header_cannot_be_forged() {
+    let alice = UserId(1);
+    let (world, ..) = make_server_world(alice);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    state.set_user_password(alice, "secret").unwrap();
+    let app = build_router(state);
+    let ask = |name: &'static str, value: &'static str| {
+        let req = Request::builder().uri("/api/auth/me").header(name, value);
+        http_call(app.clone(), req.body(Body::empty()).unwrap())
+    };
+    // alice:secret, then alice:wrong
+    let (status, me) = ask("authorization", "Basic YWxpY2U6c2VjcmV0").await;
+    assert_eq!((status, me["username"].as_str()), (StatusCode::OK, Some("alice")));
+    let (status, _) = ask("authorization", "Basic YWxpY2U6d3Jvbmc=").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = ask("x-overtick-basic-user", "1").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A crash right after a sign-up must not find the new rooms with the old memories.
+#[test]
+fn a_registration_saves_memories_with_the_world() {
+    let alice = UserId(1);
+    let db = std::env::temp_dir().join(format!("overtick-atomic-{}.redb", std::process::id()));
+    let (world, ..) = make_server_world(alice);
+    let store = WorldStore::open(&db).unwrap();
+    let state = ServerState::new(world, Some(store), ServerConfig::default()).unwrap();
+    state.flush_snapshot().unwrap();
+    state.queue_memory_edit(alice, MemoryEdit::Set("n".into(), Value::from(7))).unwrap();
+    state.step_once();
+    state.register_or_signin("newbie").unwrap();
+    drop(state);
+    let store = WorldStore::open(&db).unwrap();
+    assert_eq!(store.load_world().unwrap().unwrap().time, 11);
+    assert_eq!(store.list_user_memories().unwrap(), [(alice, br#"{"n":7}"#.to_vec())]);
+    drop(store);
+    std::fs::remove_file(&db).unwrap();
+}
+
+struct Broken;
+
+impl overtick_engine::Bot for Broken {
+    fn tick(
+        &mut self,
+        _: &overtick_engine::WorldSnapshot<'_>,
+        _: &mut overtick_engine::IntentSink<'_>,
+    ) {
+        panic!("an internal error");
+    }
+}
+
+#[test]
+fn a_server_whose_ticks_die_stops_with_an_error() {
+    let alice = UserId(1);
+    let (world, ..) = make_server_world(alice);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    state.seat_native_bot(alice, "alice", Box::new(Broken));
+    let (tx, served) = mpsc::channel();
+    std::thread::spawn(move || {
+        let serving =
+            overtick_server::serve(state, "127.0.0.1:0".parse().unwrap(), Duration::from_millis(5));
+        let _ = tx.send(compio::runtime::Runtime::new().unwrap().block_on(serving));
+    });
+    let result = served.recv_timeout(Duration::from_secs(20)).expect("the server stops");
+    assert!(matches!(result, Err(overtick_server::ServerError::TicksStopped)), "{result:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_database_is_for_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let db = std::env::temp_dir().join(format!("overtick-mode-{}.redb", std::process::id()));
+    drop(WorldStore::open(&db).unwrap());
+    let mode = std::fs::metadata(&db).unwrap().permissions().mode();
+    std::fs::remove_file(&db).unwrap();
+    assert_eq!(mode & 0o777, 0o600);
 }

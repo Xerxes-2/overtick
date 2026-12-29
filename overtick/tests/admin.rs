@@ -178,7 +178,7 @@ fn tokens_come_and_go_while_the_server_runs() {
     server.ok(&["backup", backup.to_str().expect("a printable path")]);
     let state = saved_state(&backup, World::new(1));
     assert_eq!([&first, &second, &last].map(|t| state.authenticate(t)), [None, None, Some(FRIEND)]);
-    assert_eq!(state.authenticate_basic("friend", "secret"), None);
+    assert!(state.authenticate_basic("friend", "secret").is_err());
 }
 
 #[test]

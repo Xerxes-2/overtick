@@ -21,11 +21,16 @@ use crate::{
     diff::{format_user_id, parse_user_id},
     gzip::{decode_gz_base64, encode_gz_base64, encode_zlib_base64},
     http_extra::mount_extra_routes,
+    http_game::{blocking, code_change, respond, respond_blocking},
     hub::{ClientTx, client_channel},
-    runtime::{MemoryEdit, ServerState},
+    runtime::{CodeTurn, MemoryEdit, ServerError, ServerState},
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// How long a client may take to read one frame.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Whom HTTP Basic Auth named; only `token_middleware` sets it.
+const BASIC_USER: HeaderName = HeaderName::from_static("x-overtick-basic-user");
 /// Clients send only sign-ins and channel names.
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -135,6 +140,7 @@ async fn token_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    req.headers_mut().remove(BASIC_USER);
     if !req.headers().contains_key("x-token")
         && let Some(tok) = extract_query_token(req.uri().query())
         && let Ok(hv) = HeaderValue::from_str(&tok)
@@ -147,6 +153,21 @@ async fn token_middleware(
         .and_then(|v| v.to_str().ok())
         .filter(|t| state.authenticate(t).is_some())
         .map(str::to_owned);
+    if !req.headers().contains_key("x-token")
+        && let Some(auth) = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some((name, password)) = auth::parse_basic_auth(auth)
+    {
+        match blocking(move || state.authenticate_basic(&name, &password)).await.flatten() {
+            Ok(user) => {
+                req.headers_mut().insert(BASIC_USER, HeaderValue::from(user.0));
+            }
+            Err(ServerError::InvalidCredentials) => {}
+            Err(e) => {
+                let body = Json(json!({ "error": e.to_string() }));
+                return (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+            }
+        }
+    }
     let mut resp = next.run(req).await;
     if let Some(tok) = valid_token
         && let Ok(hv) = HeaderValue::from_str(&tok)
@@ -357,12 +378,12 @@ async fn api_register_submit(
         return (StatusCode::OK, Json(json!({ "error": "invalid email" })));
     }
     let password = req.password.unwrap_or_default();
-    match state.register_user_with_password_and_email(&name, req.email.as_deref(), &password) {
-        Ok((uid, token)) => {
-            (StatusCode::OK, Json(json!({ "ok": 1, "_id": format_user_id(uid), "token": token })))
-        }
-        Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
-    }
+    respond_blocking(move || {
+        let email = req.email.as_deref();
+        let (uid, token) = state.register_user_with_password_and_email(&name, email, &password)?;
+        Ok(json!({ "_id": format_user_id(uid), "token": token }))
+    })
+    .await
 }
 
 async fn api_auth_signin(
@@ -371,24 +392,23 @@ async fn api_auth_signin(
 ) -> impl IntoResponse {
     let name = req.username.or(req.email).unwrap_or_default();
     let password = req.password.unwrap_or_default();
-    match state.signin_with_password(&name, &password) {
-        Ok((uid, token)) => {
-            (StatusCode::OK, Json(json!({ "ok": 1, "_id": format_user_id(uid), "token": token })))
-        }
-        Err(e) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": e.to_string() }))),
-    }
+    let signed_in = blocking(move || state.signin_with_password(&name, &password)).await.flatten();
+    let status = match &signed_in {
+        Ok(_) => StatusCode::OK,
+        Err(ServerError::InvalidCredentials) => StatusCode::UNAUTHORIZED,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let (_, body) = respond(
+        signed_in.map(|(uid, token)| json!({ "_id": format_user_id(uid), "token": token })),
+    );
+    (status, body)
 }
 
 pub(crate) fn extract_auth_user(state: &ServerState, headers: &HeaderMap) -> Option<UserId> {
     if let Some(token) = headers.get("x-token").and_then(|v| v.to_str().ok()) {
         return state.authenticate(token);
     }
-    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        && let Some((user, pass)) = auth::parse_basic_auth(auth_hdr)
-    {
-        return state.authenticate_basic(&user, &pass);
-    }
-    None
+    headers.get(BASIC_USER)?.to_str().ok()?.parse().ok().map(UserId)
 }
 
 async fn api_auth_me(State(state): State<ServerState>, headers: HeaderMap) -> impl IntoResponse {
@@ -507,13 +527,12 @@ async fn api_clone_branch(
     headers: HeaderMap,
     Json(req): Json<CloneBranchRequest>,
 ) -> impl IntoResponse {
-    let Some(uid) = extract_auth_user(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
-    };
-    match state.clone_user_branch(uid, req.branch.as_deref(), &req.new_name, req.default_modules) {
-        Ok(ts) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": ts }))),
-        Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
-    }
+    code_change(state, &headers, move |state, turn| {
+        let CloneBranchRequest { branch, new_name, default_modules } = req;
+        let ts = state.clone_user_branch(turn, branch.as_deref(), &new_name, default_modules)?;
+        Ok(json!({ "timestamp": ts }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -528,10 +547,11 @@ async fn api_delete_branch(
     headers: HeaderMap,
     Json(req): Json<BranchNameRequest>,
 ) -> impl IntoResponse {
-    crate::http_game::authed(&state, &headers, |uid| {
-        state.delete_user_branch(uid, &req.branch)?;
+    code_change(state, &headers, move |state, turn| {
+        state.delete_user_branch(turn, &req.branch)?;
         Ok(json!({ "timestamp": now_ms() }))
     })
+    .await
 }
 
 async fn api_set_active_branch(
@@ -539,18 +559,16 @@ async fn api_set_active_branch(
     headers: HeaderMap,
     Json(req): Json<BranchNameRequest>,
 ) -> impl IntoResponse {
-    let Some(uid) = extract_auth_user(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
-    };
     let sim = match req.active_name.as_deref() {
         Some("activeWorld") => false,
         Some("activeSim") => true,
         _ => return (StatusCode::OK, Json(json!({ "error": "invalid params" }))),
     };
-    match state.set_active_branch_named(uid, &req.branch, sim) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
-        Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
-    }
+    code_change(state, &headers, move |state, turn| {
+        state.set_active_branch(turn, &req.branch, sim)?;
+        Ok(json!({}))
+    })
+    .await
 }
 
 async fn api_user_respawn(
@@ -574,37 +592,28 @@ async fn api_user_code(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let Some(uid) = extract_auth_user(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
-    };
-    let result = if body.starts_with(b"\0asm") {
-        let ticket = state.next_seat_ticket();
-        let (tx, rx) = futures_channel::oneshot::channel();
-        compio::runtime::spawn_blocking(move || {
-            let _ = tx.send(state.upload_user_wasm_as(ticket, uid, &body));
-        })
-        .detach();
-        match rx.await {
-            Ok(result) => result.map(|()| now_ms()).map_err(|e| e.to_string()),
-            Err(_) => Err("compiling the module failed".to_owned()),
-        }
-    } else {
-        let mut raw = body.to_vec();
-        simd_json::from_slice::<JsCodeUpload>(&mut raw)
-            .map_err(|e| format!("expected raw .wasm or JSON {{ modules }}: {e}"))
-            .and_then(|req| {
-                let branch = state
-                    .resolve_branch(uid, req.branch.as_deref())
-                    .ok_or_else(|| "branch does not exist".to_owned())?;
-                state
-                    .upload_user_js_branch_patch(uid, &branch, &req.modules, req.hash)
-                    .map_err(|e| e.to_string())
-            })
-    };
-    match result {
-        Ok(ts_ms) => (StatusCode::OK, Json(json!({ "ok": 1, "timestamp": ts_ms }))),
-        Err(msg) => (StatusCode::OK, Json(json!({ "error": msg }))),
-    }
+    code_change(state, &headers, move |state, turn| {
+        let ts = if body.starts_with(b"\0asm") {
+            state.upload_wasm_in_turn(turn, &body)?;
+            now_ms()
+        } else {
+            upload_js(state, turn, &body)?
+        };
+        Ok(json!({ "timestamp": ts }))
+    })
+    .await
+}
+
+fn upload_js(state: &ServerState, turn: &CodeTurn, body: &[u8]) -> Result<u64, ServerError> {
+    let req: JsCodeUpload = simd_json::from_slice(&mut body.to_vec()).map_err(|e| {
+        ServerError::RejectedOwned(format!("expected raw .wasm or JSON {{ modules }}: {e}"))
+    })?;
+    // An earlier change may add, remove or activate a branch.
+    turn.wait()?;
+    let branch = state
+        .resolve_branch(turn.user, req.branch.as_deref())
+        .ok_or(ServerError::Rejected("branch does not exist"))?;
+    state.upload_js_in_turn(turn, &branch, &req.modules, req.hash)
 }
 
 async fn api_user_console(
@@ -1297,6 +1306,12 @@ fn parse_inbound_commands(raw: &str, sockjs: bool) -> Vec<String> {
     }
 }
 
+/// Without a limit, a client that stops reading keeps its connection, and what waits for it, for good.
+async fn send_text(socket: &mut WebSocket, text: String) -> bool {
+    let sent = compio::time::timeout(SEND_TIMEOUT, socket.send(Message::Text(text.into())));
+    matches!(sent.await, Ok(Ok(())))
+}
+
 async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) {
     if send_ws_handshake(&mut socket, sockjs).await.is_err() {
         return;
@@ -1325,7 +1340,7 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
         let keep_open = match event {
             WsEvent::Outbound(Some(outbound)) => {
                 let framed = format_outbound(&outbound, sockjs, conn.gzip_enabled);
-                socket.send(Message::Text(framed.into())).await.is_ok()
+                send_text(&mut socket, framed).await
             }
             WsEvent::Outbound(None)
             | WsEvent::Inbound(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => false,
@@ -1339,7 +1354,7 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
                 true
             }
             WsEvent::Inbound(Some(Ok(_))) => true,
-            WsEvent::Heartbeat => !sockjs || socket.send(Message::Text("h".into())).await.is_ok(),
+            WsEvent::Heartbeat => !sockjs || send_text(&mut socket, "h".to_owned()).await,
         };
         if !keep_open {
             break;

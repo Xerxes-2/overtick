@@ -2784,6 +2784,24 @@ fn run_js(world: &World, user: UserId, src: &str) -> overtick_runtime_v8::V8Tick
     bot.run_tick(world, user).unwrap()
 }
 
+/// A bot can replace `JSON`, so what the shim sends is not what it meant to send.
+#[test]
+fn a_position_off_the_room_is_refused_however_it_is_sent() {
+    let (world, user) = runtime_parity_world(1);
+    let src = r#"
+    module.exports.loop = function() {
+      const place = () => Game.rooms.W0N0.createConstructionSite(30, 30, STRUCTURE_ROAD);
+      const { stringify } = JSON;
+      JSON.stringify = (v) => stringify(v).replace(/"pos":\d+/, '"pos":60000');
+      const forged = place();
+      JSON.stringify = stringify;
+      console.log(`${forged} ${place()}`);
+    };
+    "#;
+    let res = run_js(&world, user, src);
+    assert_eq!(res.output.logs, [format!("{} 0", ErrorCode::InvalidArgs.as_i8())]);
+}
+
 #[test]
 fn builtins_match_the_official_node_26_v8() {
     let (world, user) = runtime_parity_world(1);

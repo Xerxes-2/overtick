@@ -179,6 +179,10 @@ fn wasm_tick_bills_intents_and_captures_logs() {
 /// Encodes a minimal valid Wasm module importing `overtick.*` and exporting `memory`,
 /// `overtick_alloc`, and `overtick_tick` with the given function body instructions for `overtick_tick`.
 fn build_minimal_wasm(tick_body: &[u8]) -> Vec<u8> {
+    build_wasm(tick_body, &[1, 0x70, 0x00, 0], &[1, 0x00, 1])
+}
+
+fn build_wasm(tick_body: &[u8], tables: &[u8], memories: &[u8]) -> Vec<u8> {
     fn push_vec(out: &mut Vec<u8>, bytes: &[u8]) {
         push_uleb(out, bytes.len() as u32);
         out.extend_from_slice(bytes);
@@ -238,9 +242,8 @@ fn build_minimal_wasm(tick_body: &[u8]) -> Vec<u8> {
     funcs.push(1);
     push_section(&mut wasm, 3, &funcs);
 
-    // Memory section (id 5): 1 page (64 KiB)
-    let mem = [1, 0x00, 1];
-    push_section(&mut wasm, 5, &mem);
+    push_section(&mut wasm, 4, tables);
+    push_section(&mut wasm, 5, memories);
 
     // Export section (id 7): memory, overtick_alloc, overtick_tick
     let mut exports = Vec::new();
@@ -302,6 +305,36 @@ fn memory_limit_blocks_oom_growth() {
 
     let res = bot.run_tick(&world, user).unwrap();
     assert_eq!(res.outcome, TickOutcome::GuestError(-1));
+}
+
+#[test]
+fn tables_and_further_memories_are_limited_too() {
+    let engine = WasmEngine::new().unwrap();
+    let (world, _home, _hidden, user) = make_test_world();
+    for (elements, outcome) in
+        [([0x80, 0x80, 0x10], TickOutcome::Ok), ([0x81, 0x80, 0x10], TickOutcome::GuestError(-1))]
+    {
+        // table.grow 0 (ref.null func) (i32.const elements): the old size, 0, or -1.
+        let mut body = vec![0xd0, 0x70, 0x41];
+        body.extend(elements);
+        body.extend([0xfc, 0x0f, 0x00]);
+        let module = engine.compile(&build_minimal_wasm(&body)).unwrap();
+        let mut bot = module.instantiate(SandboxConfig::default()).unwrap();
+        assert_eq!(bot.run_tick(&world, user).unwrap().outcome, outcome);
+    }
+
+    let table = [0x70, 0x00, 0];
+    let four_tables = [&[4][..], &table.repeat(4)].concat();
+    let five_tables = [&[5][..], &table.repeat(5)].concat();
+    let one_memory = [1, 0x00, 1];
+    for (tables, memories, starts) in [
+        (&four_tables, &one_memory[..], true),
+        (&five_tables, &one_memory[..], false),
+        (&four_tables, &[2, 0x00, 1, 0x00, 1][..], false),
+    ] {
+        let module = engine.compile(&build_wasm(&[0x41, 0x00], tables, memories)).unwrap();
+        assert_eq!(module.instantiate(SandboxConfig::default()).is_ok(), starts);
+    }
 }
 
 #[test]

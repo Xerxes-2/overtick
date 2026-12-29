@@ -1,16 +1,19 @@
 mod admin;
+mod code_queue;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Mutex, MutexGuard, RwLock,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub use admin::PlayerSummary;
+use code_queue::CodeQueues;
+pub use code_queue::CodeTurn;
 use overtick_engine::{
     ChainedMod, DirectorConfig, GlobalValidationCtx, IntentSink, RuleMod, Season12Mod,
     UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot, validate_global_intent,
@@ -45,7 +48,7 @@ use crate::{
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
     persistence::{
         NewAccount, PersistedUserExtras, PersistedUserSegments, StorageError, UserCodeBranches,
-        WorldStore,
+        WorldSave, WorldStore,
     },
     steam::SteamConfig,
 };
@@ -106,6 +109,8 @@ pub enum ServerError {
     InvalidFlagName,
     #[error("flag limit reached")]
     FlagLimitReached,
+    #[error("the ticks stopped after an internal error")]
+    TicksStopped,
     #[error("world lock poisoned")]
     LockPoisoned,
     #[error("{0}")]
@@ -214,6 +219,21 @@ impl std::fmt::Debug for SeatedBot {
     }
 }
 
+pub(crate) struct Permit<'a>(&'a AtomicUsize);
+
+impl<'a> Permit<'a> {
+    pub(crate) fn up_to(max: usize, count: &'a AtomicUsize) -> Option<Self> {
+        let permit = Self(count);
+        (count.fetch_add(1, Ordering::Relaxed) < max).then_some(permit)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Thread-safe shared server kernel bridging the deterministic engine, Wasmtime sandboxes,
 /// on-demand JSON room diffs, HTTP/WebSocket handlers, and `redb` persistence.
 #[derive(Clone)]
@@ -254,6 +274,8 @@ struct BotTickBatch {
     updated_foreign_requests: BTreeMap<UserId, (String, Option<u8>)>,
 }
 
+const TOO_MANY_INTENTS: ServerError = ServerError::Rejected("too many actions in one tick");
+
 /// Official `JSON.stringify(value).length` limit of `POST /user/memory`.
 const MEMORY_EDIT_MAX_CHARS: usize = 1024 * 1024;
 const MAX_PENDING_MEMORY_EDITS: usize = 100;
@@ -261,6 +283,11 @@ const MAX_PENDING_MEMORY_EDITS: usize = 100;
 /// What one player's sent messages may take up; each save writes them all.
 const MAX_SENT_MESSAGES: usize = 1000;
 const MAX_SENT_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+
+const MAX_PASSWORDS_WAITING: usize = 32;
+const MAX_PENDING_UI_INTENTS: usize = 1000;
+/// Official `place-spawn` refuses this soon after `lastRespawnDate`.
+const RESPAWN_COOLDOWN: Duration = Duration::from_secs(180);
 
 /// A queued `POST /user/memory` request.
 #[derive(Debug, Clone)]
@@ -303,7 +330,7 @@ impl PendingMemoryEdits {
 fn apply_memory_edits(raw: Vec<u8>, edits: Vec<MemoryEdit>) -> (Vec<u8>, Vec<String>) {
     let mut errors = Vec::new();
     let mut replaced = None;
-    let mut root = None;
+    let mut root: Option<Option<Value>> = None;
     let mut edited = false;
     for edit in edits {
         let (path, value) = match edit {
@@ -312,19 +339,23 @@ fn apply_memory_edits(raw: Vec<u8>, edits: Vec<MemoryEdit>) -> (Vec<u8>, Vec<Str
                 continue;
             }
             MemoryEdit::Replace(value) => {
-                (root, edited) = (Some(lodash_extend_source(value)), true);
+                (root, edited) = (Some(Some(lodash_extend_source(value))), true);
                 continue;
             }
             MemoryEdit::Set(path, value) => (path, Some(value)),
             MemoryEdit::Delete(path) => (path, None),
         };
         let root = root.get_or_insert_with(|| memory_root(replaced.as_ref().unwrap_or(&raw)));
+        let Some(root) = root else {
+            errors.push("Error: Memory is not JSON this server can read: edit dropped".to_owned());
+            continue;
+        };
         match edit_memory_path(root, &path, value) {
             Ok(()) => edited = true,
             Err(e) => errors.push(e),
         }
     }
-    let new = root.filter(|_| edited).map(|root| root.encode().into_bytes()).or(replaced);
+    let new = root.flatten().filter(|_| edited).map(|root| root.encode().into_bytes()).or(replaced);
     match new {
         Some(new) if validate_raw_memory(&new).is_ok() => (new, errors),
         Some(_) => {
@@ -335,11 +366,13 @@ fn apply_memory_edits(raw: Vec<u8>, edits: Vec<MemoryEdit>) -> (Vec<u8>, Vec<Str
     }
 }
 
-fn memory_root(raw: &[u8]) -> Value {
-    simd_json::to_owned_value(&mut raw.to_vec())
-        .ok()
-        .filter(Value::is_object)
-        .unwrap_or_else(Value::object)
+/// `None` for what a bot keeps in a format of its own, or JSON only V8 reads: an edit would
+/// replace all of it.
+fn memory_root(raw: &[u8]) -> Option<Value> {
+    if raw.is_empty() {
+        return Some(Value::object());
+    }
+    simd_json::to_owned_value(&mut raw.to_vec()).ok()
 }
 
 /// lodash 3 `_.extend({}, source)`: object entries, array/string indices, nothing otherwise.
@@ -449,9 +482,13 @@ struct ServerInner {
     wasm_engine: WasmEngine,
     /// Not rayon's global pool: compiling there would hold up the bots of every tick.
     compile_pool: rayon::ThreadPool,
-    next_seat_ticket: AtomicU64,
-    /// Ticket of each user's latest seated code; locked while seating.
-    seat_tickets: Mutex<BTreeMap<UserId, u64>>,
+    code_changes: Arc<CodeQueues>,
+    /// Held while credentials are checked and saved. Their maps are locked only to look or to
+    /// change: every request reads them, and a save takes long.
+    accounts: Mutex<()>,
+    password_turn: Mutex<()>,
+    passwords_waiting: AtomicUsize,
+    respawned_at: Mutex<BTreeMap<UserId, Instant>>,
     world: RwLock<World>,
     bots: Mutex<BTreeMap<UserId, SeatedBot>>,
     seated_wasm: RwLock<BTreeMap<UserId, WasmDigest>>,
@@ -582,8 +619,11 @@ impl ServerState {
                 config,
                 wasm_engine,
                 compile_pool,
-                next_seat_ticket: AtomicU64::new(1),
-                seat_tickets: Mutex::new(BTreeMap::new()),
+                code_changes: Arc::default(),
+                accounts: Mutex::new(()),
+                password_turn: Mutex::new(()),
+                passwords_waiting: AtomicUsize::new(0),
+                respawned_at: Mutex::new(BTreeMap::new()),
                 world: RwLock::new(world),
                 bots: Mutex::new(bots),
                 seated_wasm: RwLock::new(seated_wasm),
@@ -702,51 +742,33 @@ impl ServerState {
         self.set_seated_wasm(user, None);
     }
 
-    /// Orders uploads by when they started: a slow compile must not replace newer code.
-    pub(crate) fn next_seat_ticket(&self) -> u64 {
-        self.inner.next_seat_ticket.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn claim_seat(
-        &self,
-        user: UserId,
-        ticket: u64,
-    ) -> Result<MutexGuard<'_, BTreeMap<UserId, u64>>, ServerError> {
-        let mut seats = self.inner.seat_tickets.lock().map_err(|_| ServerError::LockPoisoned)?;
-        if seats.get(&user).is_some_and(|&seated| seated > ticket) {
-            return Err(ServerError::Rejected("replaced by a newer upload"));
-        }
-        seats.insert(user, ticket);
-        Ok(seats)
-    }
-
-    pub fn upload_user_wasm(&self, user: UserId, wasm_bytes: &[u8]) -> Result<(), ServerError> {
-        self.upload_user_wasm_as(self.next_seat_ticket(), user, wasm_bytes)
+    /// Joins the queue of the player's code changes. Drop the turn before `upload_user_wasm` or
+    /// `upload_user_js`, which queue for themselves.
+    pub fn queue_code_change(&self, user: UserId) -> Result<CodeTurn, ServerError> {
+        self.inner.code_changes.join(user)
     }
 
     /// Blocks while compiling, for seconds on a large module.
-    pub(crate) fn upload_user_wasm_as(
+    pub fn upload_user_wasm(&self, user: UserId, wasm_bytes: &[u8]) -> Result<(), ServerError> {
+        self.upload_wasm_in_turn(&self.queue_code_change(user)?, wasm_bytes)
+    }
+
+    pub(crate) fn upload_wasm_in_turn(
         &self,
-        ticket: u64,
-        user: UserId,
+        turn: &CodeTurn,
         wasm_bytes: &[u8],
     ) -> Result<(), ServerError> {
+        turn.wait()?;
+        let user = turn.user;
         let module =
             self.inner.compile_pool.install(|| self.inner.wasm_engine.compile(wasm_bytes))?;
         let inst = module.instantiate(self.inner.config.sandbox)?;
-        let _seat = self.claim_seat(user, ticket)?;
-        if let Ok(mut bots) = self.inner.bots.lock() {
-            bots.insert(user, SeatedBot::Wasm(Box::new(inst)));
-        }
-        self.set_seated_wasm(user, Some(WasmDigest::of(wasm_bytes)));
+        self.with_store(|db| db.save_user_wasm(user, wasm_bytes))?;
         if let Ok(mut map) = self.inner.user_branches.write() {
             map.remove(&user);
         }
-        if let Some(ref db_lock) = self.inner.store
-            && let Ok(db) = db_lock.lock()
-        {
-            db.save_user_wasm(user, wasm_bytes)?;
-        }
+        self.seat_bot(user, Some(SeatedBot::Wasm(Box::new(inst))));
+        self.set_seated_wasm(user, Some(WasmDigest::of(wasm_bytes)));
         self.publish_code_update(user, DEFAULT_BRANCH, &BTreeMap::new(), now_epoch_ms(), None);
         Ok(())
     }
@@ -778,83 +800,97 @@ impl ServerState {
     ) -> Result<(), ServerError> {
         let patch: BTreeMap<String, Option<JsModule>> =
             modules.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
-        self.upload_user_js_branch_patch(user, branch, &patch, None).map(|_| ())
+        self.upload_js_in_turn(&self.queue_code_change(user)?, branch, &patch, None).map(|_| ())
     }
 
     /// Replaces `branch`'s modules (`null` entries are dropped) and returns the upload timestamp;
     /// `hash` is the client's `_hash`, echoed on `user:<id>/code`.
-    pub fn upload_user_js_branch_patch(
+    pub(crate) fn upload_js_in_turn(
         &self,
-        user: UserId,
+        turn: &CodeTurn,
         branch: &str,
         patch: &BTreeMap<String, Option<JsModule>>,
         hash: Option<Value>,
     ) -> Result<u64, ServerError> {
         self.require_js()?;
         let bname = validate_branch_name(branch)?;
-        let _seat = self.claim_seat(user, self.next_seat_ticket())?;
+        turn.wait()?;
+        let user = turn.user;
         let merged: BTreeMap<String, JsModule> =
             patch.iter().filter_map(|(k, v)| v.clone().map(|m| (k.clone(), m))).collect();
-        let (is_active, snapshot) = {
-            let mut map =
-                self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
-            let entry = map.entry(user).or_insert_with(|| new_user_branches(bname));
-            if entry.active_branch.is_empty() {
-                entry.active_branch = bname.to_owned();
-            }
-            entry.branches.insert(bname.to_owned(), merged.clone());
-            (entry.active_branch == bname, entry.clone())
-        };
-        let ts_ms = now_epoch_ms();
-        if let Ok(mut ts) = self.inner.branch_timestamps.write() {
-            ts.insert((user, bname.to_owned()), ts_ms);
+        let mut branches = self.branches_of(user)?.unwrap_or_else(|| new_user_branches(bname));
+        if branches.active_branch.is_empty() {
+            branches.active_branch = bname.to_owned();
         }
-        self.mark_extras_dirty();
-        if is_active {
-            self.seat_active_js_branch(user, &merged)?;
-        }
-        self.persist_branches(user, &snapshot, is_active.then_some(&merged))?;
+        branches.branches.insert(bname.to_owned(), merged.clone());
+        let is_active = branches.active_branch == bname;
+        self.commit_branches(user, branches, is_active.then_some(&merged))?;
+        let ts_ms = self.stamp_branch(user, bname);
         self.publish_code_update(user, bname, &merged, ts_ms, hash);
         Ok(ts_ms)
+    }
+
+    /// Changed only by who holds the player's `CodeTurn`.
+    fn branches_of(&self, user: UserId) -> Result<Option<UserCodeBranches>, ServerError> {
+        let map = self.inner.user_branches.read().map_err(|_| ServerError::LockPoisoned)?;
+        Ok(map.get(&user).cloned())
+    }
+
+    fn stamp_branch(&self, user: UserId, branch: &str) -> u64 {
+        let ts_ms = now_epoch_ms();
+        if let Ok(mut ts) = self.inner.branch_timestamps.write() {
+            ts.insert((user, branch.to_owned()), ts_ms);
+        }
+        self.mark_unsaved();
+        ts_ms
     }
 
     fn require_js(&self) -> Result<(), ServerError> {
         if self.inner.config.wasm_only { Err(ServerError::WasmOnly) } else { Ok(()) }
     }
 
-    fn seat_active_js_branch(
+    /// Shows and runs what is saved only: on an error everything stays as it was.
+    fn commit_branches(
         &self,
         user: UserId,
-        merged: &BTreeMap<String, JsModule>,
+        branches: UserCodeBranches,
+        run: Option<&BTreeMap<String, JsModule>>,
     ) -> Result<(), ServerError> {
-        if matches!(merged.get("main"), Some(JsModule::Text(_))) {
-            let inst = V8BotWorker::spawn_bundle(merged.clone(), self.inner.config.v8_sandbox)?;
-            self.seed_worker_state(user, &inst);
-            if let Ok(mut bots) = self.inner.bots.lock() {
-                bots.insert(user, SeatedBot::V8(inst));
-            }
-        } else if let Ok(mut bots) = self.inner.bots.lock() {
-            bots.remove(&user);
+        let before =
+            self.inner.user_branches.read().map_or(0, |all| all.get(&user).map_or(0, code_size));
+        // Who is over it already can still delete and switch.
+        if code_size(&branches) > MAX_CODE_BYTES.max(before) {
+            return Err(ServerError::Rejected("all branches together exceed 64 MB"));
         }
-        self.set_seated_wasm(user, None);
+        let worker = match run {
+            Some(modules) if matches!(modules.get("main"), Some(JsModule::Text(_))) => {
+                Some(V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?)
+            }
+            _ => None,
+        };
+        self.with_store(|db| db.save_user_branches(user, &branches, run.is_some()))?;
+        self.inner
+            .user_branches
+            .write()
+            .map_err(|_| ServerError::LockPoisoned)?
+            .insert(user, branches);
+        if run.is_some() {
+            if let Some(worker) = &worker {
+                self.seed_worker_state(user, worker);
+            }
+            self.seat_bot(user, worker.map(SeatedBot::V8));
+            self.set_seated_wasm(user, None);
+        }
         Ok(())
     }
 
-    fn persist_branches(
-        &self,
-        user: UserId,
-        snapshot: &UserCodeBranches,
-        active_modules: Option<&BTreeMap<String, JsModule>>,
-    ) -> Result<(), ServerError> {
-        if let Some(ref db_lock) = self.inner.store
-            && let Ok(db) = db_lock.lock()
-        {
-            db.save_user_branches(user, snapshot)?;
-            if let Some(modules) = active_modules {
-                db.save_user_js(user, modules)?;
-            }
+    fn seat_bot(&self, user: UserId, bot: Option<SeatedBot>) {
+        if let Ok(mut bots) = self.inner.bots.lock() {
+            match bot {
+                Some(bot) => bots.insert(user, bot),
+                None => bots.remove(&user),
+            };
         }
-        Ok(())
     }
 
     fn publish_code_update(
@@ -959,7 +995,7 @@ impl ServerState {
     /// Official `clone-branch`: a missing source falls back to `default_modules` or `{main: ''}`.
     pub fn clone_user_branch(
         &self,
-        user: UserId,
+        turn: &CodeTurn,
         src_branch: Option<&str>,
         new_name: &str,
         default_modules: Option<BTreeMap<String, JsModule>>,
@@ -969,88 +1005,60 @@ impl ServerState {
             return Err(ServerError::InvalidBranchName);
         }
         let dst = validate_branch_name(new_name)?.to_owned();
-        let _seating = self.inner.seat_tickets.lock().map_err(|_| ServerError::LockPoisoned)?;
-        let (mods, snapshot) = {
-            let mut map =
-                self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
-            let entry = map.entry(user).or_insert_with(default_user_branches);
-            if !entry.branches.contains_key(&dst)
-                && !is_tutorial_branch(&dst)
-                && entry.branches.len() >= MAX_BRANCHES
-            {
-                return Err(ServerError::TooManyBranches);
-            }
-            let mods = src
-                .and_then(|s| entry.branches.get(s).cloned())
-                .or(default_modules)
-                .unwrap_or_else(empty_main_module);
-            entry.branches.insert(dst.clone(), mods.clone());
-            (mods, entry.clone())
-        };
-        let ts_ms = now_epoch_ms();
-        if let Ok(mut ts) = self.inner.branch_timestamps.write() {
-            ts.insert((user, dst.clone()), ts_ms);
+        turn.wait()?;
+        let user = turn.user;
+        let mut branches = self.branches_of(user)?.unwrap_or_else(default_user_branches);
+        if !branches.branches.contains_key(&dst)
+            && !is_tutorial_branch(&dst)
+            && branches.branches.len() >= MAX_BRANCHES
+        {
+            return Err(ServerError::TooManyBranches);
         }
-        self.mark_extras_dirty();
-        self.persist_branches(user, &snapshot, None)?;
+        let mods = src
+            .and_then(|s| branches.branches.get(s).cloned())
+            .or(default_modules)
+            .unwrap_or_else(empty_main_module);
+        branches.branches.insert(dst.clone(), mods.clone());
+        self.commit_branches(user, branches, None)?;
+        let ts_ms = self.stamp_branch(user, &dst);
         self.publish_code_update(user, &dst, &mods, ts_ms, None);
         Ok(ts_ms)
     }
 
     /// Official `delete-branch` silently keeps branches flagged `activeWorld`/`activeSim`.
-    pub fn delete_user_branch(&self, user: UserId, branch: &str) -> Result<(), ServerError> {
-        let _seating = self.inner.seat_tickets.lock().map_err(|_| ServerError::LockPoisoned)?;
-        let snapshot = {
-            let mut map =
-                self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
-            let Some(entry) = map.get_mut(&user) else {
-                return Ok(());
-            };
-            if entry.active_branch == branch
-                || entry.active_sim == branch
-                || entry.branches.remove(branch).is_none()
-            {
-                return Ok(());
-            }
-            entry.clone()
+    pub fn delete_user_branch(&self, turn: &CodeTurn, branch: &str) -> Result<(), ServerError> {
+        turn.wait()?;
+        let user = turn.user;
+        let Some(mut branches) = self.branches_of(user)? else {
+            return Ok(());
         };
-        self.persist_branches(user, &snapshot, None)
-    }
-
-    pub fn set_active_branch(&self, user: UserId, branch: &str) -> Result<(), ServerError> {
-        self.set_active_branch_named(user, branch, false)
+        if branches.active_branch == branch
+            || branches.active_sim == branch
+            || branches.branches.remove(branch).is_none()
+        {
+            return Ok(());
+        }
+        self.commit_branches(user, branches, None)
     }
 
     /// Flags `branch` as `activeSim` (`sim == true`) or `activeWorld`, re-seating the world bot.
-    pub fn set_active_branch_named(
+    pub fn set_active_branch(
         &self,
-        user: UserId,
+        turn: &CodeTurn,
         branch: &str,
         sim: bool,
     ) -> Result<(), ServerError> {
         self.require_js()?;
-        let _seat = self.claim_seat(user, self.next_seat_ticket())?;
-        let (modules, snapshot) = {
-            let mut map =
-                self.inner.user_branches.write().map_err(|_| ServerError::LockPoisoned)?;
-            let entry = map.entry(user).or_insert_with(default_user_branches);
-            let mods = entry.branches.get(branch).cloned().ok_or(ServerError::BranchNotFound)?;
-            if sim {
-                entry.active_sim = branch.to_owned();
-            } else {
-                entry.active_branch = branch.to_owned();
-            }
-            (mods, entry.clone())
-        };
-        if !sim {
-            let inst = V8BotWorker::spawn_bundle(modules.clone(), self.inner.config.v8_sandbox)?;
-            self.seed_worker_state(user, &inst);
-            if let Ok(mut bots) = self.inner.bots.lock() {
-                bots.insert(user, SeatedBot::V8(inst));
-            }
-            self.set_seated_wasm(user, None);
+        turn.wait()?;
+        let user = turn.user;
+        let mut branches = self.branches_of(user)?.unwrap_or_else(default_user_branches);
+        let modules = branches.branches.get(branch).cloned().ok_or(ServerError::BranchNotFound)?;
+        if sim {
+            branches.active_sim = branch.to_owned();
+        } else {
+            branches.active_branch = branch.to_owned();
         }
-        self.persist_branches(user, &snapshot, (!sim).then_some(&modules))?;
+        self.commit_branches(user, branches, (!sim).then_some(&modules))?;
         if let Ok(mut hub) = self.inner.hub.lock() {
             hub.publish_active_branch(user, branch, if sim { "activeSim" } else { "activeWorld" });
         }
@@ -1078,26 +1086,32 @@ impl ServerState {
     }
 
     pub fn issue_token(&self, user_id: UserId) -> Result<String, ServerError> {
-        let token = auth::generate_token();
+        let token = auth::generate_token()?;
         self.grant_token(&token, user_id)?;
         Ok(token)
     }
 
     /// Makes `token` sign in as `user_id`: a tool seating its own world can hand a viewer a fixed one.
     pub fn grant_token(&self, token: &str, user_id: UserId) -> Result<(), ServerError> {
-        // Locked until it is saved, or a revocation in between would miss the saved one.
-        let mut tokens = self.inner.tokens.write().map_err(|_| ServerError::LockPoisoned)?;
-        tokens.insert(token.to_owned(), user_id);
-        if let Some(ref db_lock) = self.inner.store
-            && let Ok(db) = db_lock.lock()
-        {
-            db.save_token(token, user_id)?;
-        }
+        let _accounts = self.lock_accounts()?;
+        self.save_token(token, user_id)
+    }
+
+    fn lock_accounts(&self) -> Result<MutexGuard<'_, ()>, ServerError> {
+        self.inner.accounts.lock().map_err(|_| ServerError::LockPoisoned)
+    }
+
+    /// The caller has locked the accounts.
+    fn save_token(&self, token: &str, user: UserId) -> Result<(), ServerError> {
+        self.with_store(|db| db.save_token(token, user))?;
+        self.inner
+            .tokens
+            .write()
+            .map_err(|_| ServerError::LockPoisoned)?
+            .insert(token.to_owned(), user);
         Ok(())
     }
 
-    /// Registers a new user with optional email + salted PBKDF2 password hash, committing
-    /// `META_TABLE`, password, email, and auth token atomically in a single `redb` transaction.
     pub fn register_user_with_password_and_email(
         &self,
         username: &str,
@@ -1116,14 +1130,13 @@ impl ServerState {
         }
         let email_norm =
             email.map(str::trim).filter(|e| !e.is_empty()).map(str::to_ascii_lowercase);
-        if let Some(ref em) = email_norm
-            && self.inner.emails.read().is_ok_and(|m| m.contains_key(em))
-        {
+        // Slow, so before the lock.
+        let record = self.hash_password(password)?;
+        let token = auth::generate_token()?;
+        let _accounts = self.lock_accounts()?;
+        if email_norm.as_deref().is_some_and(|e| self.email_exists(e)) {
             return Err(ServerError::UserAlreadyExists);
         }
-        // Slow, so before `create_account` takes its locks.
-        let record = auth::hash_password(password);
-        let token = auth::generate_token();
         let user_id = self.create_account(trimmed, |user| NewAccount {
             user,
             password: Some(&record),
@@ -1131,11 +1144,11 @@ impl ServerState {
             steam_id: None,
             token: &token,
         })?;
-        self.store_registered_credentials(user_id, record, email_norm, token.clone());
         Ok((user_id, token))
     }
 
-    /// Adds a player to the world and saves them; an empty `name` is one yet to be picked.
+    /// Adds a player to the world and saves them; an empty `name` is one yet to be picked. The
+    /// caller has locked the accounts.
     fn create_account<'a>(
         &self,
         name: &str,
@@ -1150,41 +1163,40 @@ impl ServerState {
             return Err(ServerError::UserAlreadyExists);
         }
         let user = add_user(&mut world, name);
-        let Some(db) = db else {
-            return Ok(user);
-        };
-        // The copy and the rooms to save from it are taken under one lock: a change in between
-        // would count as saved without being in the copy.
-        let world_snap = world.clone();
-        let dirty = take_set(&self.inner.dirty_rooms);
         drop(world);
-        let already_persisted = self.inner.persisted_once.load(Ordering::Acquire);
-        let to_save = already_persisted.then_some(&dirty);
-        if let Err(err) = db.save_new_user_atomic(&world_snap, to_save, account(user)) {
-            extend_set(&self.inner.dirty_rooms, dirty);
-            return Err(err.into());
+        let account = account(user);
+        if let Some(mut db) = db
+            && let Err(e) = self.save_or_reopen(&mut db, Some(&account))
+        {
+            // A player who cannot sign in would hold the name for good.
+            if let Ok(mut world) = self.inner.world.write() {
+                world.users.remove(&user);
+            }
+            return Err(e.into());
         }
-        self.inner.persisted_once.store(true, Ordering::Release);
+        self.remember_credentials(&account);
         Ok(user)
     }
 
-    fn store_registered_credentials(
-        &self,
-        user_id: UserId,
-        record: [u8; 48],
-        email_norm: Option<String>,
-        token: String,
-    ) {
-        if let Ok(mut pws) = self.inner.passwords.write() {
-            pws.insert(user_id, record);
-        }
-        if let Some(em) = email_norm
-            && let Ok(mut ems) = self.inner.emails.write()
+    fn remember_credentials(&self, account: &NewAccount<'_>) {
+        let user = account.user;
+        if let Some(&record) = account.password
+            && let Ok(mut passwords) = self.inner.passwords.write()
         {
-            ems.insert(em, user_id);
+            passwords.insert(user, record);
+        }
+        if let Some(email) = account.email_lower
+            && let Ok(mut emails) = self.inner.emails.write()
+        {
+            emails.insert(email.to_owned(), user);
+        }
+        if let Some(id) = account.steam_id
+            && let Ok(mut steam_ids) = self.inner.steam_ids.write()
+        {
+            steam_ids.insert(id, user);
         }
         if let Ok(mut tokens) = self.inner.tokens.write() {
-            tokens.insert(token, user_id);
+            tokens.insert(account.token.to_owned(), user);
         }
     }
 
@@ -1194,39 +1206,36 @@ impl ServerState {
         username: &str,
         password: &str,
     ) -> Result<(UserId, String), ServerError> {
-        let uid =
-            self.authenticate_basic(username, password).ok_or(ServerError::InvalidCredentials)?;
+        let uid = self.authenticate_basic(username, password)?;
         // Checking a password is slow, and it may have been revoked meanwhile.
-        let passwords = self.inner.passwords.read().map_err(|_| ServerError::LockPoisoned)?;
-        if !passwords.contains_key(&uid) {
+        let _accounts = self.lock_accounts()?;
+        if !self.user_has_password(uid) {
             return Err(ServerError::InvalidCredentials);
         }
-        let token = self.issue_token(uid)?;
+        let token = auth::generate_token()?;
+        self.save_token(&token, uid)?;
         Ok((uid, token))
     }
 
     /// Signs in the account of a verified Steam id, creating it without a name on first use.
     pub fn signin_with_steam(&self, steam_id: u64) -> Result<String, ServerError> {
-        // Held throughout, so two first sign-ins cannot both create an account.
-        let mut steam_ids = self.inner.steam_ids.write().map_err(|_| ServerError::LockPoisoned)?;
-        if let Some(&user) = steam_ids.get(&steam_id) {
-            return self.issue_token(user);
+        let token = auth::generate_token()?;
+        let _accounts = self.lock_accounts()?;
+        let known = self.inner.steam_ids.read().ok().and_then(|ids| ids.get(&steam_id).copied());
+        if let Some(user) = known {
+            self.save_token(&token, user)?;
+            return Ok(token);
         }
         if !self.is_registration_open() {
             return Err(ServerError::RegistrationClosed);
         }
-        let token = auth::generate_token();
-        let user = self.create_account("", |user| NewAccount {
+        self.create_account("", |user| NewAccount {
             user,
             password: None,
             email_lower: None,
             steam_id: Some(steam_id),
             token: &token,
         })?;
-        steam_ids.insert(steam_id, user);
-        if let Ok(mut tokens) = self.inner.tokens.write() {
-            tokens.insert(token.clone(), user);
-        }
         Ok(token)
     }
 
@@ -1236,20 +1245,41 @@ impl ServerState {
         steam_ids.iter().find(|&(_, &u)| u == user).map(|(&id, _)| id)
     }
 
-    /// Verifies HTTP Basic Auth (`username` or `email`, `password`) against stored password hashes.
-    #[must_use]
-    pub fn authenticate_basic(&self, username: &str, password: &str) -> Option<UserId> {
+    pub fn authenticate_basic(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<UserId, ServerError> {
         let trimmed = username.trim();
-        let uid = {
-            let world = self.inner.world.read().ok()?;
-            world.users.values().find(|u| u.username.eq_ignore_ascii_case(trimmed)).map(|u| u.id)
-        }
-        .or_else(|| {
+        let by_email = || {
             let lower = trimmed.to_ascii_lowercase();
             self.inner.emails.read().ok()?.get(&lower).copied()
-        })?;
-        let record = self.inner.passwords.read().ok()?.get(&uid).copied()?;
-        auth::verify_password(password, &record).then_some(uid)
+        };
+        let uid =
+            self.find_user(trimmed).or_else(by_email).ok_or(ServerError::InvalidCredentials)?;
+        let record = self
+            .inner
+            .passwords
+            .read()
+            .ok()
+            .and_then(|all| all.get(&uid).copied())
+            .ok_or(ServerError::InvalidCredentials)?;
+        self.one_password_at_a_time(|| auth::verify_password(password, &record))?
+            .then_some(uid)
+            .ok_or(ServerError::InvalidCredentials)
+    }
+
+    /// Argon2 takes 19 MB and tens of milliseconds, and anyone may ask for it: a queue bounds
+    /// the memory, the threads that wait, and how fast passwords can be guessed.
+    fn one_password_at_a_time<T>(&self, work: impl FnOnce() -> T) -> Result<T, ServerError> {
+        let _waiting = Permit::up_to(MAX_PASSWORDS_WAITING, &self.inner.passwords_waiting)
+            .ok_or(ServerError::Rejected("too many sign-ins at once, try again"))?;
+        let _turn = self.inner.password_turn.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(work())
+    }
+
+    fn hash_password(&self, password: &str) -> Result<[u8; 48], ServerError> {
+        Ok(self.one_password_at_a_time(|| auth::hash_password(password))??)
     }
 
     #[must_use]
@@ -1263,15 +1293,10 @@ impl ServerState {
         if password.is_empty() {
             return Err(ServerError::WeakPassword);
         }
-        let record = auth::hash_password(password);
-        if let Ok(mut pws) = self.inner.passwords.write() {
-            pws.insert(user, record);
-        }
-        if let Some(ref db_lock) = self.inner.store
-            && let Ok(db) = db_lock.lock()
-        {
-            db.save_password(user, &record)?;
-        }
+        let record = self.hash_password(password)?;
+        let _accounts = self.lock_accounts()?;
+        self.with_store(|db| db.save_password(user, &record))?;
+        self.inner.passwords.write().map_err(|_| ServerError::LockPoisoned)?.insert(user, record);
         Ok(())
     }
 
@@ -1285,7 +1310,8 @@ impl ServerState {
         if let Some(existing) = self.find_user(trimmed) {
             return Ok((existing, self.issue_token(existing)?));
         }
-        let token = auth::generate_token();
+        let token = auth::generate_token()?;
+        let _accounts = self.lock_accounts()?;
         let user_id = self.create_account(trimmed, |user| NewAccount {
             user,
             password: None,
@@ -1293,9 +1319,6 @@ impl ServerState {
             steam_id: None,
             token: &token,
         })?;
-        if let Ok(mut tokens) = self.inner.tokens.write() {
-            tokens.insert(token.clone(), user_id);
-        }
         Ok((user_id, token))
     }
 
@@ -1330,7 +1353,9 @@ impl ServerState {
     }
 
     pub fn queue_console(&self, user: UserId, expression: String) -> Result<(), ServerError> {
-        self.require_js()?;
+        if expression != KEYFRAME_EXPRESSION {
+            self.require_js()?;
+        }
         let mut q = self.inner.pending_console.lock().map_err(|_| ServerError::LockPoisoned)?;
         let entry = q.entry(user).or_default();
         if entry.len() >= 32 {
@@ -1476,9 +1501,11 @@ impl ServerState {
             )
             .map_err(ServerError::InvalidIntent)?;
         }
-        if let Ok(mut q) = self.inner.pending_ui_intents.lock() {
-            q.entry(room_name).or_default().push((user, intent));
+        let mut q = self.inner.pending_ui_intents.lock().map_err(|_| ServerError::LockPoisoned)?;
+        if q.values().flatten().filter(|(u, _)| *u == user).count() >= MAX_PENDING_UI_INTENTS {
+            return Err(TOO_MANY_INTENTS);
         }
+        q.entry(room_name).or_default().push((user, intent));
         Ok(())
     }
 
@@ -1494,9 +1521,11 @@ impl ServerState {
             validate_global_intent(&world, user, first, &GlobalValidationCtx::default())
                 .map_err(ServerError::InvalidIntent)?;
         }
-        if let Ok(mut q) = self.inner.pending_ui_globals.lock() {
-            q.extend(intents.into_iter().map(|i| (user, i)));
+        let mut q = self.inner.pending_ui_globals.lock().map_err(|_| ServerError::LockPoisoned)?;
+        if q.iter().filter(|(u, _)| *u == user).count() + intents.len() > MAX_PENDING_UI_INTENTS {
+            return Err(TOO_MANY_INTENTS);
         }
+        q.extend(intents.into_iter().map(|i| (user, i)));
         Ok(())
     }
 
@@ -1596,7 +1625,6 @@ impl ServerState {
         };
         world.rooms.get_mut(&room_name).ok_or(ServerError::RoomNotFound)?.creeps.push(creep);
         world.active_rooms.insert(room_name);
-        drop(world);
         extend_set(&self.inner.dirty_rooms, BTreeSet::from([room_name]));
         Ok(id)
     }
@@ -1613,7 +1641,6 @@ impl ServerState {
             .find(|(_, r)| r.creep(id).is_some_and(|c| c.user_summoned == Some(user)))
             .ok_or(ServerError::Rejected("invalid object"))?;
         room.creeps.retain(|c| c.id != id);
-        drop(world);
         extend_set(&self.inner.dirty_rooms, BTreeSet::from([room_name]));
         Ok(())
     }
@@ -1659,12 +1686,14 @@ impl ServerState {
                 secondary_color,
             },
         );
+        self.mark_unsaved();
         Ok(flag_name)
     }
 
     pub fn remove_flag_direct(&self, user: UserId, name: &str) -> Result<(), ServerError> {
         let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
         world.flags.remove(&(user, name.into()));
+        self.mark_unsaved();
         Ok(())
     }
 
@@ -1679,6 +1708,7 @@ impl ServerState {
         if let Some(f) = world.flags.get_mut(&(user, name.into())) {
             f.color = color;
             f.secondary_color = secondary_color;
+            self.mark_unsaved();
         }
         Ok(())
     }
@@ -1696,6 +1726,11 @@ impl ServerState {
         }
         let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
         validate_spawn_world(&world, user, room_name, pos)?;
+        if self.inner.respawned_at.lock().is_ok_and(|at| {
+            at.get(&user).is_some_and(|respawned| respawned.elapsed() < RESPAWN_COOLDOWN)
+        }) {
+            return Err(ServerError::Rejected("too soon after last respawn"));
+        }
         let room = world.rooms.get(&room_name).ok_or(ServerError::RoomNotFound)?;
         validate_room_ready_for_spawn(room, pos)?;
         let ruined = room.structures.iter().filter(|s| leaves_spawn_ruin(s)).count();
@@ -1844,7 +1879,11 @@ impl ServerState {
             }
         }
         world.flags.retain(|(u, _), _| *u != user);
+        self.mark_unsaved();
         world.observed_rooms.remove(&user);
+        if leaves_ruins && let Ok(mut at) = self.inner.respawned_at.lock() {
+            at.insert(user, Instant::now());
+        }
         for rname in &touched {
             world.active_rooms.insert(*rname);
         }
@@ -2074,51 +2113,66 @@ impl ServerState {
             return Ok(());
         };
         let mut db = db_lock.lock().map_err(|_| StorageError::LockPoisoned)?;
-        if self.save_dirty(&db).is_ok() {
+        self.save_or_reopen(&mut db, None)
+    }
+
+    fn save_or_reopen(
+        &self,
+        db: &mut WorldStore,
+        account: Option<&NewAccount<'_>>,
+    ) -> Result<(), StorageError> {
+        if self.save_dirty(db, account).is_ok() {
             return Ok(());
         }
         db.reopen()?;
-        self.save_dirty(&db)
+        self.save_dirty(db, account)
     }
 
-    fn save_dirty(&self, db: &WorldStore) -> Result<(), StorageError> {
+    fn save_dirty(
+        &self,
+        db: &WorldStore,
+        account: Option<&NewAccount<'_>>,
+    ) -> Result<(), StorageError> {
         let already_persisted = self.inner.persisted_once.load(Ordering::Relaxed);
-        // Snapshot world + take dirty sets atomically under `world.read()` so concurrent
-        // HTTP writes cannot slip between cloning `world` and clearing dirty markers.
-        let (world, taken_dirty_rooms, taken_dirty_mems, taken_dirty_segs, mem_map, seg_map) = {
-            let world_guard = self.inner.world.read().map_err(|_| StorageError::LockPoisoned)?;
-            let taken_rooms = take_set(&self.inner.dirty_rooms);
-            let taken_mems = take_set(&self.inner.dirty_memories);
-            let taken_segs = take_set(&self.inner.dirty_segments);
-            let mems_to_write = self.collect_memories_to_write(already_persisted, &taken_mems);
-            let seg_users = if already_persisted {
-                taken_segs.clone()
-            } else {
-                self.collect_all_segment_users()
-            };
-            let segs_to_write: BTreeMap<UserId, PersistedUserSegments> =
+        // The copy and the marks of what to save from it are taken under one lock: a change in
+        // between would count as saved without being in the copy.
+        let (world, rooms, mems, segs, extras_dirty, memories, segments) = {
+            let world = self.inner.world.read().map_err(|_| StorageError::LockPoisoned)?;
+            let rooms = take_set(&self.inner.dirty_rooms);
+            let mems = take_set(&self.inner.dirty_memories);
+            let segs = take_set(&self.inner.dirty_segments);
+            let extras_dirty = self.inner.extras_dirty.swap(false, Ordering::Relaxed);
+            let memories = self.collect_memories_to_write(already_persisted, &mems);
+            let seg_users =
+                if already_persisted { segs.clone() } else { self.collect_all_segment_users() };
+            let segments: BTreeMap<UserId, PersistedUserSegments> =
                 seg_users.iter().map(|&uid| (uid, self.snapshot_user_segments(uid))).collect();
-            (world_guard.clone(), taken_rooms, taken_mems, taken_segs, mems_to_write, segs_to_write)
+            (world.clone(), rooms, mems, segs, extras_dirty, memories, segments)
         };
+        let extras = (extras_dirty || !already_persisted).then(|| self.snapshot_extras());
 
-        let dirty_arg = already_persisted.then_some(&taken_dirty_rooms);
-        if let Err(e) = db.save_world_atomic(&world, dirty_arg, &mem_map, &seg_map) {
-            self.restore_dirty_sets(taken_dirty_rooms, taken_dirty_mems, taken_dirty_segs);
-            return Err(e);
+        let saved = db.save_atomic(&WorldSave {
+            world: &world,
+            dirty_rooms: already_persisted.then_some(&rooms),
+            memories: &memories,
+            segments: &segments,
+            extras: extras.as_ref(),
+            account,
+        });
+        if saved.is_err() {
+            extend_set(&self.inner.dirty_rooms, rooms);
+            extend_set(&self.inner.dirty_memories, mems);
+            extend_set(&self.inner.dirty_segments, segs);
+            self.inner.extras_dirty.fetch_or(extras_dirty, Ordering::Relaxed);
+            return saved;
         }
-        if (self.inner.extras_dirty.swap(false, Ordering::Relaxed) || !already_persisted)
-            && let Err(e) = db.save_user_extras(&self.snapshot_extras())
-        {
-            self.mark_extras_dirty();
-            return Err(e);
-        }
-        if !already_persisted {
-            self.inner.persisted_once.store(true, Ordering::Relaxed);
-        }
+        self.inner.persisted_once.store(true, Ordering::Relaxed);
         Ok(())
     }
 
-    fn mark_extras_dirty(&self) {
+    /// Also for what every save writes, users and flags: a world standing still is only saved
+    /// when something says it changed.
+    fn mark_unsaved(&self) {
         self.inner.extras_dirty.store(true, Ordering::Relaxed);
     }
 
@@ -2161,17 +2215,6 @@ impl ServerState {
         extend_keys(&self.inner.user_default_public_segment, &mut all);
         extend_keys(&self.inner.user_foreign_requests, &mut all);
         all
-    }
-
-    fn restore_dirty_sets(
-        &self,
-        rooms: BTreeSet<RoomName>,
-        mems: BTreeSet<UserId>,
-        segs: BTreeSet<UserId>,
-    ) {
-        extend_set(&self.inner.dirty_rooms, rooms);
-        extend_set(&self.inner.dirty_memories, mems);
-        extend_set(&self.inner.dirty_segments, segs);
     }
 
     fn snapshot_user_segments(&self, uid: UserId) -> PersistedUserSegments {
@@ -2231,23 +2274,13 @@ impl ServerState {
         if let Ok(mut ui_g) = self.inner.pending_ui_globals.lock() {
             batch.global_intents.append(&mut ui_g);
         }
-        self.apply_updated_memories(batch.updated_memories);
-        self.apply_segment_updates(
-            batch.updated_segments,
-            batch.updated_active_segments,
-            batch.updated_public_segments,
-            batch.updated_default_public_segments,
-            batch.updated_foreign_requests,
-        );
-        let Some((new_time, stepped_rooms)) = self.advance_world_tick(
-            &batch.bucket_by_user,
-            &batch.room_intents,
-            &batch.global_intents,
-        ) else {
+        let Some((new_time, stepped_rooms)) = self.advance_world_tick(&mut batch) else {
             return 0;
         };
-        self.with_world(|world| self.inner.room_history.record(world, &stepped_rooms));
-        extend_set(&self.inner.dirty_rooms, stepped_rooms);
+        let finished =
+            self.with_world(|world| self.inner.room_history.record(world, &stepped_rooms));
+        // Waits while the last chunks are still being packed, so without the world's lock.
+        self.inner.room_history.pack(finished.unwrap_or_default());
 
         if let Ok(mut vis) = self.inner.room_visuals.write() {
             *vis = batch.visuals;
@@ -2282,6 +2315,21 @@ impl ServerState {
         if self.has_unsaved_changes() {
             self.save_periodically(time);
         }
+    }
+
+    /// Whether a panic left a lock poisoned that the server is of no use without.
+    pub(crate) fn is_broken(&self) -> bool {
+        let inner = &self.inner;
+        inner.world.is_poisoned()
+            || inner.bots.is_poisoned()
+            || inner.user_memories.is_poisoned()
+            || inner.user_segments.is_poisoned()
+            || inner.user_branches.is_poisoned()
+            || inner.accounts.is_poisoned()
+            || inner.hub.is_poisoned()
+            || inner.diffs.is_poisoned()
+            || inner.tokens.is_poisoned()
+            || inner.store.as_ref().is_some_and(Mutex::is_poisoned)
     }
 
     fn has_unsaved_changes(&self) -> bool {
@@ -2319,13 +2367,18 @@ impl ServerState {
         *prev = Some(now_inst);
     }
 
-    fn advance_world_tick(
-        &self,
-        bucket_by_user: &BTreeMap<UserId, f64>,
-        room_intents: &RoomIntentsMap,
-        global_intents: &GlobalIntentsVec,
-    ) -> Option<(u32, BTreeSet<RoomName>)> {
+    /// A save copies under this lock too, so it holds all of a tick or nothing.
+    fn advance_world_tick(&self, batch: &mut BotTickBatch) -> Option<(u32, BTreeSet<RoomName>)> {
         let mut world = self.inner.world.write().ok()?;
+        self.apply_updated_memories(std::mem::take(&mut batch.updated_memories));
+        self.apply_segment_updates(
+            std::mem::take(&mut batch.updated_segments),
+            std::mem::take(&mut batch.updated_active_segments),
+            std::mem::take(&mut batch.updated_public_segments),
+            std::mem::take(&mut batch.updated_default_public_segments),
+            std::mem::take(&mut batch.updated_foreign_requests),
+        );
+        let BotTickBatch { bucket_by_user, room_intents, global_intents, .. } = &*batch;
         for (uid, bucket) in bucket_by_user {
             if let Some(u) = world.users.get_mut(uid) {
                 u.cpu_bucket_milli = (bucket.min(CPU_BUCKET_SIZE) * 1000.0).round() as i64;
@@ -2362,6 +2415,7 @@ impl ServerState {
             );
         }
         touched.extend(world.active_rooms.iter().copied());
+        extend_set(&self.inner.dirty_rooms, touched.clone());
         Some((world.time, touched))
     }
 
@@ -2589,7 +2643,7 @@ impl ServerState {
             keys.into_iter().filter_map(|u| pending.remove(&u).map(|c| (u, c))).collect()
         };
         for (user, cmds) in unseated {
-            if cmds.is_empty() {
+            if cmds.is_empty() || self.inner.config.wasm_only {
                 continue;
             }
             self.eval_unseated_console(user, cmds, batch);
@@ -2666,7 +2720,7 @@ impl ServerState {
         if let Ok(mut map) = self.inner.user_badges.write() {
             map.insert(user, badge);
         }
-        self.mark_extras_dirty();
+        self.mark_unsaved();
     }
 
     #[must_use]
@@ -2683,34 +2737,48 @@ impl ServerState {
         if let Ok(mut map) = self.inner.user_notify_prefs.write() {
             map.insert(user, prefs);
         }
-        self.mark_extras_dirty();
+        self.mark_unsaved();
     }
 
-    pub fn set_user_email(&self, user: UserId, email: &str) -> Result<(), ServerError> {
-        let lower = email.trim().to_ascii_lowercase();
-        let mut emails = self.inner.emails.write().map_err(|_| ServerError::LockPoisoned)?;
-        if emails.contains_key(&lower) {
-            return Err(ServerError::UserAlreadyExists);
-        }
-        if let Some(ref db_lock) = self.inner.store {
-            db_lock.lock().map_err(|_| ServerError::LockPoisoned)?.save_email(&lower, user)?;
-        }
-        emails.insert(lower, user);
-        Ok(())
-    }
-
-    pub fn rename_user(&self, user: UserId, new_name: &str) -> Result<(), ServerError> {
+    /// Gives an account its name, and its email if there is one: on an error, neither.
+    pub fn rename_user(
+        &self,
+        user: UserId,
+        new_name: &str,
+        email: Option<&str>,
+    ) -> Result<(), ServerError> {
         let trimmed = new_name.trim();
         if trimmed.len() < 3 || trimmed.len() > 32 {
             return Err(ServerError::InvalidUsername);
         }
+        let email = email.map(|e| e.trim().to_ascii_lowercase());
+        let _accounts = self.lock_accounts()?;
+        let owner = |e: &String| self.inner.emails.read().ok()?.get(e).copied();
+        // Their own is fine: a crash may have kept the email and lost the name.
+        if email.as_ref().and_then(owner).is_some_and(|owner| owner != user) {
+            return Err(ServerError::Rejected("email already exists"));
+        }
+        let old_name = self.set_username(user, trimmed)?;
+        if let Some(email) = email {
+            if let Err(e) = self.with_store(|db| db.save_email(&email, user)) {
+                self.set_username(user, &old_name)?;
+                return Err(e);
+            }
+            self.inner.emails.write().map_err(|_| ServerError::LockPoisoned)?.insert(email, user);
+        }
+        self.mark_unsaved();
+        Ok(())
+    }
+
+    /// Returns the old name.
+    fn set_username(&self, user: UserId, name: &str) -> Result<String, ServerError> {
         let mut world = self.inner.world.write().map_err(|_| ServerError::LockPoisoned)?;
-        if world.users.values().any(|u| u.id != user && u.username.eq_ignore_ascii_case(trimmed)) {
+        let taken = |u: &UserState| u.id != user && u.username.eq_ignore_ascii_case(name);
+        if !name.is_empty() && world.users.values().any(taken) {
             return Err(ServerError::UserAlreadyExists);
         }
         let u = world.users.get_mut(&user).ok_or(ServerError::InvalidCredentials)?;
-        u.username = trimmed.into();
-        Ok(())
+        Ok(std::mem::replace(&mut u.username, name.into()).to_string())
     }
 
     pub fn send_user_message(&self, sender: UserId, recipient: UserId, text: &str) -> String {
@@ -2728,7 +2796,7 @@ impl ServerState {
             list.push(msg.clone());
             drop_oldest_messages(&mut list, sender);
         }
-        self.mark_extras_dirty();
+        self.mark_unsaved();
         if let Ok(mut hub) = self.inner.hub.lock() {
             let incoming = simd_json::json!({ "message": msg.client_json(recipient) });
             let outgoing = simd_json::json!({ "message": msg.client_json(sender) });
@@ -2782,7 +2850,7 @@ impl ServerState {
             m.unread = false;
             Some(m.sender)
         });
-        self.mark_extras_dirty();
+        self.mark_unsaved();
         let Some(sender) = sender else {
             return false;
         };
@@ -3372,8 +3440,17 @@ fn seed_all_v8_segments(
 }
 
 const DEFAULT_BRANCH: &str = "default";
-/// Advertised as `serverData.historyChunkSize` by `/api/version`.
 const MAX_BRANCHES: usize = 30;
+/// Every change of a branch writes them all.
+const MAX_CODE_BYTES: usize = 64 * 1024 * 1024;
+
+fn code_size(branches: &UserCodeBranches) -> usize {
+    let size = |module: &JsModule| match module {
+        JsModule::Text(source) => source.len(),
+        JsModule::Binary { binary } => binary.len(),
+    };
+    branches.branches.values().flat_map(BTreeMap::values).map(size).sum()
+}
 
 fn is_tutorial_branch(name: &str) -> bool {
     name.strip_prefix("tutorial-")
@@ -3407,6 +3484,11 @@ fn validate_branch_name(name: &str) -> Result<&str, ServerError> {
     Ok(trimmed)
 }
 
+fn warn_unseated(world: &World, user: UserId, error: &dyn std::error::Error) {
+    let name = world.users.get(&user).map_or("?", |u| u.username.as_str());
+    eprintln!("The saved code of `{name}` does not start, so they have no bot: {error}");
+}
+
 fn reload_persisted_bots(
     db: &WorldStore,
     wasm_engine: &WasmEngine,
@@ -3420,24 +3502,30 @@ fn reload_persisted_bots(
         if config.wasm_only {
             return;
         }
-        if let Ok(inst) = V8BotWorker::spawn_bundle(modules, config.v8_sandbox) {
-            if let Some(u) = world.users.get(&uid) {
-                inst.set_cpu_bucket(u.cpu_bucket());
+        match V8BotWorker::spawn_bundle(modules, config.v8_sandbox) {
+            Ok(inst) => {
+                if let Some(u) = world.users.get(&uid) {
+                    inst.set_cpu_bucket(u.cpu_bucket());
+                }
+                bots.insert(uid, SeatedBot::V8(inst));
             }
-            bots.insert(uid, SeatedBot::V8(inst));
+            Err(e) => warn_unseated(world, uid, &e),
         }
     };
+    let mut wasm_players = BTreeSet::new();
     for (uid, wasm) in db.list_user_wasms()? {
-        if let Ok(module) = wasm_engine.compile(&wasm)
-            && let Ok(inst) = module.instantiate(config.sandbox)
-        {
-            seated_wasm.insert(uid, WasmDigest::of(&wasm));
-            bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
+        wasm_players.insert(uid);
+        match wasm_engine.compile(&wasm).and_then(|m| m.instantiate(config.sandbox)) {
+            Ok(inst) => {
+                seated_wasm.insert(uid, WasmDigest::of(&wasm));
+                bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
+            }
+            Err(e) => warn_unseated(world, uid, &e),
         }
     }
     for (uid, branch_state) in db.list_user_branches()? {
         // A wasm player has branches once the client made one; their active one is empty.
-        if !seated_wasm.contains_key(&uid)
+        if !wasm_players.contains(&uid)
             && let Some(active_mods) = branch_state.branches.get(&branch_state.active_branch)
         {
             seat_js(uid, active_mods.clone(), bots);
@@ -3862,19 +3950,52 @@ mod tests {
         \x0a\x0b\x02\x04\x00\x41\x01\x0b\x04\x00\x41\x01\x0b";
 
     #[test]
-    fn a_slow_compile_never_replaces_newer_code() {
+    fn an_upload_that_fails_leaves_the_code_of_the_one_before() {
         let state = ServerState::new(World::new(1), None, ServerConfig::default()).unwrap();
         let (user, _) = state.register_or_signin("alice").unwrap();
-        let slow = state.next_seat_ticket();
-        let js = BTreeMap::from([("main".to_owned(), "module.exports.loop = () => {}".to_owned())]);
-        state.upload_user_js(user, &js).unwrap();
-
-        let late = state.upload_user_wasm_as(slow, user, BOT);
-        assert!(matches!(late, Err(ServerError::Rejected(_))), "{late:?}");
-        assert!(state.seated_wasm(user).is_none());
-        assert_eq!(state.user_js_branch_modules(user, None).1.len(), 1);
-
+        state.upload_user_wasm(user, BOT).unwrap();
+        assert!(state.upload_user_wasm(user, b"\0asm").is_err());
+        state
+            .clone_user_branch(&state.queue_code_change(user).unwrap(), None, "notes", None)
+            .unwrap();
+        assert!(state.seated_wasm(user).is_some(), "a broken upload leaves the good one");
+        assert!(state.resolve_branch(user, Some("notes")).is_some());
         state.upload_user_wasm(user, BOT).unwrap();
         assert!(state.seated_wasm(user).is_some());
+    }
+
+    #[test]
+    fn requests_go_on_while_a_sign_in_waits_for_a_save() {
+        let db = std::env::temp_dir().join(format!("overtick-wait-{}.redb", std::process::id()));
+        let store = WorldStore::open(&db).unwrap();
+        let state = ServerState::new(World::new(1), Some(store), ServerConfig::default()).unwrap();
+        let (user, token) = state.register_or_signin("alice").unwrap();
+        thread::scope(|s| {
+            let saving = state.inner.store.as_ref().unwrap().lock().unwrap();
+            let sign_in = s.spawn(|| state.issue_token(user).unwrap());
+            while state.inner.accounts.try_lock().is_ok() {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(50));
+            assert!(state.inner.tokens.try_read().is_ok(), "every request reads the tokens");
+            drop(saving);
+            assert_eq!(state.authenticate(&sign_in.join().unwrap()), Some(user));
+        });
+        assert_eq!(state.authenticate(&token), Some(user));
+        std::fs::remove_file(&db).unwrap();
+    }
+
+    #[test]
+    fn an_email_belongs_to_one_of_two_who_sign_up_at_once() {
+        let state = ServerState::new(World::new(1), None, ServerConfig::default()).unwrap();
+        let held = state.inner.accounts.lock().unwrap();
+        let sign_up =
+            |name| state.register_user_with_password_and_email(name, Some("a@b.cd"), "pw");
+        thread::scope(|s| {
+            let both = [s.spawn(|| sign_up("alice")), s.spawn(|| sign_up("bob"))];
+            thread::sleep(Duration::from_millis(300));
+            drop(held);
+            assert_eq!(both.into_iter().filter_map(|t| t.join().unwrap().ok()).count(), 1);
+        });
     }
 }
