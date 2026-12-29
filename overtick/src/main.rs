@@ -301,15 +301,22 @@ fn run_world(
 ) -> Result<(), CliError> {
     let rt = compio::runtime::Runtime::new().map_err(CliError::RuntimeInit)?;
     rt.block_on(async {
+        let mut admin = None;
         if let Some(db) = &cfg.db_path {
             match admin::listen(db).await {
                 Ok(listener) => {
-                    compio::runtime::spawn(admin::answer_all(listener, state.clone())).detach();
+                    admin =
+                        Some(compio::runtime::spawn(admin::answer_all(listener, state.clone())));
                 }
                 Err(e) => eprintln!("`overtick admin` will not work: {e}"),
             }
         }
-        overtick_server::serve(state, listener, tick).await
+        let served = overtick_server::serve(state, listener, tick).await;
+        // The kernel may have taken one more command, which waits for ever unless this loop runs
+        // again to close it.
+        drop(admin);
+        compio::time::sleep(Duration::from_millis(1)).await;
+        served
     })?;
     Ok(())
 }

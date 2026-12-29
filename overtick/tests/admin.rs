@@ -247,7 +247,8 @@ fn a_new_world_keeps_the_players_and_archives_the_old_one() {
     let flags = ["--sector", "--history-dir", "history"];
     let mut server = serve_with("admin-new-world", prepare, &flags);
     let token = server.ok(&["token", "friend"]);
-    let has_rooms = |s: &Server| s.http("GET", "/api/game/world-size", "", "").contains(":20");
+    let has_rooms =
+        |s: &Server| s.http("GET", "/api/game/world-size", "", "").contains("\"width\":20");
     let memory = |s: &Server| {
         let header = format!("X-Token: {token}\r\n");
         s.http("GET", "/api/user/memory", &header, "")
