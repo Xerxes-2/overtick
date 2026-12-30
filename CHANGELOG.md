@@ -2,22 +2,22 @@
 
 What a bot or a server owner has to change, newest first.
 
-## Unreleased
+## 0.2.25 — 2026-12-31
 
 **Servers**
 
+- **Security, update before you let strangers in:** `console.log` no longer shows HTML in the game,
+  nor do errors. The client runs what is in such HTML, so a creep with the right name could take over
+  the computer of a player whose bot logs that name. The result of a command typed in the console
+  stays HTML, as on the official server: do not type one that returns what other players wrote.
 - On macOS and x86-64 Linux with glibc, JavaScript bots run on a V8 with compressed pointers. The
   JavaScript of a mid-size [Hivemind](https://github.com/Mirroar/hivemind) takes about 14% less CPU
   there, that of a Wasm bot behind `bridge.js` about 5% less. No heap can grow over 4 GB: with
   `--heap-mb` from about 4000, a bot that fills it loses its process, and starts afresh.
 - If you set `RUSTY_V8_ARCHIVE` to build a server for one of those systems, it must now be the
   `ptrcomp` archive.
-- **Security, update before you let strangers in:** `console.log` no longer shows HTML in the game,
-  nor do errors. The client runs what is in such HTML, so a creep with the right name could take over
-  the computer of a player whose bot logs that name. The result of a command typed in the console
-  stays HTML, as on the official server: do not type one that returns what other players wrote.
 - Tools that read the console from `/socket/websocket`, `overtick-blackbox` among them, get the
-  escaped text, such as `&lt;` for `<`.
+  escaped text, such as `&lt;` for `<`, and an error in a message of its own, without `messages`.
 - When a bot fails, the game shows what it logged before too, not only the error.
 - The "Terminal nodes" view of the world map in the official client shows the nodes and their links.
 
