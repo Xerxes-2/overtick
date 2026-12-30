@@ -1128,7 +1128,7 @@ mod tests {
         assert_eq!(snap["objects"][ctrl_id.to_string().as_str()]["isPowerEnabled"], true);
         assert_eq!(snap["objects"][ctrl_id.to_string().as_str()]["safeModeAvailable"], 2);
         assert_eq!(snap["objects"][ctrl_id.to_string().as_str()]["sign"]["text"], "home");
-        assert_eq!(snap["objects"][pb_id.to_string().as_str()]["power"], 3000);
+        assert_eq!(snap["objects"][pb_id.to_string().as_str()]["store"]["power"], 3000);
         assert_eq!(snap["objects"][pb_id.to_string().as_str()]["decayTime"], 5050);
         assert_eq!(snap["objects"][portal_id.to_string().as_str()]["destination"]["room"], "E0N0");
         assert_eq!(snap["objects"][tomb_id.to_string().as_str()]["creepName"], "fallen");

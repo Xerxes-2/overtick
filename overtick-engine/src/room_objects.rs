@@ -394,7 +394,7 @@ fn attach_special_structure_fields(obj: &mut Value, s: &Structure) {
             let _ = obj.insert("nextSpawnTime", *t);
         }
         StructureData::PowerBank { decay_time } => {
-            let _ = obj.insert("power", s.store.amount(ResourceType::Power));
+            let _ = obj.insert("store", serialize_store(&s.store));
             let _ = obj.insert("decayTime", *decay_time);
         }
         StructureData::ConstructedWall { decay_time, newbie_wall } => {
@@ -630,7 +630,7 @@ mod tests {
                 { "type": "factory", "x": 13, "y": 1, "user": "u1", "hits": 9, "hitsMax": 1000, "level": 2, "cooldownTime": 1009, "store": {}, "storeCapacity": 50000 },
                 { "type": "nuker", "x": 14, "y": 1, "user": "u1", "hits": 9, "hitsMax": 1000, "cooldownTime": 1009, "store": { "G": 5 }, "storeCapacityResource": { "energy": 300000, "G": 5000 } },
                 { "type": "keeperLair", "x": 15, "y": 1, "nextSpawnTime": 1009 },
-                { "type": "powerBank", "x": 16, "y": 1, "hits": 9, "hitsMax": 2000000, "power": 700, "decayTime": 1009 },
+                { "type": "powerBank", "x": 16, "y": 1, "hits": 9, "hitsMax": 2000000, "store": { "power": 700 }, "decayTime": 1009 },
                 { "type": "portal", "x": 17, "y": 1, "destination": { "room": "E5N5", "x": 6, "y": 7 }, "decayTime": 1009 },
                 { "type": "invaderCore", "x": 18, "y": 1, "user": "2", "hits": 9, "hitsMax": 100000, "level": 2, "deployTime": 1009, "templateName": "bunker2", "depositType": "metal", "nextExpandTime": 1100, "strongholdId": "5684fb83507f1f77bcf86cd7", "effects": [{ "effect": 1002, "power": 1002, "endTime": 5000, "duration": 75000 }] },
                 { "type": "terminalNode", "x": 19, "y": 1, "active": true },

@@ -2,6 +2,14 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- The game client no longer shows a white page for a room with a power bank. The API now has the
+  power in `store.power`, as the official one does, not in `power`. Replays that `--history-dir`
+  kept from before still show the white page.
+
 ## 0.2.16 — 2026-12-30
 
 **Servers**
