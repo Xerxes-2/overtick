@@ -65,12 +65,22 @@ impl<'a> WorldSnapshot<'a> {
 
     #[must_use]
     pub fn for_user_with_memory(world: &'a World, user: UserId, raw_memory: &'a [u8]) -> Self {
-        let mut visible_rooms: BTreeMap<RoomName, &RoomState> = BTreeMap::new();
-        for (&name, room) in &world.rooms {
-            if world.has_vision(user, name) {
-                visible_rooms.insert(name, room);
-            }
-        }
+        let in_sight = world.rooms.keys().copied().filter(|&name| world.has_vision(user, name));
+        Self::for_user_seeing(world, user, raw_memory, in_sight)
+    }
+
+    /// With the rooms in the user's sight already known, as [`World::rooms_in_sight`] gives them.
+    #[must_use]
+    pub fn for_user_seeing(
+        world: &'a World,
+        user: UserId,
+        raw_memory: &'a [u8],
+        in_sight: impl IntoIterator<Item = RoomName>,
+    ) -> Self {
+        let visible_rooms = in_sight
+            .into_iter()
+            .filter_map(|name| Some((name, &world.rooms.get(&name)?.state)))
+            .collect();
         let bucket = world.users.get(&user).map_or(
             overtick_types::constants::CPU_BUCKET_SIZE,
             overtick_types::UserState::cpu_bucket,
@@ -245,15 +255,21 @@ impl<'a> WorldSnapshot<'a> {
     pub fn own_order(&self) -> Vec<ObjId> {
         let user = self.user;
         let mut ids: Vec<ObjId> = self
-            .world
-            .rooms
+            .visible_rooms
             .values()
             .flat_map(|r| {
                 let creeps = r.creeps.iter().filter(|c| c.owner == user).map(|c| c.id);
                 let structures = r.structures.iter().filter(|s| s.owner == Some(user));
-                let sites = r.sites.iter().filter(|s| s.owner == user).map(|s| s.id);
-                creeps.chain(structures.map(|s| s.id)).chain(sites)
+                creeps.chain(structures.map(|s| s.id))
             })
+            .chain(
+                // They grant no vision.
+                self.world
+                    .rooms
+                    .values()
+                    .flat_map(|r| &r.sites)
+                    .filter_map(|s| (s.owner == user).then_some(s.id)),
+            )
             .collect();
         ids.sort_unstable_by_key(|&id| creation_order(id));
         ids

@@ -11,6 +11,7 @@ use std::{
 
 use overtick_engine::{Room, World};
 use overtick_types::RoomName;
+use rayon::prelude::*;
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::Writable};
 
 use crate::{
@@ -72,8 +73,16 @@ impl RoomHistory {
         let Ok(mut chunks) = self.chunks.lock() else {
             return Vec::new();
         };
-        for (&name, room) in rooms.iter().filter_map(|name| world.rooms.get_key_value(name)) {
-            chunks.record_room((base, name), offset as usize, room);
+        let offset = offset as usize;
+        let copies: Vec<_> = rooms
+            .par_iter()
+            .filter_map(|&name| {
+                let (key, room) = ((base, name), world.rooms.get(&name)?);
+                Some((key, chunks.is_change(key, offset, room).then(|| room.clone())))
+            })
+            .collect();
+        for (key, copy) in copies {
+            chunks.record_room(key, offset, copy);
         }
         if offset == 0 { chunks.recorded_before(base) } else { Vec::new() }
     }
@@ -115,16 +124,18 @@ impl RoomHistory {
 }
 
 impl Chunks {
-    fn record_room(&mut self, key: ChunkKey, offset: usize, room: &Room) {
+    fn is_change(&self, key: ChunkKey, offset: usize, room: &Room) -> bool {
+        let snapshots = || self.recorded.get(&key).filter(|s| s.len() == offset);
+        let last = || snapshots()?.iter().rev().flatten().next();
+        offset == 0 || last().is_some_and(|last| last != room)
+    }
+
+    fn record_room(&mut self, key: ChunkKey, offset: usize, copy: Option<Room>) {
         if offset == 0 {
-            self.recorded.insert(key, Arc::new(vec![Some(room.clone())]));
-            return;
+            self.recorded.insert(key, Arc::new(vec![copy]));
+        } else if let Some(snapshots) = self.recorded.get_mut(&key).filter(|s| s.len() == offset) {
+            Arc::make_mut(snapshots).push(copy);
         }
-        let Some(snapshots) = self.recorded.get_mut(&key).filter(|s| s.len() == offset) else {
-            return;
-        };
-        let unchanged = snapshots.iter().rev().flatten().next() == Some(room);
-        Arc::make_mut(snapshots).push((!unchanged).then(|| room.clone()));
     }
 
     fn recorded_before(&self, base: u32) -> Vec<ChunkKey> {

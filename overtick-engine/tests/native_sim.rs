@@ -2,14 +2,19 @@
 
 use std::collections::BTreeMap;
 
-use overtick_engine::{Bot, IntentSink, RoomState, SimRunner, World, WorldSnapshot};
+use overtick_engine::{
+    Bot, ChainedMod, DirectorConfig, IntentSink, RoomState, Season12Mod, SectorConfig, SimRunner,
+    World, WorldDirectorMod, WorldSnapshot, generate_sector_world,
+};
 use overtick_pathfinder::{Goal, RoomDecision, SearchOpts, WorldPos};
 use overtick_types::{
     BodyPartType, Creep, CreepAction, Effect, EffectId, ErrorCode, Intent, ObjId, Pos,
-    ResourceType, RoomName, Source, SpawnAction, Store, Structure, StructureData, Terrain, UserId,
+    ResourceType, RoomName, Source, SpawnAction, Store, Structure, StructureData, StructureType,
+    Terrain, UserId,
     constants::{
-        INVADER_CORE_HITS, OBSERVER_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS, TERMINAL_CAPACITY,
-        TERMINAL_COOLDOWN, TERMINAL_HITS, TOWER_CAPACITY, TOWER_HITS, terminal_energy_cost,
+        INVADER_CORE_HITS, INVADERS_ENERGY_GOAL, OBSERVER_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
+        TERMINAL_CAPACITY, TERMINAL_COOLDOWN, TERMINAL_HITS, TOWER_CAPACITY, TOWER_HITS,
+        terminal_energy_cost,
     },
 };
 use smallvec::SmallVec;
@@ -606,4 +611,38 @@ fn event_driven_room_sleep_is_bit_exact_with_forced_every_tick() {
         lazy_active_room_ticks < 100,
         "expected lazy sleep to skip idle room ticks, ran {lazy_active_room_ticks}/480"
     );
+}
+
+#[test]
+fn a_tick_changes_no_sleeping_room_without_waking_it() {
+    let director = WorldDirectorMod::new(DirectorConfig {
+        power_bank_interval: 7,
+        deposit_interval: 11,
+        stronghold_interval: 13,
+        ..DirectorConfig::default()
+    });
+    let season12 = Season12Mod::default();
+    let mods = ChainedMod(&[&director, &season12]);
+    let mut world = generate_sector_world(SectorConfig { width: 20, ..SectorConfig::default() });
+    for room in world.rooms.values_mut() {
+        for source in &mut room.sources {
+            source.invader_harvested = INVADERS_ENERGY_GOAL * 3;
+        }
+    }
+    for tick in 0..400 {
+        if tick == 100 {
+            // Season 12 puts them back, by now into sleeping rooms.
+            for room in world.rooms.values_mut() {
+                room.structures.retain(|s| s.structure_type() != StructureType::Terminal);
+            }
+        }
+        let before = world.clone();
+        world.step_with_mod(&BTreeMap::new(), &mods);
+        for (name, room) in &world.rooms {
+            let was_due = before.scheduled_wakes.get(name).is_some_and(|&at| at <= before.time);
+            if !before.active_rooms.contains(name) && !was_due && *room != before.rooms[name] {
+                assert!(world.active_rooms.contains(name), "{name} at {}", before.time);
+            }
+        }
+    }
 }

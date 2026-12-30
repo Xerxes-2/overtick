@@ -2,6 +2,12 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- Ticks took about a fifth less time in our two test worlds.
+
 ## 0.2.17 — 2026-12-30
 
 **Servers**

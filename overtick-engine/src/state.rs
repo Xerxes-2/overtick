@@ -131,10 +131,22 @@ pub struct TickReport {
     pub global_codes: Vec<ErrorCode>,
 }
 
+/// Official driver `data.js` grants vision through every object carrying `user` except flags and
+/// construction sites, so tombstones and ruins count.
+fn users_with_vision(room: &RoomState) -> impl Iterator<Item = UserId> {
+    (room.creeps.iter().map(|c| c.owner))
+        .chain(room.power_creeps.iter().map(|p| p.owner))
+        .chain(room.structures.iter().filter_map(|s| s.owner))
+        .chain(room.tombstones.iter().map(|t| t.creep_owner))
+        .chain(room.ruins.iter().filter_map(|r| r.structure_owner))
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct World {
     pub time: u32,
     pub rooms: BTreeMap<RoomName, Room>,
+    /// The rooms the next tick processes. Whatever changes another room adds it here: what a tick
+    /// changed is what was in here before or after it.
     pub active_rooms: BTreeSet<RoomName>,
     /// Sleeping rooms scheduled to wake on a future tick (`room -> wake_time`).
     #[serde(default)]
@@ -328,21 +340,27 @@ impl World {
         crate::processor::terminal_nodes::rebuild_terminal_network(self);
     }
 
-    /// Official driver `data.js` grants vision through every object carrying
-    /// `user` except flags and construction sites, so tombstones and ruins count.
     #[must_use]
     pub fn has_vision(&self, user: UserId, room_name: RoomName) -> bool {
         if self.observed_rooms.get(&user).is_some_and(|set| set.contains(&room_name)) {
             return true;
         }
-        let Some(room) = self.rooms.get(&room_name) else {
-            return false;
-        };
-        room.creeps.iter().any(|c| c.owner == user)
-            || room.power_creeps.iter().any(|p| p.owner == user)
-            || room.structures.iter().any(|s| s.owner == Some(user))
-            || room.tombstones.iter().any(|t| t.creep_owner == user)
-            || room.ruins.iter().any(|r| r.structure_owner == Some(user))
+        self.rooms.get(&room_name).is_some_and(|room| users_with_vision(room).any(|u| u == user))
+    }
+
+    /// Every user's rooms with vision, in one walk of the world.
+    #[must_use]
+    pub fn rooms_in_sight(&self) -> BTreeMap<UserId, BTreeSet<RoomName>> {
+        let mut in_sight = self.observed_rooms.clone();
+        for (&name, room) in &self.rooms {
+            let mut last = None;
+            for user in users_with_vision(room) {
+                if last.replace(user) != Some(user) {
+                    in_sight.entry(user).or_default().insert(name);
+                }
+            }
+        }
+        in_sight
     }
 
     pub fn step(&mut self, intents: &BTreeMap<RoomName, Vec<(UserId, Intent)>>) -> TickReport {

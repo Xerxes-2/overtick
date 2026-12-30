@@ -20,7 +20,7 @@ compio = { workspace = true, features = ["fs"] }
 compio-ws.workspace = true
 cyper.workspace = true
 cyper-axum.workspace = true
-flate2.workspace = true
+flate2 = { workspace = true, features = ["runtime_detection", "zlib-rs"] }
 futures-util.workspace = true
 httpdate.workspace = true
 overtick-engine.workspace = true

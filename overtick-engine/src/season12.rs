@@ -264,6 +264,7 @@ fn rotate_season12_traders(world: &mut World, cfg: Season12Config) {
         let id = world.alloc_global_id(time);
         if let Some(room) = world.rooms.get_mut(&rname) {
             room.structures.push(Structure { id, ..terminal });
+            world.active_rooms.insert(rname);
         }
     }
 

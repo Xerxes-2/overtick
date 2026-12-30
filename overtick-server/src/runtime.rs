@@ -2291,13 +2291,6 @@ impl ServerState {
                 .filter(|&(_, &wake_at)| wake_at <= old_time)
                 .map(|(&r, _)| r),
         );
-        let track_all_changes = self.inner.config.enable_director
-            || self.inner.config.enable_season12
-            || !global_intents.is_empty();
-        if !global_intents.is_empty() {
-            collect_global_intent_rooms(&world, global_intents, &mut touched);
-        }
-        let before_sigs = track_all_changes.then(|| untouched_room_sigs(&world, &touched));
         step_world_with_configured_mods(
             &mut world,
             self.inner.config.enable_director,
@@ -2306,12 +2299,6 @@ impl ServerState {
             global_intents,
         );
         date_new_signs(&mut world, room_intents, old_time);
-        if let Some(before) = before_sigs {
-            let after = untouched_room_sigs(&world, &touched);
-            touched.extend(
-                after.into_iter().filter(|(rn, sig)| before.get(rn) != Some(sig)).map(|(rn, _)| rn),
-            );
-        }
         touched.extend(world.active_rooms.iter().copied());
         extend_set(&self.inner.dirty_rooms, touched.clone());
         Some((world.time, touched))
@@ -2385,9 +2372,11 @@ impl ServerState {
         let unsynced = self.inner.segments.write().map_or_default(|mut s| s.take_unsynced());
         let mut local = Vec::new();
         let mut terrains = None;
+        let mut in_sight = world.rooms_in_sight();
         for (&user, seated) in bots.iter_mut() {
+            let in_sight = in_sight.remove(&user).unwrap_or_default();
             let SeatedBot::V8(worker) = seated else {
-                local.push((user, seated));
+                local.push((user, seated, in_sight));
                 continue;
             };
             let written = unsynced.range((user, 0)..=(user, u8::MAX));
@@ -2401,7 +2390,7 @@ impl ServerState {
             }
             let mem = self.raw_memory(user);
             let snapshot =
-                WorldSnapshot::for_user_with_memory(&world, user, &mem).with_rules(&rules);
+                WorldSnapshot::for_user_seeing(&world, user, &mem, in_sight).with_rules(&rules);
             v8_inputs.push(V8TickInput {
                 user,
                 tick_snap: snapshot.to_tick_snapshot(),
@@ -2416,7 +2405,9 @@ impl ServerState {
         // Collected in user order, whichever bot finishes first.
         let outcomes: Vec<_> = local
             .into_par_iter()
-            .map(|(user, seated)| (user, self.run_local_bot(&world, &rules, user, seated)))
+            .map(|(user, seated, in_sight)| {
+                (user, self.run_local_bot(&world, &rules, user, in_sight, seated))
+            })
             .collect();
         for (user, (mem_len, outcome)) in outcomes {
             record_metered_outcome(batch, user, mem_len, outcome);
@@ -2430,6 +2421,7 @@ impl ServerState {
         world: &World,
         rules: &overtick_types::ServerRules,
         user: UserId,
+        in_sight: BTreeSet<RoomName>,
         seated: &mut SeatedBot,
     ) -> (usize, BotRunOutcome) {
         let mem = self.raw_memory(user);
@@ -2442,7 +2434,7 @@ impl ServerState {
             tick_limit: overtick_types::constants::cpu_tick_limit(bucket, limit),
             bucket,
         };
-        let snapshot = WorldSnapshot::for_user_with_memory(world, user, &mem)
+        let snapshot = WorldSnapshot::for_user_seeing(world, user, &mem, in_sight)
             .with_segments(&segments)
             .with_foreign_segment(foreign.as_ref())
             .with_cpu(cpu_info)
@@ -3302,8 +3294,6 @@ struct V8TickInput {
     foreign: Option<ForeignSegment>,
 }
 
-type RoomSig = (usize, usize, usize, usize, usize, usize, u64);
-
 fn decode_json_entries(entries: Vec<(UserId, String)>) -> BTreeMap<UserId, Value> {
     entries
         .into_iter()
@@ -3341,89 +3331,6 @@ fn extend_set<T: Ord>(lock: &Mutex<BTreeSet<T>>, items: BTreeSet<T>) {
     if let Ok(mut d) = lock.lock() {
         d.extend(items);
     }
-}
-
-fn collect_global_intent_rooms(
-    world: &World,
-    global_intents: &GlobalIntentsVec,
-    touched: &mut BTreeSet<RoomName>,
-) {
-    for (_, gi) in global_intents {
-        match gi {
-            GlobalIntent::Market(overtick_types::MarketAction::Deal {
-                order_id,
-                target_room,
-                ..
-            }) => {
-                if let Some(rn) = target_room {
-                    touched.insert(*rn);
-                }
-                if let Some(rn) = world.orders.get(order_id).and_then(|o| o.room_name) {
-                    touched.insert(rn);
-                }
-            }
-            GlobalIntent::PowerCreep(overtick_types::PowerCreepGlobalAction::Spawn {
-                room,
-                ..
-            }) => {
-                touched.insert(*room);
-            }
-            GlobalIntent::PowerCreep(
-                overtick_types::PowerCreepGlobalAction::Suicide(id)
-                | overtick_types::PowerCreepGlobalAction::Upgrade { id, .. },
-            ) => {
-                if let Some(rn) = world.power_creeps.get(id).and_then(|pc| pc.room) {
-                    touched.insert(rn);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn room_content_hash(r: &overtick_engine::RoomState) -> u64 {
-    use std::hash::{Hash, Hasher};
-
-    let mut h = rustc_hash::FxHasher::default();
-    for s in &r.structures {
-        s.id.raw().hash(&mut h);
-        s.hits.hash(&mut h);
-        if let StructureData::Terminal { cooldown_time } = s.data {
-            cooldown_time.hash(&mut h);
-        }
-        for (res, amt) in s.store.iter() {
-            res.hash(&mut h);
-            amt.hash(&mut h);
-        }
-    }
-    for pc in &r.power_creeps {
-        pc.id.raw().hash(&mut h);
-        pc.level.hash(&mut h);
-        pc.hits.hash(&mut h);
-    }
-    h.finish()
-}
-
-fn untouched_room_sigs(world: &World, touched: &BTreeSet<RoomName>) -> BTreeMap<RoomName, RoomSig> {
-    world
-        .rooms
-        .iter()
-        .filter(|(rn, _)| !touched.contains(rn))
-        .map(|(&rn, r)| {
-            (
-                rn,
-                (
-                    r.structures.len(),
-                    r.creeps.len(),
-                    r.power_creeps.len(),
-                    r.deposits.len(),
-                    r.resources.len(),
-                    r.sites.len(),
-                    room_content_hash(r),
-                ),
-            )
-        })
-        .collect()
 }
 
 fn step_world_with_configured_mods(

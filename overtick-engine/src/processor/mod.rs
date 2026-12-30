@@ -104,8 +104,13 @@ pub(crate) fn step_world(
     let last_safe_mode_room = find_last_safe_mode_rooms(world, time, intents, &safe_mode_users);
     let mut remaining_gcl_slots = world.user_remaining_gcl_slots();
     let mut running_claimed_rooms = world.user_claimed_room_counts();
-    let mut running_creep_names = world.existing_creep_names();
-    let mut running_spawn_names = world.existing_spawn_names();
+    // Few ticks name anything, and a world holds many names.
+    let (mut running_creep_names, mut running_spawn_names) =
+        if intents.values().any(|list| names_something(list)) {
+            (world.existing_creep_names(), world.existing_spawn_names())
+        } else {
+            Default::default()
+        };
     let mut running_site_counts = world.user_construction_site_counts();
     let room_status_snapshot = world.room_status.clone();
     let (global_codes, accepted_global) = collect_global_intents(world, global_intents);
@@ -131,11 +136,10 @@ pub(crate) fn step_world(
         world.scheduled_wakes.remove(&name);
     }
 
-    let active_names: Vec<RoomName> = world.active_rooms.iter().copied().collect();
-    let mut work = Vec::with_capacity(active_names.len());
-    for name in active_names {
-        if let Some(room) = world.rooms.remove(&name) {
-            let room_intents = intents.get(&name).cloned().unwrap_or_default();
+    let mut work = Vec::with_capacity(world.active_rooms.len());
+    for (&name, room) in &mut world.rooms {
+        if world.active_rooms.contains(&name) {
+            let room_intents = intents.get(&name).map_or(&[][..], Vec::as_slice);
             let status_info = room_status_snapshot.get(&name).copied();
             let is_novice =
                 status_info.is_some_and(|st| st.at(time).status == RoomStatusKind::Novice);
@@ -157,60 +161,54 @@ pub(crate) fn step_world(
                 gcl_capped_users: users_without_gcl_slots(&remaining_gcl_slots),
                 remaining_gcl_slots: remaining_gcl_slots.clone(),
                 claimed_room_counts: running_claimed_rooms.clone(),
-                existing_creep_names: names_in_play(&running_creep_names, &room_intents),
-                existing_spawn_names: names_in_play(&running_spawn_names, &room_intents),
+                existing_creep_names: names_in_play(&running_creep_names, room_intents),
+                existing_spawn_names: names_in_play(&running_spawn_names, room_intents),
                 site_counts: running_site_counts.clone(),
                 room_status: room_status_snapshot.clone(),
                 is_novice,
                 is_protected_area,
             };
             advance_global_claim_slots(
-                &room,
+                room,
                 time,
-                &room_intents,
+                room_intents,
                 &limits,
                 &mut running_claimed_rooms,
                 &mut remaining_gcl_slots,
             );
             advance_global_names(
-                &room,
+                room,
                 time,
-                &room_intents,
+                room_intents,
                 &limits,
                 &mut running_creep_names,
                 &mut running_spawn_names,
             );
-            advance_global_site_counts(
-                &room,
-                time,
-                &room_intents,
-                &limits,
-                &mut running_site_counts,
-            );
+            advance_global_site_counts(room, time, room_intents, &limits, &mut running_site_counts);
             work.push((name, room, room_intents, limits));
         }
     }
 
-    let mut results: Vec<(RoomName, Room, Vec<ErrorCode>, Outbox)> = work
+    let mut results: Vec<(RoomName, Vec<ErrorCode>, Outbox)> = work
         .into_par_iter()
-        .map(|(name, mut room, room_intents, limits)| {
-            rule_mod.pre_room_tick(&mut room, time);
+        .map(|(name, room, room_intents, limits)| {
+            rule_mod.pre_room_tick(room, time);
             let mut extra = Vec::new();
-            rule_mod.extra_room_intents(&room, time, &mut extra);
+            rule_mod.extra_room_intents(room, time, &mut extra);
             let (codes, outbox) = process_room_with_context(
-                &mut room,
+                room,
                 time,
-                &room_intents,
+                room_intents,
                 &extra,
                 Some(&terminal_network),
                 &limits,
             );
-            rule_mod.post_room_tick(&mut room, time);
-            (name, room, codes, outbox)
+            rule_mod.post_room_tick(room, time);
+            (name, codes, outbox)
         })
         .collect();
 
-    keep_suiciding_power_creeps(&mut results, &accepted_global);
+    keep_suiciding_power_creeps(world, &mut results, &accepted_global);
     let (mut report, nuked_pcs) = install_room_results(world, time, results, rule_mod);
     report.global_codes = global_codes;
     process_global_power_creeps(world, time, &accepted_global, &nuked_pcs);
@@ -325,7 +323,8 @@ fn collect_global_intents(
 /// Official `suicidePowerCreep` acts on the pre-move object, so a power creep that suicides while
 /// crossing an exit dies on the source room's edge tile.
 fn keep_suiciding_power_creeps(
-    results: &mut [(RoomName, Room, Vec<ErrorCode>, Outbox)],
+    world: &mut World,
+    results: &mut [(RoomName, Vec<ErrorCode>, Outbox)],
     accepted: &[(UserId, GlobalIntent)],
 ) {
     let suiciding: FxHashSet<ObjId> = accepted
@@ -338,7 +337,10 @@ fn keep_suiciding_power_creeps(
     if suiciding.is_empty() {
         return;
     }
-    for (_, room, _, outbox) in results {
+    for (name, _, outbox) in results {
+        let Some(room) = world.rooms.get_mut(name) else {
+            continue;
+        };
         let (stay, leave): (Vec<_>, Vec<_>) = std::mem::take(&mut outbox.power_creep_exits)
             .into_iter()
             .partition(|e| suiciding.contains(&e.power_creep.id));
@@ -350,20 +352,19 @@ fn keep_suiciding_power_creeps(
 fn install_room_results(
     world: &mut World,
     time: u32,
-    results: Vec<(RoomName, Room, Vec<ErrorCode>, Outbox)>,
+    results: Vec<(RoomName, Vec<ErrorCode>, Outbox)>,
     rule_mod: &dyn RuleMod,
 ) -> (TickReport, std::collections::BTreeSet<ObjId>) {
     world.observed_rooms.clear();
     let mut report = TickReport::default();
     let mut nuked_pcs = std::collections::BTreeSet::new();
     let mut outboxes: Vec<(RoomName, Outbox)> = Vec::with_capacity(results.len());
-    for (name, room, codes, outbox) in results {
+    for (name, codes, outbox) in results {
         let next_wake = if outbox.needs_follow_up_tick {
             Some(time + 1)
         } else {
-            next_room_wake_time(&room, time)
+            world.rooms.get(&name).and_then(|room| next_room_wake_time(room, time))
         };
-        world.rooms.insert(name, room);
         match next_wake {
             Some(t) if t <= time + 1 => {
                 world.scheduled_wakes.remove(&name);
@@ -1076,12 +1077,28 @@ fn users_without_gcl_slots(
     remaining.iter().filter_map(|(&u, &rem)| (rem == 0).then_some(u)).collect()
 }
 
+fn names_something(room_intents: &[(UserId, Intent)]) -> bool {
+    room_intents.iter().any(|(_, i)| {
+        matches!(
+            i,
+            Intent::Spawn { action: overtick_types::SpawnAction::SpawnCreep { .. }, .. }
+                | Intent::Room(RoomAction::CreateConstructionSite {
+                    structure_type: StructureType::Spawn,
+                    ..
+                })
+        )
+    })
+}
+
 /// The names a room's intents are checked against: only their own users'. A world holds hundreds of
 /// keepers, too many to copy for every active room.
 fn names_in_play(
     names: &BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
     room_intents: &[(UserId, Intent)],
 ) -> BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>> {
+    if !names_something(room_intents) {
+        return BTreeMap::new();
+    }
     let users: std::collections::BTreeSet<UserId> = room_intents.iter().map(|(u, _)| *u).collect();
     users.into_iter().filter_map(|u| Some((u, names.get(&u)?.clone()))).collect()
 }
@@ -1094,17 +1111,7 @@ fn advance_global_names(
     creep_names: &mut BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
     spawn_names: &mut BTreeMap<UserId, std::collections::BTreeSet<smol_str::SmolStr>>,
 ) {
-    let has_named = room_intents.iter().any(|(_, i)| {
-        matches!(
-            i,
-            Intent::Spawn { action: overtick_types::SpawnAction::SpawnCreep { .. }, .. }
-                | Intent::Room(RoomAction::CreateConstructionSite {
-                    structure_type: StructureType::Spawn,
-                    ..
-                })
-        )
-    });
-    if !has_named {
+    if !names_something(room_intents) {
         return;
     }
     let mut ctx = limits.validation_ctx();

@@ -392,18 +392,21 @@ fn invader_core_sectors(world: &World) -> BTreeSet<(i16, i16)> {
 }
 
 fn trigger_harvest_invader_raids(world: &mut World, seed: u64, time: u32) {
-    let core_sectors = invader_core_sectors(world);
-    let triggered: Vec<RoomName> = world
+    let mut triggered: Vec<RoomName> = world
         .rooms
         .iter()
         .filter(|&(&name, room)| {
-            world.room_status_of(name).status != RoomStatusKind::Closed
+            raid_due(world, name, room.sources.iter().map(|s| s.invader_harvested).sum())
+                && world.room_status_of(name).status != RoomStatusKind::Closed
                 && !room.creeps.iter().any(|c| c.owner == UserId::INVADER)
-                && raid_due(world, name, room.sources.iter().map(|s| s.invader_harvested).sum())
-                && core_sectors.contains(&name.sector())
         })
         .map(|(&name, _)| name)
         .collect();
+    if triggered.is_empty() {
+        return;
+    }
+    let core_sectors = invader_core_sectors(world);
+    triggered.retain(|name| core_sectors.contains(&name.sector()));
 
     for rname in triggered {
         let Some(room) = world.rooms.get(&rname) else {

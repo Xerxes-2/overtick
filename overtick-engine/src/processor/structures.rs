@@ -101,10 +101,8 @@ pub(crate) fn tick_structures_decay(
 ) {
     // Official loses every update to a structure built this tick (it has no `_id` yet), so those
     // sit this phase out; built last, they rejoin at the end in the same order.
-    let (fresh, old): (Vec<_>, Vec<_>) = std::mem::take(&mut room.structures)
-        .into_iter()
-        .partition(|s| id_gen.allocated_this_tick(s.id));
-    room.structures = old;
+    let fresh: Vec<_> =
+        room.structures.extract_if(.., |s| id_gen.allocated_this_tick(s.id)).collect();
     tick_roads(room, time);
     tick_ramparts(room, time);
     tick_extensions_terminals_factories_walls(room, time);

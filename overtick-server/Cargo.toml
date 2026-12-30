@@ -13,7 +13,7 @@ base64.workspace = true
 compio = { workspace = true, features = ["ring"] }
 cyper.workspace = true
 cyper-axum.workspace = true
-flate2.workspace = true
+flate2 = { workspace = true, features = ["runtime_detection", "zlib-rs"] }
 fs4.workspace = true
 futures-channel.workspace = true
 futures-util.workspace = true
