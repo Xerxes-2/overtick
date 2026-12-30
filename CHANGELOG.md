@@ -2,7 +2,7 @@
 
 What a bot or a server owner has to change, newest first.
 
-## Unreleased
+## 0.2.24 — 2026-12-31
 
 **Servers**
 
@@ -12,7 +12,7 @@ What a bot or a server owner has to change, newest first.
 **Bots**
 
 - A Wasm bot built with this SDK skips nearly all structures that did not change since the last
-  tick when it reads the world: with 26 rooms in sight that saves about 30 µs.
+  tick when it reads the world: with 26 rooms in sight that saves about 30 µs a tick.
 
 ## 0.2.23 — 2026-12-30
 
