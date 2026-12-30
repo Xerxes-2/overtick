@@ -2958,6 +2958,56 @@ fn structures_that_are_off_room_status_and_score_reach_the_bot() {
     assert_eq!(res.output.logs, ["350 novice 9 7"]);
 }
 
+#[test]
+fn roads_walls_and_ramparts_reach_the_bot_whole() {
+    let (mut world, user) = runtime_parity_world(10);
+    world.register_user(UserId(9), "other");
+    let wall = |decay_time| StructureData::ConstructedWall { decay_time, newbie_wall: false };
+    let rampart = |is_public| StructureData::Rampart { is_public, next_decay_time: 30 };
+    let list = [
+        (None, StructureData::Road { next_decay_time: 25 }),
+        (None, wall(None)),
+        (None, wall(Some(17))),
+        (None, wall(Some(4))),
+        (Some(user), rampart(false)),
+        (Some(UserId(9)), rampart(true)),
+    ];
+    let room = world.rooms.get_mut(&"W0N0".parse().unwrap()).unwrap();
+    for (i, (owner, data)) in (0..).zip(list) {
+        room.structures.push(Structure {
+            id: ObjId::from_u64(900 + i),
+            pos: Pos::new(40, 3 + i as u8).unwrap(),
+            owner,
+            hits: 5,
+            hits_max: 6,
+            store: Store::default(),
+            off: false,
+            data,
+        });
+    }
+    let src = r"
+    module.exports.loop = function() {
+      for (const s of Game.rooms.W0N0.find(FIND_STRUCTURES).filter((s) => s.pos.x === 40)) {
+        const { structureType, pos, my, owner, hits, hitsMax, isPublic, ticksToDecay, ticksToLive } = s;
+        console.log(JSON.stringify([structureType, pos.y, hits, hitsMax, ticksToDecay, ticksToLive, my,
+          owner && owner.username, isPublic, s.constructor.name, Game.getObjectById(s.id) === s]));
+      }
+    };
+    ";
+    let res = run_js(&world, user, src);
+    assert_eq!(
+        res.output.logs,
+        [
+            r#"["road",3,5,6,15,null,null,null,null,"StructureRoad",true]"#,
+            r#"["constructedWall",4,5,6,null,null,null,null,null,"StructureWall",true]"#,
+            r#"["constructedWall",5,5,6,null,7,null,null,null,"StructureWall",true]"#,
+            r#"["constructedWall",6,5,6,null,0,null,null,null,"StructureWall",true]"#,
+            r#"["rampart",8,5,6,20,null,false,"other",true,"StructureRampart",true]"#,
+            r#"["rampart",7,5,6,20,null,true,"hive",false,"StructureRampart",true]"#,
+        ]
+    );
+}
+
 /// A bot can replace `JSON`, so what the shim sends is not what it meant to send.
 #[test]
 fn a_position_off_the_room_is_refused_however_it_is_sent() {

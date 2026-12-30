@@ -1314,7 +1314,6 @@ function wrapCreep(raw, room, myUserId, rawEffects) {
 
 // The names that are not the official one in upper case.
 const STRUCTURE_TYPE_NAMES = {
-  ConstructedWall: 'constructedWall',
   InvaderCore: 'invaderCore',
   KeeperLair: 'keeperLair',
   PowerBank: 'powerBank',
@@ -1327,12 +1326,13 @@ function structureTypeFromData(data) {
   return STRUCTURE_TYPE_NAMES[name] || name.toLowerCase();
 }
 
-function wrapRoad([id, pos, hits, hitsMax, nextDecayTime], room, rawEffects) {
-  const s = Object.assign(Object.create(StructureRoad.prototype), {
+// Roads, walls and ramparts.
+function wrapShort([type, id, pos, hits, hitsMax, decayTime, owner, isPublic], room, myUserId, rawEffects) {
+  const s = Object.assign(Object.create(STRUCTURE_PROTOTYPES[type]), {
     id,
-    structureType: 'road',
-    my: undefined,
-    owner: undefined,
+    structureType: type,
+    my: owner == null ? undefined : owner === myUserId,
+    owner: owner == null ? undefined : { username: usernameOf(owner) },
     pos: posFromPacked(pos, room.name),
     room,
     hits,
@@ -1340,7 +1340,10 @@ function wrapRoad([id, pos, hits, hitsMax, nextDecayTime], room, rawEffects) {
   });
   const eff = hydrateEffects(rawEffects, id);
   if (eff) s.effects = eff;
-  s.ticksToDecay = nextDecayTime - globalThis.Game.time;
+  if (type === 'rampart') s.isPublic = isPublic;
+  const left = decayTime - globalThis.Game.time;
+  if (type !== 'constructedWall') s.ticksToDecay = left;
+  else if (decayTime != null) s.ticksToLive = Math.max(0, left);
   return s;
 }
 
@@ -1392,10 +1395,6 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
         }
       : undefined;
     s.isPowerEnabled = !!powerEnabled;
-  } else if (raw.data && raw.data.ConstructedWall) {
-    if (raw.data.ConstructedWall.decay_time != null) {
-      s.ticksToLive = Math.max(0, raw.data.ConstructedWall.decay_time - now);
-    }
   } else if (stype === 'tower') {
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
@@ -1403,9 +1402,6 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     s.energy = store[RESOURCE_ENERGY] || 0;
     s.energyCapacity = store.getCapacity(RESOURCE_ENERGY) || 0;
     s.cooldown = raw.data.Link.cooldown;
-  } else if (raw.data && raw.data.Rampart) {
-    s.isPublic = raw.data.Rampart.is_public;
-    s.ticksToDecay = raw.data.Rampart.next_decay_time - now;
   } else if (raw.data && raw.data.Container) {
     s.ticksToDecay = raw.data.Container.next_decay_time - now;
     s.storeCapacity = store.getCapacity() || 0;
@@ -1612,7 +1608,7 @@ function hydrateRoom(roomName, raw, myUserId, objById) {
   });
   const structures = (raw.structures || []).map((st) => {
     const o = Array.isArray(st)
-      ? wrapRoad(st, room, rawEffects)
+      ? wrapShort(st, room, myUserId, rawEffects)
       : wrapStructure(st, room, myUserId, rawEffects, raw.power_enabled);
     objById[o.id] = o;
     if (o.structureType === 'controller') room.controller = o;

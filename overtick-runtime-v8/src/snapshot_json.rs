@@ -6,7 +6,7 @@ use overtick_types::{
     ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, MarketHistoryEntry,
     MarketOrder, MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep, PowerCreepAccount,
     RoomEvent, RoomName, RoomState, RoomStatusInfo, Ruin, Source, Store, Structure, StructureData,
-    TickSnapshot, Tombstone, UserId, UserState,
+    StructureType, TickSnapshot, Tombstone, UserId, UserState,
 };
 use serde::Serialize;
 use smallvec::SmallVec;
@@ -72,8 +72,10 @@ impl<'a> From<&'a RoomState> for Room<'a> {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum RoomStructure<'a> {
-    /// Its id, tile, hits, most hits and next decay: roads are most of a snapshot.
-    Road(ObjId, Pos, u32, u32, u32),
+    /// The type, id, tile, hits, most hits and decay of a road or wall: most of a snapshot.
+    Short(StructureType, ObjId, Pos, u32, u32, Option<u32>),
+    /// The same of a rampart, its owner, and whether it is public.
+    Rampart(StructureType, ObjId, Pos, u32, u32, u32, Option<UserId>, bool),
     Other(OtherStructure<'a>),
 }
 
@@ -96,11 +98,22 @@ struct OtherStructure<'a> {
 impl<'a> From<&'a Structure> for RoomStructure<'a> {
     fn from(structure: &'a Structure) -> Self {
         let &Structure { id, pos, owner, hits, hits_max, ref store, off, ref data } = structure;
-        if let StructureData::Road { next_decay_time } = *data {
-            return Self::Road(id, pos, hits, hits_max, next_decay_time);
+        let kind = data.structure_type();
+        match *data {
+            StructureData::Road { next_decay_time } => {
+                Self::Short(kind, id, pos, hits, hits_max, Some(next_decay_time))
+            }
+            StructureData::ConstructedWall { decay_time, .. } => {
+                Self::Short(kind, id, pos, hits, hits_max, decay_time)
+            }
+            StructureData::Rampart { is_public, next_decay_time } => {
+                Self::Rampart(kind, id, pos, hits, hits_max, next_decay_time, owner, is_public)
+            }
+            _ => {
+                let store = Some(store).filter(|store| **store != Store::default());
+                Self::Other(OtherStructure { id, pos, owner, hits, hits_max, store, off, data })
+            }
         }
-        let store = Some(store).filter(|store| **store != Store::default());
-        Self::Other(OtherStructure { id, pos, owner, hits, hits_max, store, off, data })
     }
 }
 

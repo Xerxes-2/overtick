@@ -8,7 +8,8 @@ What a bot or a server owner has to change, newest first.
 
 - A JavaScript bot costs the server's own threads a quarter of the time it did: its process now
   writes the JSON of the snapshot. In our test world with 26 visible rooms that is 0.4 ms a tick.
-- That process has `Game` ready a third sooner, as roads reach it in a shorter form.
+- That process has `Game` ready a third sooner, as roads, walls and ramparts reach it in a shorter
+  form.
 
 **Bots**
 
