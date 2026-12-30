@@ -2,15 +2,15 @@
 
 What a bot or a server owner has to change, newest first.
 
-## Unreleased
+## 0.2.23 — 2026-12-30
 
 **Servers**
 
 - A JavaScript bot costs the server's own threads a quarter of the time it did: its process now
   writes the JSON of the snapshot. In our test world with 26 visible rooms that is 0.4 ms a tick.
 - The time a JavaScript bot takes for a tick without its own code is down by two fifths, from 3.4 to
-  2.0 ms in that world: roads, walls and ramparts reach its process in a shorter form, and that
-  process collects the garbage of a tick after its answer.
+  2.0 ms in that world: roads, walls and ramparts reach its JavaScript in a shorter form, and
+  its process collects the garbage of a tick after its answer.
 
 **Bots**
 
