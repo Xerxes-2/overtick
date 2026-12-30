@@ -162,7 +162,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "overtick-pathfinder"
-version = "0.2.16"
+version = "0.2.17"
 dependencies = [
  "overtick-types",
  "rustc-hash",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-screeps"
-version = "0.2.16"
+version = "0.2.17"
 dependencies = [
  "overtick-pathfinder",
  "overtick-types",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-types"
-version = "0.2.16"
+version = "0.2.17"
 dependencies = [
  "serde",
  "smallvec",
