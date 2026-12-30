@@ -4,8 +4,8 @@
 
 const _JSON_parse = JSON.parse;
 const lodash = globalThis._;
-// Rust copies the one a search fills: a bot's own could be of any size, and counted only once.
-const { Float64Array } = globalThis;
+// Rust gets the ones made here: a bot's own could be of any size, and counted only once.
+const { Float64Array, Uint8Array } = globalThis;
 
 // Official Screeps/Node alias: bots store isolate caches on `global.*`
 globalThis.global = globalThis;
@@ -60,6 +60,8 @@ const BODYPARTS_SET = new Set(globalThis.BODYPARTS_ALL);
 const CONSTRUCTIBLE_SET = new Set(Object.keys(globalThis.CONSTRUCTION_COST));
 // A bot may overwrite the globals, or what is in them.
 const {
+  TOP, TOP_RIGHT, RIGHT, BOTTOM_RIGHT, BOTTOM, BOTTOM_LEFT, LEFT, TOP_LEFT, TERRAIN_MASK_WALL, TERRAIN_MASK_SWAMP,
+  FIND_EXIT_TOP, FIND_EXIT_RIGHT, FIND_EXIT_BOTTOM, FIND_EXIT_LEFT, FIND_EXIT,
   CARRY_CAPACITY, CREEP_LIFE_TIME, DEPOSIT_EXHAUST_MULTIPLY, DEPOSIT_EXHAUST_POW, FLAGS_LIMIT, GCL_MULTIPLY, GCL_POW,
   LAB_MINERAL_CAPACITY, MAX_CREEP_SIZE, POWER_CREEP_MAX_LEVEL, POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW,
 } = globalThis;
@@ -672,7 +674,8 @@ class CostMatrix {
     this._bits = new Uint8Array(2500);
   }
   set(x, y, cost) {
-    this._bits[(x | 0) * 50 + (y | 0)] = Math.min(Math.max(0, Math.trunc(cost)), 255);
+    // `Math.min` and `Math.max` take four times as long here.
+    this._bits[(x | 0) * 50 + (y | 0)] = cost > 255 ? 255 : cost > 0 ? cost : 0;
   }
   get(x, y) {
     return this._bits[(x | 0) * 50 + (y | 0)];
@@ -1785,10 +1788,24 @@ function hydrateRoom(roomName, raw, myUserId, objById) {
       nukes,
       flags: [],
       lookGrids: Object.create(null),
+      exits: {},
       events: hydrateEventLog(raw.events),
     },
   });
   return room;
+}
+
+function exitPositions(roomName, type) {
+  const terrain = terrainOf(roomName);
+  const list = [];
+  const pushIfOpen = (x, y) => {
+    if (!(terrain[y * 50 + x] & TERRAIN_MASK_WALL)) list.push(new RoomPosition(x, y, roomName));
+  };
+  if (type === FIND_EXIT_TOP || type === FIND_EXIT) for (let x = 0; x < 50; x++) pushIfOpen(x, 0);
+  if (type === FIND_EXIT_BOTTOM || type === FIND_EXIT) for (let x = 0; x < 50; x++) pushIfOpen(x, 49);
+  if (type === FIND_EXIT_RIGHT || type === FIND_EXIT) for (let y = 0; y < 50; y++) pushIfOpen(49, y);
+  if (type === FIND_EXIT_LEFT || type === FIND_EXIT) for (let y = 0; y < 50; y++) pushIfOpen(0, y);
+  return list;
 }
 
 // engine rooms.js look registers; a plain object so `type in` matches official.
@@ -1832,8 +1849,7 @@ function lookGrid(room, type) {
 // engine rooms.js `_lookSpatialRegister`, including its unchecked terrain index.
 function lookSpatialAt(room, type, x, y, outArray, withCoords) {
   if (type === 'terrain') {
-    if (!room._data.terrainBits) room._data.terrainBits = room.getTerrain().getRawBuffer();
-    const code = room._data.terrainBits[y * 50 + x];
+    const code = terrainOf(room.name)[y * 50 + x];
     const terrain = code & TERRAIN_MASK_WALL ? 'wall' : code & TERRAIN_MASK_SWAMP ? 'swamp' : 'plain';
     if (!outArray) return [terrain];
     const item = { type: 'terrain', terrain };
@@ -1918,12 +1934,9 @@ Object.assign(Room.prototype, {
     const roomName = this.name;
     let list = [];
     if (type === FIND_EXIT_TOP || type === FIND_EXIT_RIGHT || type === FIND_EXIT_BOTTOM || type === FIND_EXIT_LEFT || type === FIND_EXIT) {
-      const terr = this.getTerrain();
-      const pushIfOpen = (x, y) => { if (!(terr.get(x, y) & 1)) list.push(new RoomPosition(x, y, roomName)); };
-      if (type === FIND_EXIT_TOP || type === FIND_EXIT) for (let x = 0; x < 50; x++) pushIfOpen(x, 0);
-      if (type === FIND_EXIT_BOTTOM || type === FIND_EXIT) for (let x = 0; x < 50; x++) pushIfOpen(x, 49);
-      if (type === FIND_EXIT_RIGHT || type === FIND_EXIT) for (let y = 0; y < 50; y++) pushIfOpen(49, y);
-      if (type === FIND_EXIT_LEFT || type === FIND_EXIT) for (let y = 0; y < 50; y++) pushIfOpen(0, y);
+      const exits = d.exits || {};
+      exits[type] = exits[type] || exitPositions(roomName, type);
+      list = exits[type].slice();
     } else if (type === FIND_SOURCES) list = (d.sources || []).slice();
     else if (type === FIND_SOURCES_ACTIVE) list = (d.sources || []).filter((s) => s.energy > 0);
     else if (type === FIND_CREEPS) list = (d.creeps || []).filter((c) => !c.spawning);
@@ -2230,24 +2243,39 @@ const POWER_TO_ENUM = {
 };
 const ENUM_TO_POWER = Object.fromEntries(Object.entries(POWER_TO_ENUM).map(([k, v]) => [v, Number(k)]));
 
+// A tick may open a room, so these last for one.
+let __terrains = new Map();
+function findTerrain(roomName) {
+  const known = __terrains.get(roomName);
+  if (known) return known;
+  const raw = new Uint8Array(2500);
+  // Rust would also take a name with zeros in front.
+  const at = parseRoomXY(roomName);
+  if (!at || roomNameFromXY(...at) !== roomName || !host.get_room_terrain(roomName, raw)) return undefined;
+  __terrains.set(roomName, raw);
+  return raw;
+}
+function terrainOf(roomName) {
+  const terrain = findTerrain(roomName);
+  if (!terrain) throw new Error(`Could not access room ${roomName}`);
+  return terrain;
+}
+
+const setBytes = Uint8Array.prototype.set;
 class RoomTerrain {
+  // Official methods are the terrain's own, and work without it.
   constructor(roomName) {
-    const rn = String(roomName);
-    if (!parseRoomXY(rn)) throw new Error(`Invalid room name: ${rn}`);
-    const raw = host.get_room_terrain(rn);
-    if (!raw) throw new Error(`Could not access room ${rn}`);
-    this.roomName = rn;
-    this._raw = raw;
-  }
-  get(x, y) {
-    if (!(x >= 0 && x <= 49 && y >= 0 && y <= 49)) return 0;
-    const v = this._raw.charCodeAt(y * 50 + x) - 48;
-    return (v & 1) || (v & 2) || 0;
-  }
-  getRawBuffer(dest) {
-    const out = dest || new Uint8Array(2500);
-    for (let i = 0; i < 2500; i++) out[i] = this._raw.charCodeAt(i) - 48;
-    return out;
+    const raw = terrainOf(String(roomName));
+    this.get = (x, y) => {
+      if (!(x >= 0 && x <= 49 && y >= 0 && y <= 49)) return 0;
+      const v = raw[y * 50 + x];
+      return (v & 1) || (v & 2) || 0;
+    };
+    this.getRawBuffer = (dest) => {
+      if (!dest) return new Uint8Array(raw);
+      setBytes.call(dest, raw);
+      return dest;
+    };
   }
 }
 globalThis.RoomTerrain = RoomTerrain;
@@ -2618,6 +2646,7 @@ class RouteHeap {
 const ROUTE_GRID = 30;
 const ROUTE_OPEN = 1;
 const ROUTE_CLOSED = 2;
+let __routeScratch;
 
 // engine map.js `findRoute`: A* over a 60x60 room window anchored at the origin.
 function findRoomRoute(fromRoom, toRoom, opts) {
@@ -2638,9 +2667,16 @@ function findRoomRoute(fromRoom, toRoom, opts) {
   };
   const indexToXY = (index) => [originX - Math.floor(index / side), originY - (index % side)];
   const heuristic = (xx, yy) => Math.abs(xx - toX) + Math.abs(yy - toY);
-  const heap = new RouteHeap(side * side);
-  const state = new Uint8Array(side * side);
-  const parents = new Uint16Array(side * side);
+  // Taken, as a `routeCallback` may look for a route of its own.
+  const scratch = __routeScratch || {
+    heap: new RouteHeap(side * side),
+    state: new Uint8Array(side * side),
+    parents: new Uint16Array(side * side),
+  };
+  __routeScratch = undefined;
+  const { heap, state, parents } = scratch;
+  heap.size = 0;
+  state.fill(0);
   const routeCallback = (opts && opts.routeCallback) || (() => 1);
   const fromIndex = xyToIndex(fromX, fromY);
   heap.push(fromIndex, heuristic(fromX, fromY));
@@ -2661,6 +2697,7 @@ function findRoomRoute(fromRoom, toRoom, opts) {
         const exit = nx < cx ? FIND_EXIT_RIGHT : nx > cx ? FIND_EXIT_LEFT : ny < cy ? FIND_EXIT_BOTTOM : FIND_EXIT_TOP;
         route.push({ exit, room: roomNameFromXY(cx, cy) });
       }
+      __routeScratch = scratch;
       return route.reverse();
     }
     const fromRoomName = roomNameFromXY(xx, yy);
@@ -2685,6 +2722,7 @@ function findRoomRoute(fromRoom, toRoom, opts) {
       }
     }
   }
+  __routeScratch = scratch;
   return ERR_NO_PATH;
 }
 
@@ -2831,6 +2869,7 @@ let __loadedSegments = Object.create(null);
 
 function runTick(snapshotJson, consoleJson) {
   __defaultCostMatrixCache = Object.create(null);
+  __terrains = new Map();
   globalThis.RawMemory.segments = _JSON_parse(host.get_segments());
   __loadedSegments = Object.assign(Object.create(null), globalThis.RawMemory.segments);
   const rawForeign = host.get_foreign_segment();
@@ -2937,17 +2976,27 @@ function runTick(snapshotJson, consoleJson) {
         if (typeof p.x !== 'number' || typeof p.y !== 'number' || p.x < 0 || p.x > 49 || p.y < 0 || p.y > 49) {
           return undefined;
         }
-        if (!host.room_exists(String(p.roomName))) return undefined;
-        const v = new RoomTerrain(p.roomName).get(p.x, p.y);
-        return v === 1 ? 'wall' : v === 2 ? 'swamp' : 'plain';
+        const terrain = findTerrain(String(p.roomName));
+        if (!terrain) return undefined;
+        const v = terrain[p.y * 50 + p.x];
+        return v & TERRAIN_MASK_WALL ? 'wall' : v & TERRAIN_MASK_SWAMP ? 'swamp' : 'plain';
       },
       isRoomAvailable(roomName) {
         const st = globalThis.Game.map.getRoomStatus(roomName);
         return !!st && st.status !== 'closed';
       },
       describeExits: (roomName) => {
-        const raw = host.describe_exits(String(roomName));
-        return raw ? JSON.parse(raw) : null;
+        const rn = String(roomName);
+        const open = host.describe_exits(rn);
+        if (open === null) return null;
+        const [x, y] = roomNameToXY(rn);
+        if (Number.isNaN(y)) return null;
+        const exits = {};
+        if (open & 1) exits[TOP] = roomNameFromXY(x, y - 1);
+        if (open & 2) exits[RIGHT] = roomNameFromXY(x + 1, y);
+        if (open & 4) exits[BOTTOM] = roomNameFromXY(x, y + 1);
+        if (open & 8) exits[LEFT] = roomNameFromXY(x - 1, y);
+        return exits;
       },
       findRoute: (fromRoom, toRoom, opts) => findRoomRoute(fromRoom, toRoom, opts),
       findExit(fromRoom, toRoom, opts) {

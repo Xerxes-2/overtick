@@ -3402,9 +3402,8 @@ const PATH_FINDER_PROBE: &str = r"function() {
   return { out, inner, seen };
 }";
 
-#[test]
-fn path_finder_answers_as_the_official_one() {
-    use simd_json::{json, prelude::*};
+fn four_random_rooms() -> simd_json::OwnedValue {
+    use simd_json::json;
 
     let mut seed = 1u32;
     let mut terrain = || -> String {
@@ -3429,15 +3428,29 @@ fn path_finder_answers_as_the_official_one() {
             .collect()
     };
     let rooms: Vec<_> = ["W0N0", "E0N0", "W0S0", "E0S0"]
-        .map(|name| json!({ "name": name, "terrain": terrain(), "objects": [] }))
+        .map(|name| {
+            let creep = json!({
+                "_id": format!("5000000000000000000{name:0>5}").replace(['N', 'W', 'S'], "a"),
+                "type": "creep", "x": 25, "y": 25, "user": "1", "name": name, "hits": 100,
+                "hitsMax": 100, "fatigue": 0, "spawning": false, "ageTime": 1500, "store": {},
+                "storeCapacity": 0, "body": [{ "type": "move", "hits": 100 }]
+            });
+            json!({ "name": name, "terrain": terrain(), "objects": [creep] })
+        })
         .into();
-    let scenario = json!({
+    json!({
         "time": 1,
         "rooms": rooms,
         "users": [{ "_id": "1", "username": "p1", "gcl": 0, "power": 0 }],
         "flags": [],
-    });
-    let (ours, official) = v8_and_oracle_reports(&scenario, "1", PATH_FINDER_PROBE);
+    })
+}
+
+#[test]
+fn path_finder_answers_as_the_official_one() {
+    use simd_json::prelude::*;
+
+    let (ours, official) = v8_and_oracle_reports(&four_random_rooms(), "1", PATH_FINDER_PROBE);
     for list in ["out", "inner", "seen"] {
         let (ours, official) = (ours[list].as_array().unwrap(), official[list].as_array().unwrap());
         assert_eq!(ours.len(), official.len(), "{list}");
@@ -3445,6 +3458,118 @@ fn path_finder_answers_as_the_official_one() {
             assert_eq!(a, b, "{list}[{i}]");
         }
     }
+}
+
+/// Asks everything twice, and changes the first answer in between.
+const ROOMS_PROBE: &str = r"function() {
+  const attempt = (f) => { try { return f(); } catch (e) { return `${e.name}: ${e.message}`; } };
+  const names = ['W0N0', 'E0N0', 'W0S0', 'E0S0'];
+  const out = [];
+  for (const name of [...names, ...names, 'E9N0', 'nowhere', 'W00N0', 'W0N00']) {
+    out.push([name, attempt(() => {
+      const exits = Game.map.describeExits(name);
+      const text = JSON.stringify(exits);
+      if (exits) exits[1] = 'gone';
+      return text;
+    })]);
+    out.push(attempt(() => [Game.map.getTerrainAt(25, 0, name), Game.map.getTerrainAt(7, 30, name)]));
+    out.push(attempt(() => {
+      const terrain = Game.map.getRoomTerrain(name);
+      const raw = terrain.getRawBuffer();
+      const text = raw.join('');
+      raw.fill(1);
+      const into = new Uint8Array(2501).fill(9);
+      const same = terrain.getRawBuffer(into) === into;
+      const wide = terrain.getRawBuffer(new Uint32Array(2500));
+      return [text, same, into.join(''), wide.join(''),
+        [[0, 0], [49, 49], [25, 0], [7, 30]].map(([x, y]) => terrain.get(x, y)),
+        Object.keys(terrain), Object.create(terrain).get(0, 0), (0, terrain.get)(7, 30)];
+    }));
+    for (const bad of [[], new Uint8Array(2499), {}]) {
+      out.push(attempt(() => Game.map.getRoomTerrain(name).getRawBuffer(bad)).toString().split(':')[0]);
+    }
+  }
+  const kinds = [FIND_EXIT_TOP, FIND_EXIT_RIGHT, FIND_EXIT_BOTTOM, FIND_EXIT_LEFT, FIND_EXIT];
+  for (const type of [...kinds, ...kinds]) {
+    for (const name of names) {
+      const at = (list) => list.map((p) => `${p.roomName}:${p.x}:${p.y}`).join();
+      const all = Game.rooms[name].find(type);
+      out.push(at(all), at(Game.rooms[name].find(type, { filter: (p) => p.x % 2 })));
+      all.length = 0;
+    }
+  }
+  const look = (name) => [[0, 0], [25, 0], [7, 30]].map(([x, y]) => Game.rooms[name].lookForAt('terrain', x, y));
+  out.push(names.map(look));
+  const route = (from, to, opts) => attempt(() => Game.map.findRoute(from, to, opts));
+  for (const from of names) {
+    for (const to of [...names, 'E9N0']) {
+      out.push(route(from, to), route(from, to, { routeCallback: (room) => room === 'E0N0' ? Infinity : 2 }));
+      out.push(route(from, to, { routeCallback() { throw new Error('from the callback'); } }));
+      out.push(route(from, to));
+    }
+  }
+  const costs = new PathFinder.CostMatrix();
+  [0, 1, 2.9, 254.9, 255, 255.5, 300, -1, -0.5, '7', 'x', null, undefined, true, NaN, Infinity, -Infinity, 4294967297]
+    .forEach((cost, i) => costs.set(i, 3, cost));
+  out.push(Array.from(costs._bits));
+  return { out };
+}";
+
+#[test]
+fn rooms_routes_and_costs_answer_as_the_official_ones() {
+    use simd_json::prelude::*;
+
+    let (ours, official) = v8_and_oracle_reports(&four_random_rooms(), "1", ROOMS_PROBE);
+    let (ours, official) = (ours["out"].as_array().unwrap(), official["out"].as_array().unwrap());
+    assert_eq!(ours.len(), official.len());
+    for (i, (a, b)) in ours.iter().zip(official).enumerate() {
+        assert_eq!(a, b, "{i}");
+    }
+}
+
+#[test]
+fn a_bot_that_overwrites_constants_keeps_its_exits() {
+    let world = overtick_engine::load_screeps_world_json(&four_random_rooms()).unwrap();
+    let source = r"
+    const left = FIND_EXIT_LEFT;
+    const at = (x, y) => new RoomPosition(25, 25, 'E0S0').getDirectionTo(x, y);
+    module.exports.loop = () => {
+      const { map, rooms } = Game;
+      console.log(JSON.stringify([
+        map.describeExits('E0S0'), map.findRoute('E0S0', 'W0N0'), rooms.E0S0.find(left).length,
+        at(25, 9), at(9, 9), rooms.E0S0.lookForAt('terrain', 0, 0),
+      ]));
+      for (const name of Object.keys(globalThis)) {
+        if (/^(TOP|BOTTOM|LEFT|RIGHT|TERRAIN_MASK|FIND_EXIT)/.test(name)) globalThis[name] = undefined;
+      }
+    };";
+    let mut bot = V8BotInstance::from_main_js(source, V8SandboxConfig::default()).unwrap();
+    let [before, after] = [(); 2].map(|()| {
+        let res = bot.run_tick(&world.world, world.user_ids["1"]).unwrap();
+        assert_eq!(res.outcome, V8TickOutcome::Ok);
+        res.output.logs
+    });
+    assert!(before[0].starts_with(r#"[{"#), "{before:?}");
+    assert_eq!(before, after);
+}
+
+/// The official `findRoute` breaks when a `routeCallback` looks for a route of its own.
+#[test]
+fn a_route_callback_may_look_for_a_route() {
+    let world = overtick_engine::load_screeps_world_json(&four_random_rooms()).unwrap();
+    let source = r"module.exports.loop = () => {
+      const plain = JSON.stringify(Game.map.findRoute('W0N0', 'E0S0'));
+      const inner = [];
+      const routeCallback = () => { inner.push(JSON.stringify(Game.map.findRoute('W0N0', 'E0S0'))); return 1; };
+      for (let i = 0; i < 2; i++) {
+        const outer = JSON.stringify(Game.map.findRoute('W0N0', 'E0S0', { routeCallback }));
+        console.log(outer === plain && inner.length > 1 && inner.every((r) => r === plain), plain);
+      }
+    };";
+    let mut bot = V8BotInstance::from_main_js(source, V8SandboxConfig::default()).unwrap();
+    let res = bot.run_tick(&world.world, world.user_ids["1"]).unwrap();
+    assert!(res.output.logs.iter().all(|l| l.starts_with("true [{")), "{:?}", res.output.logs);
+    assert_eq!(res.output.logs.len(), 2);
 }
 
 /// Packs one `Game` three times with a bridge that reads by id and one that may not, whose

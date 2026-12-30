@@ -92,6 +92,8 @@ async function runGameApi(req) {
     silentConsole,
     undefined,
   );
+  // For the warnings of deprecated methods.
+  globals.console = silentConsole;
   // Expose all official globals (`Game`, constants, prototypes, `_`) to the probe function.
   const keys = Object.keys(globals);
   const vals = keys.map((k) => globals[k]);

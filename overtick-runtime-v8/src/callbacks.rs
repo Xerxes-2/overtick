@@ -477,16 +477,17 @@ fn cb_get_room_terrain(
     mut rv: v8::ReturnValue<'_>,
 ) {
     let room_str = args.get(0).to_rust_string_lossy(scope);
-    let encoded = room_str.parse::<RoomName>().ok().and_then(|rname| {
+    let out = v8::Local::<v8::Uint8Array>::try_from(args.get(1)).ok();
+    let out = out.and_then(|out| out.get_backing_store());
+    let filled = room_str.parse::<RoomName>().ok().and_then(|rname| {
         let slot = scope.get_slot_mut::<V8HostSlot>()?;
-        let active = slot.active.as_ref()?;
-        let terrain = active.terrains.get(&rname)?;
-        Some(terrain.to_screeps_str())
+        let terrain = slot.active.as_ref()?.terrains.get(&rname)?;
+        for (i, tile) in out?.iter().enumerate() {
+            tile.set(terrain.raw_bits(Pos::from_index(i as u16)?));
+        }
+        Some(())
     });
-    match encoded.and_then(|s| v8::String::new(scope, &s)) {
-        Some(val) => rv.set(val.into()),
-        None => rv.set_null(),
-    }
+    rv.set_bool(filled.is_some());
 }
 
 fn cb_describe_exits(
@@ -495,7 +496,7 @@ fn cb_describe_exits(
     mut rv: v8::ReturnValue<'_>,
 ) {
     let room_str = args.get(0).to_rust_string_lossy(scope);
-    let exits_json = room_str.parse::<RoomName>().ok().and_then(|rname| {
+    let exits = room_str.parse::<RoomName>().ok().and_then(|rname| {
         let slot = scope.get_slot_mut::<V8HostSlot>()?;
         let active = slot.active.as_ref()?;
         if active
@@ -506,40 +507,32 @@ fn cb_describe_exits(
         {
             return None;
         }
-        let terrain = active.terrains.get(&rname)?;
-        let exits = compute_room_exits(rname, terrain);
-        simd_json::to_string(&exits).ok()
+        Some(open_exits(rname, active.terrains.get(&rname)?))
     });
-    match exits_json.and_then(|s| v8::String::new(scope, &s)) {
-        Some(val) => rv.set(val.into()),
+    match exits {
+        Some(open) => rv.set_int32(open),
         None => rv.set_null(),
     }
 }
 
-/// Like driver mapgrid.js, only the room's own edge decides: the neighbour may be closed or absent.
-fn compute_room_exits(room: RoomName, terrain: &Terrain) -> BTreeMap<&'static str, String> {
-    let mut out = BTreeMap::new();
+/// A bit each for top, right, bottom and left. Like driver mapgrid.js, only the room's own edge
+/// decides: the neighbour may be closed or absent.
+fn open_exits(room: RoomName, terrain: &Terrain) -> i32 {
+    const LAST: u8 = ROOM_SIZE - 1;
     // Driver mapgrid.js counts only plain edge tiles as exits; swamp ones do not link rooms.
-    let has_open_edge = |fixed: u8, horizontal: bool| {
-        (0..ROOM_SIZE).any(|i| {
-            let pos = if horizontal { Pos::new(i, fixed) } else { Pos::new(fixed, i) };
-            pos.is_some_and(|p| terrain.get(p) == TileTerrain::Plain)
-        })
+    let is_open = |tile: fn(u8) -> Option<Pos>| {
+        (0..ROOM_SIZE).filter_map(tile).any(|pos| terrain.get(pos) == TileTerrain::Plain)
     };
-    let candidates = [
-        ("1", room.offset(0, -1), 0, true),
-        ("3", room.offset(1, 0), ROOM_SIZE - 1, false),
-        ("5", room.offset(0, 1), ROOM_SIZE - 1, true),
-        ("7", room.offset(-1, 0), 0, false),
+    let sides: [(_, fn(u8) -> _); 4] = [
+        (room.offset(0, -1), |i| Pos::new(i, 0)),
+        (room.offset(1, 0), |i| Pos::new(LAST, i)),
+        (room.offset(0, 1), |i| Pos::new(i, LAST)),
+        (room.offset(-1, 0), |i| Pos::new(0, i)),
     ];
-    for (dir_key, neighbor_opt, fixed, horiz) in candidates {
-        if let Some(neighbor) = neighbor_opt
-            && has_open_edge(fixed, horiz)
-        {
-            out.insert(dir_key, neighbor.to_string());
-        }
-    }
-    out
+    let open = |(side, (neighbor, tile)): (usize, (Option<RoomName>, _))| {
+        i32::from(neighbor.is_some() && is_open(tile)) << side
+    };
+    sides.into_iter().enumerate().map(open).sum()
 }
 
 fn cb_get_segments(
