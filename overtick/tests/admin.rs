@@ -237,13 +237,13 @@ fn the_world_is_managed_while_the_server_runs() {
 }
 
 #[test]
-fn perf_shows_what_the_ticks_and_bots_cost() {
+fn status_shows_what_the_ticks_and_bots_cost() {
     let prepare = |state: &ServerState| {
         let code = "module.exports.loop = () => { let s = 0; for (let i = 0; i < 1e6; i++) s += Math.sqrt(i); Memory.a = s + 'x'.repeat(2048); }";
         let code = [("main".to_owned(), JsModule::Text(code.into()))];
         state.upload_user_js_bundle(FRIEND, &BTreeMap::from(code)).expect("code");
     };
-    let server = serve_with("admin-perf", prepare, &[]);
+    let server = serve_with("admin-status", prepare, &[]);
     let _tool = server.connect(
         "GET /socket/websocket HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
@@ -253,23 +253,23 @@ fn perf_shows_what_the_ticks_and_bots_cost() {
         assert!(since.elapsed() < Duration::from_secs(30), "the world stands still");
         thread::sleep(Duration::from_millis(20));
     }
-    let perf = server.ok(&["perf"]);
+    let status = server.ok(&["status"]);
     let row = |name: &str| -> Vec<String> {
-        let line = perf.lines().find(|l| l.trim_start().starts_with(name)).expect(&perf);
+        let line = status.lines().find(|l| l.trim_start().starts_with(name)).expect(&status);
         line.trim_start()[name.len()..].split_whitespace().map(str::to_owned).collect()
     };
     let number = |text: &str| text.parse::<f64>().expect(text);
     assert_eq!(row("last"), ["100", "ticks", "avg", "ms", "max", "ms"]);
-    assert!(number(&row("from tick to tick")[0]) >= 15.0, "{perf}");
+    assert!(number(&row("from tick to tick")[0]) >= 15.0, "{status}");
     for name in ["work in a tick", "bots"] {
-        assert!(number(&row(name)[0]) > 0.0 && number(&row(name)[1]) > 0.0, "{perf}");
+        assert!(number(&row(name)[0]) > 0.0 && number(&row(name)[1]) > 0.0, "{status}");
     }
-    assert!(number(&row("fastest possible:")[0]) > 0.0, "{perf}");
-    assert!(perf.contains("1 of tools") && !perf.contains("none yet"), "{perf}");
+    assert!(number(&row("fastest possible:")[0]) > 0.0, "{status}");
+    assert!(status.contains("1 of tools") && !status.contains("none yet"), "{status}");
     let friend = row("friend");
-    assert!(number(&friend[0]) > 0.0 && number(&friend[5]) >= 2.0, "{perf}");
+    assert!(number(&friend[0]) > 0.0 && number(&friend[5]) >= 2.0, "{status}");
     if cfg!(target_os = "linux") {
-        assert!(!perf.contains('?') && number(&friend[6]) > 1.0, "{perf}");
+        assert!(!status.contains('?') && number(&friend[6]) > 1.0, "{status}");
     }
 }
 

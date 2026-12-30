@@ -35,10 +35,8 @@ pub(crate) struct AdminArgs {
 
 #[derive(Subcommand, Serialize, Deserialize)]
 enum AdminCommand {
-    /// Show the tick, its speed, and whether saving works
+    /// Show whether all is well, what the last ticks and each bot cost, and what the machine has left
     Status,
-    /// Show what the last ticks and each bot cost, and what the machine has left
-    Perf,
     /// List the players, their rooms and how their tokens start
     Players,
     /// Print a new token for a player
@@ -177,8 +175,7 @@ fn execute(command: AdminCommand, state: &ServerState, dir: &Path) -> Reply {
     };
     let refused = |e: ServerError| e.to_string();
     Ok(match command {
-        AdminCommand::Status => status(state),
-        AdminCommand::Perf => format!("{}\n\n{}", status(state), perf(&state.performance())),
+        AdminCommand::Status => format!("{}\n\n{}", health(state), costs(&state.performance())),
         AdminCommand::Players => players(&state.players()),
         AdminCommand::Token { name } => {
             state.issue_noted_token(user(&name)?, "From the server's owner").map_err(refused)?
@@ -242,7 +239,7 @@ fn registration(state: &ServerState) -> &'static str {
     if state.is_registration_open() { "registration is open" } else { "registration is closed" }
 }
 
-fn status(state: &ServerState) -> String {
+fn health(state: &ServerState) -> String {
     let world = if state.is_paused() {
         "paused".to_owned()
     } else if let Some(left) = state.time_to_start() {
@@ -262,7 +259,7 @@ fn mib(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "?".to_owned(), |b| format!("{:.1}", b as f64 / f64::from(1 << 20)))
 }
 
-fn perf(p: &Performance) -> String {
+fn costs(p: &Performance) -> String {
     let ms = |time: Duration| format!("{:.1}", time.as_secs_f64() * 1000.0);
     let mut out =
         format!("{:<20}{:>10}{:>10}\n", format!("last {} ticks", p.ticks), "avg ms", "max ms");
