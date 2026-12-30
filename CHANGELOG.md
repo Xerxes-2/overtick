@@ -2,6 +2,14 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- A JavaScript bot costs the server about a quarter less time per tick in our test world.
+- One very expensive deal on the market, such as a unit for 5 million credits, no longer stops all
+  JavaScript bots.
+
 ## 0.2.18 — 2026-12-30
 
 **Servers**

@@ -2642,6 +2642,7 @@ dependencies = [
  "overtick-sdk",
  "overtick-types",
  "overtick-wire",
+ "postcard",
  "rustix 1.1.7",
  "seccompiler",
  "serde",

@@ -113,7 +113,7 @@ impl BotProcess {
         if is_new {
             self.terrains = Arc::clone(&input.terrains);
         }
-        let reply = self.ask(&encode_input(input, is_new), until)?;
+        let reply = self.ask(&encode_input(input, is_new)?, until)?;
         let (report, batch) = decode_report(&reply).map_err(malformed)?;
         checked(report, batch, &input.snapshot, &self.config, until)
     }
@@ -277,9 +277,13 @@ fn decode_start(bytes: &[u8]) -> Result<(BTreeMap<String, JsModule>, V8SandboxCo
     Ok((modules, config))
 }
 
-fn encode_input(input: &TickInput, with_terrains: bool) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(input.snapshot_json.len() + input.raw_memory.len() + 4096);
+fn encode_input(input: &TickInput, with_terrains: bool) -> Result<Vec<u8>, V8Error> {
+    // For the checks of the host, which would take much longer to read the JSON.
+    let snapshot = postcard::to_allocvec(&input.snapshot).map_err(unreadable)?;
+    let len = snapshot.len() + input.snapshot_json.len() + input.raw_memory.len() + 4096;
+    let mut buf = Vec::with_capacity(len);
     let mut w = Writer::new(&mut buf);
+    w.bytes(&snapshot);
     w.str(&input.snapshot_json);
     write_strings(&mut w, &input.console);
     w.bytes(&input.raw_memory);
@@ -302,7 +306,11 @@ fn encode_input(input: &TickInput, with_terrains: bool) -> Vec<u8> {
             w.raw(terrain.as_bytes());
         }
     });
-    buf
+    Ok(buf)
+}
+
+fn unreadable(error: postcard::Error) -> V8Error {
+    V8Error::Process(format!("The snapshot does not reach the process of the bot: {error}"))
 }
 
 fn decode_input(
@@ -310,12 +318,11 @@ fn decode_input(
     terrains: &mut Arc<BTreeMap<RoomName, Terrain>>,
 ) -> Result<TickInput, V8Error> {
     let mut r = Reader::new(bytes);
-    let snapshot_json = r.string().map_err(malformed)?;
-    let snapshot = simd_json::from_slice(&mut snapshot_json.clone().into_bytes())?;
+    let snapshot = postcard::from_bytes(r.bytes().map_err(malformed)?).map_err(unreadable)?;
     let read_rest = || {
         Ok(TickInput {
             snapshot,
-            snapshot_json,
+            snapshot_json: r.string()?,
             console: r.vec(Reader::string)?,
             raw_memory: r.bytes()?.to_vec(),
             inter_shard_memory: r.opt(Reader::string)?,
@@ -535,8 +542,8 @@ fn lock(_config: &V8SandboxConfig, _connection: &File) -> Result<(), V8Error> {
 mod tests {
     use overtick_engine::{RoomState, World, WorldSnapshot};
     use overtick_types::{
-        BodyPartType, Creep, CreepAction, Direction, FlagAction, GlobalIntent, Intent, ObjId, Pos,
-        UserId,
+        BodyPartType, Creep, CreepAction, Direction, FlagAction, GlobalIntent, Intent,
+        MarketHistoryEntry, ObjId, Pos, ResourceType, UserId,
     };
 
     use super::*;
@@ -556,6 +563,35 @@ mod tests {
         }
         world.insert_room(room);
         WorldSnapshot::for_user(&world, USER).to_tick_snapshot()
+    }
+
+    #[test]
+    fn the_process_gets_the_same_snapshot() {
+        let mut snapshot = snapshot();
+        snapshot.market_history.push(MarketHistoryEntry {
+            resource_type: ResourceType::Energy,
+            date: "2026-12-30".into(),
+            transactions: 1,
+            volume: 1,
+            avg_price_milli: 5_000_000_000,
+            stddev_price_milli: 0,
+            sum_price_milli: 5_000_000_000,
+            // More than `simd_json` can read.
+            sum_price_milli_sq: 25_000_000_000_000_000_000,
+        });
+        let input = TickInput {
+            snapshot_json: simd_json::to_string(&snapshot).unwrap(),
+            snapshot,
+            console: Vec::new(),
+            raw_memory: Vec::new(),
+            inter_shard_memory: None,
+            segments: BTreeMap::new(),
+            foreign_segment: None,
+            terrains: Arc::default(),
+            cpu_bucket: 1.0,
+        };
+        let sent = encode_input(&input, true).unwrap();
+        assert_eq!(decode_input(&sent, &mut Arc::default()).unwrap().snapshot, input.snapshot);
     }
 
     fn report() -> TickReport {
