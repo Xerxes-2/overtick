@@ -126,36 +126,50 @@
             mainProgram = "overtick-blackbox";
           };
         };
-      # The `v8` build script would download this, which the Nix sandbox forbids.
-      v8Archive =
+      # What the `v8` build script would download, which the Nix sandbox forbids. On Linux it is our
+      # build of a newer V8 patch release, see its `OVERTICK.md`.
+      v8Env =
         pkgs:
         let
           target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
           lock = pkgs.lib.importTOML ./Cargo.lock;
           version = (pkgs.lib.findFirst (p: p.name == "v8") null lock.package).version;
-          # As in `overtick-runtime-v8/Cargo.toml`.
-          suffix = if target == "aarch64-unknown-linux-gnu" then "" else "_ptrcomp";
-          file = "librusty_v8${suffix}_release_${target}.a.gz";
+          release =
+            if pkgs.stdenv.hostPlatform.isLinux then
+              "Xerxes-2/rusty_v8/releases/download/v${version}-overtick.2"
+            else
+              "denoland/rusty_v8/releases/download/v${version}";
+          fetch =
+            file: hash:
+            pkgs.fetchurl {
+              # With the release in its name, a stale hash fails instead of reusing the old file.
+              name = "${baseNameOf release}-${file}";
+              url = "https://github.com/${release}/${file}";
+              inherit hash;
+            };
+          archive = fetch "librusty_v8_ptrcomp_release_${target}.a.gz";
+          # The crate has none for arm64 Linux.
+          binding = fetch "src_binding_ptrcomp_release_${target}.rs" "sha256-rL0rjttk2Q6TNHRhwB3c7LJDyiuguBznct7klKceEdE=";
         in
-        pkgs.fetchurl {
-          # With the version in its name, a stale hash fails instead of reusing the old file.
-          name = "v8-${version}-${file}";
-          url = "https://github.com/denoland/rusty_v8/releases/download/v${version}/${file}";
-          hash =
-            {
-              x86_64-unknown-linux-gnu = "sha256-njN4erpj35q+LiWrh5sRCGGrtY39BjIosqvopiGJc3U=";
-              aarch64-unknown-linux-gnu = "sha256-y6CEKDhcvNf2Lg69R2RqZWVjctbnYjVvchLLDV36++c=";
-              x86_64-apple-darwin = "sha256-J+6JO12ilvlbEVJlYhBaGDYkdqn2/yMweH5ldoEsEVk=";
-              aarch64-apple-darwin = "sha256-tBUY3/ls1YpMHkukZxqOBcvfjiNUUY05sLLu8bJzTqs=";
-            }
-            .${target};
-        };
+        {
+          x86_64-unknown-linux-gnu = {
+            RUSTY_V8_ARCHIVE = archive "sha256-6WqgMOMIvkmToxNr2OzM4qtQSQV+4BBrIS9mgAI5VOM=";
+            RUSTY_V8_SRC_BINDING_PATH = binding;
+          };
+          aarch64-unknown-linux-gnu = {
+            RUSTY_V8_ARCHIVE = archive "sha256-1aaNLfj1rk+nSN8BkmFny/KZm5oaLCE9036Eq7LruRI=";
+            RUSTY_V8_SRC_BINDING_PATH = binding;
+          };
+          x86_64-apple-darwin.RUSTY_V8_ARCHIVE = archive "sha256-J+6JO12ilvlbEVJlYhBaGDYkdqn2/yMweH5ldoEsEVk=";
+          aarch64-apple-darwin.RUSTY_V8_ARCHIVE = archive "sha256-tBUY3/ls1YpMHkukZxqOBcvfjiNUUY05sLLu8bJzTqs=";
+        }
+        .${target};
       mkServer =
         pkgs:
         mkCrate pkgs {
           pname = "overtick";
-          cargoExtraArgs = "--locked -p overtick";
-          env.RUSTY_V8_ARCHIVE = v8Archive pkgs;
+          cargoExtraArgs = "--locked -p overtick --features pointer-compression";
+          env = v8Env pkgs;
           meta = with pkgs.lib; {
             description = "Screeps private server and simulator";
             license = licenses.mit;

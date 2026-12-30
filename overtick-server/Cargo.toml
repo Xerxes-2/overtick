@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+pointer-compression = ["overtick-runtime-v8/pointer-compression"]
+
 [dependencies]
 argon2.workspace = true
 axum.workspace = true

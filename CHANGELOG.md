@@ -2,6 +2,15 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- On Linux, the Nix package runs JavaScript bots on V8 15.8.62.113, 90 patch
+  releases newer than that of the `v8` crate, security fixes among them. With Cargo, set
+  [a variable](docs/SERVER.md#2-start-it) to get it. On arm64 it also brings the compressed
+  pointers of 0.2.25: less CPU, and no heap over 4 GB.
+
 ## 0.2.27 — 2026-12-31
 
 **Servers**

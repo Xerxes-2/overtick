@@ -25,6 +25,17 @@ cargo run --release -p overtick -- serve --sector --director \
 `nix run github:Xerxes-2/overtick#overtick --`, here and below. The first run
 compiles the server.
 
+On Linux with glibc, Nix takes a V8 with newer security fixes than the `v8` crate
+brings, from [our build of it](https://github.com/Xerxes-2/rusty_v8/tree/overtick/v158.1.0).
+If strangers upload JavaScript, take it with Cargo too: set this for every
+`cargo run`, here and below, as one without it goes back to the V8 of the crate.
+On arm64, add `--features pointer-compression` after each `--release`. Leave
+`RUSTY_V8_ARCHIVE` unset.
+
+```bash
+export RUSTY_V8_MIRROR='https://github.com/Xerxes-2/rusty_v8/releases/download/v{version}-overtick.2/{file}'
+```
+
 **On NixOS**, as a service that starts at boot:
 
 ```nix

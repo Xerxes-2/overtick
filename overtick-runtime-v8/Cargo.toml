@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# For where `rusty_v8` publishes no such build: needs our build, see `docs/SERVER.md`.
+pointer-compression = ["v8/v8_enable_pointer_compression"]
+
 [dependencies]
 base64.workspace = true
 overtick-engine.workspace = true
