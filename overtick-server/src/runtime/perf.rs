@@ -1,0 +1,273 @@
+//! What the ticks and the bots cost, for the server's owner.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs, mem,
+    sync::{Mutex, PoisonError, atomic::Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use overtick_types::{UserId, UserState};
+
+use super::ServerState;
+use crate::hub::SubscriptionHub;
+
+const KEPT_TICKS: usize = 100;
+
+pub(super) struct TickClock {
+    lap: Instant,
+    work: Vec<(&'static str, Duration)>,
+}
+
+impl TickClock {
+    pub(super) fn start() -> Self {
+        Self { lap: Instant::now(), work: Vec::new() }
+    }
+
+    /// Every tick has the same phases.
+    pub(super) fn end(&mut self, phase: &'static str) {
+        let now = Instant::now();
+        self.work.push((phase, now - mem::replace(&mut self.lap, now)));
+    }
+}
+
+pub(super) struct BotRun {
+    /// Zero if the bot was skipped, as its bucket was empty or it did not start.
+    pub cpu_ms: f64,
+    pub timed_out: bool,
+    pub process: Option<u32>,
+}
+
+pub(super) type BotRuns = BTreeMap<UserId, BotRun>;
+
+struct TickCost {
+    /// Since the tick before, unless the world was paused.
+    period: Option<Duration>,
+    work: Vec<(&'static str, Duration)>,
+    bots: BotRuns,
+}
+
+/// The newest ticks, the oldest first.
+#[derive(Default)]
+pub(super) struct PerfLog {
+    ticks: VecDeque<TickCost>,
+}
+
+impl PerfLog {
+    pub(super) fn record(&mut self, period: Option<Duration>, clock: TickClock, bots: BotRuns) {
+        if self.ticks.len() == KEPT_TICKS {
+            self.ticks.pop_front();
+        }
+        self.ticks.push_back(TickCost { period, work: clock.work, bots });
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.ticks.clear();
+    }
+
+    /// Whether the bot ran or was skipped in these ticks.
+    fn measure(&self, bot: &mut BotCost) -> bool {
+        let ticks: Vec<_> = self.ticks.iter().filter_map(|t| t.bots.get(&bot.user)).collect();
+        let cpu_ms: Vec<f64> = ticks.iter().map(|run| run.cpu_ms).filter(|&ms| ms > 0.0).collect();
+        bot.average_cpu_ms = cpu_ms.iter().sum::<f64>() / cpu_ms.len().max(1) as f64;
+        bot.longest_cpu_ms = cpu_ms.iter().copied().fold(0.0, f64::max);
+        bot.timeouts = ticks.iter().filter(|run| run.timed_out).count();
+        bot.skipped = ticks.len() - cpu_ms.len();
+        !ticks.is_empty()
+    }
+
+    fn ran_last(&self, user: UserId) -> bool {
+        self.ticks.back().is_some_and(|t| t.bots.contains_key(&user))
+    }
+
+    fn processes(&self) -> BTreeMap<UserId, u32> {
+        let runs = self.ticks.back().into_iter().flat_map(|t| &t.bots);
+        runs.filter_map(|(&user, run)| Some((user, run.process?))).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    pub average: Duration,
+    pub longest: Duration,
+}
+
+impl Timing {
+    fn of(times: impl Iterator<Item = Duration>) -> Option<Self> {
+        let (mut count, mut sum, mut longest) = (0, Duration::ZERO, Duration::ZERO);
+        for time in times {
+            count += 1;
+            sum += time;
+            longest = longest.max(time);
+        }
+        Some(Self { average: sum.checked_div(count)?, longest })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotCost {
+    pub user: UserId,
+    pub name: String,
+    /// Of the ticks that were not skipped.
+    pub average_cpu_ms: f64,
+    pub longest_cpu_ms: f64,
+    pub timeouts: usize,
+    /// Ticks that the bot missed, as its bucket was empty or it did not start.
+    pub skipped: usize,
+    pub bucket: f64,
+    /// Of the bot's `Memory`.
+    pub memory_len: usize,
+    /// Of the process of a JavaScript bot, where the system tells (Linux).
+    pub process_bytes: Option<u64>,
+    /// For how long the server does not run it, as it held up the ticks.
+    pub rests: Option<Duration>,
+}
+
+impl BotCost {
+    fn unmeasured(user: &UserState) -> Self {
+        Self {
+            user: user.id,
+            name: user.username.to_string(),
+            average_cpu_ms: 0.0,
+            longest_cpu_ms: 0.0,
+            timeouts: 0,
+            skipped: 0,
+            bucket: user.cpu_bucket(),
+            memory_len: 0,
+            process_bytes: None,
+            rests: None,
+        }
+    }
+}
+
+/// Costs are over the last `ticks`; the rest is as of now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Performance {
+    pub ticks: usize,
+    /// From the start of a tick to the start of the next.
+    pub period: Option<Timing>,
+    pub work: Option<Timing>,
+    pub phases: Vec<(&'static str, Timing)>,
+    /// The most expensive first.
+    pub bots: Vec<BotCost>,
+    pub rooms: usize,
+    pub active_rooms: usize,
+    pub game_connections: usize,
+    pub tool_connections: usize,
+    /// How long the disk took for the last save, beside the ticks.
+    pub last_save: Option<Duration>,
+    pub database_bytes: Option<u64>,
+    pub free_disk_bytes: Option<u64>,
+    /// These are from the system, where it tells (Linux). Bots in processes of their own are not in
+    /// `server_bytes`.
+    pub server_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+    /// How many threads ran or waited for a CPU in the last minute, on average.
+    pub load: Option<f64>,
+    pub cpus: usize,
+}
+
+impl ServerState {
+    #[must_use]
+    pub fn performance(&self) -> Performance {
+        let connections =
+            |hub: &Mutex<SubscriptionHub>| hub.lock().map_or(0, |hub| hub.client_count());
+        let last_save_us = self.inner.periodic_save.last_write_us.load(Ordering::Relaxed);
+        let database = self.inner.database.as_deref();
+
+        // Nothing else while the world is held: a tick would have to copy it.
+        let (mut bots, rooms, active_rooms) = self
+            .with_world(|w| {
+                let bots: Vec<_> = w.users.values().map(BotCost::unmeasured).collect();
+                (bots, w.rooms.len(), w.active_rooms.len())
+            })
+            .unwrap_or_default();
+
+        let log = self.inner.perf.lock().unwrap_or_else(PoisonError::into_inner);
+        let ticks = &log.ticks;
+        let phases = ticks.back().map_or(&[][..], |t| &t.work);
+        let phase = |(i, &(name, _)): (usize, &(&'static str, Duration))| {
+            Some((name, Timing::of(ticks.iter().map(|t| t.work[i].1))?))
+        };
+        let phases = phases.iter().enumerate().filter_map(phase).collect();
+        let period = Timing::of(ticks.iter().filter_map(|t| t.period));
+        let work = Timing::of(ticks.iter().map(|t| t.work.iter().map(|(_, time)| time).sum()));
+        bots.retain_mut(|bot| {
+            // The rest of a player whose new bot is a `.wasm` holds nothing back.
+            bot.rests = self.rest_left(bot.user).filter(|_| !log.ran_last(bot.user));
+            log.measure(bot) || bot.rests.is_some()
+        });
+        let (ticks, processes) = (ticks.len(), log.processes());
+        // The next tick waits for the log.
+        drop(log);
+        for bot in &mut bots {
+            bot.process_bytes = processes.get(&bot.user).and_then(|&id| resident_bytes(id));
+            let memories = self.inner.user_memories.read();
+            bot.memory_len = memories.map_or(0, |m| m.get(&bot.user).map_or(0, Vec::len));
+        }
+        bots.sort_by(|a, b| b.average_cpu_ms.total_cmp(&a.average_cpu_ms));
+        Performance {
+            ticks,
+            period,
+            work,
+            phases,
+            bots,
+            rooms,
+            active_rooms,
+            game_connections: connections(&self.inner.hubs.game),
+            tool_connections: connections(&self.inner.hubs.tools),
+            last_save: (last_save_us > 0).then(|| Duration::from_micros(last_save_us)),
+            database_bytes: database.and_then(|db| Some(fs::metadata(db).ok()?.len())),
+            free_disk_bytes: database.and_then(|db| fs4::available_space(db).ok()),
+            server_bytes: resident_bytes(std::process::id()),
+            available_bytes: proc_bytes("/proc/meminfo", "MemAvailable:"),
+            load: fs::read_to_string("/proc/loadavg")
+                .ok()
+                .and_then(|load| load.split_whitespace().next()?.parse().ok()),
+            cpus: thread::available_parallelism().map_or(1, usize::from),
+        }
+    }
+}
+
+fn resident_bytes(process: u32) -> Option<u64> {
+    proc_bytes(&format!("/proc/{process}/status"), "VmRSS:")
+}
+
+fn proc_bytes(file: &str, key: &str) -> Option<u64> {
+    let text = fs::read_to_string(file).ok()?;
+    let kib = text.lines().find_map(|line| line.strip_prefix(key))?;
+    Some(kib.trim().strip_suffix("kB")?.trim_end().parse::<u64>().ok()? * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn costs_are_over_the_newest_ticks() {
+        const MS: Duration = Duration::from_millis(1);
+        let mut log = PerfLog::default();
+        let mut world = overtick_engine::World::new(1);
+        world.register_user(UserId(7), "bot");
+        let mut bot = BotCost::unmeasured(&world.users[&UserId(7)]);
+        assert!(!log.measure(&mut bot));
+        let mut tick = |ms: u32, cpu_ms, timed_out| {
+            let clock = TickClock { work: vec![("bots", MS * ms)], ..TickClock::start() };
+            let run = BotRun { cpu_ms, timed_out, process: None };
+            log.record(None, clock, BotRuns::from([(UserId(7), run)]));
+        };
+        tick(1000, 1000.0, false);
+        tick(101, 101.0, true);
+        for i in 1..KEPT_TICKS {
+            tick(1, if i % 2 == 0 { 0.0 } else { 1.0 }, false);
+        }
+        assert_eq!(log.ticks.len(), KEPT_TICKS);
+        let bots = Timing::of(log.ticks.iter().map(|t| t.work[0].1));
+        assert_eq!(bots, Some(Timing { average: 2 * MS, longest: 101 * MS }));
+        assert!(log.measure(&mut bot));
+        assert_eq!((bot.longest_cpu_ms, bot.timeouts, bot.skipped), (101.0, 1, 49));
+        assert_eq!(bot.average_cpu_ms, 151.0 / 51.0);
+        assert_eq!(Timing::of(std::iter::empty()), None);
+    }
+}

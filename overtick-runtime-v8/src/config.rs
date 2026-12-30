@@ -87,4 +87,6 @@ pub struct V8TickResult {
     pub console_error: Option<String>,
     /// What its process took beyond the CPU it lost, in time that the tick waited or in CPU.
     pub unbilled: Duration,
+    /// The id of the bot's own process, if it has one that still runs.
+    pub process: Option<u32>,
 }

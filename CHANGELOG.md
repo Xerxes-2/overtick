@@ -13,6 +13,8 @@ What a bot or a server owner has to change, newest first.
 - A player you do know who has only a password can come back only with a token from
   `overtick admin token NAME`: Steam would make them a new account.
 - `--load-password` is refused beside a `STEAM_KEY`: unset one of them.
+- `overtick admin perf` shows where the time of a tick goes, what each bot takes, and what the machine
+  has left.
 
 ## 0.2.26 — 2026-12-31
 

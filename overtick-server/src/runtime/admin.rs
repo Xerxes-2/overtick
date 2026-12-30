@@ -198,6 +198,10 @@ impl ServerState {
     pub fn set_paused(&self, paused: bool) {
         self.inner.paused.store(paused, Ordering::Relaxed);
         // Else the pause would count as one long tick.
+        self.forget_last_tick();
+    }
+
+    fn forget_last_tick(&self) {
         if let Ok(mut last) = self.inner.last_tick_at.lock() {
             *last = None;
         }
@@ -211,6 +215,11 @@ impl ServerState {
     pub fn set_tick_interval(&self, interval: Duration) {
         let us = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX).max(1);
         self.inner.tick_interval_us.store(us, Ordering::Relaxed);
+        // Else the old speed would count for the new one.
+        self.forget_last_tick();
+        if let Ok(mut perf) = self.inner.perf.lock() {
+            perf.clear();
+        }
     }
 
     /// Whether the last save failed, so that stopping now would lose progress.

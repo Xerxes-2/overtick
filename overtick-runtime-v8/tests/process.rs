@@ -46,11 +46,17 @@ fn world() -> World {
     world
 }
 
-/// All of a result but its CPU time.
+/// All of a result but its CPU time and process.
 fn text_of(result: V8TickResult) -> String {
     format!(
         "{:?}",
-        V8TickResult { cpu_used: 0.0, cpu_bucket: 0.0, unbilled: Duration::ZERO, ..result }
+        V8TickResult {
+            cpu_used: 0.0,
+            cpu_bucket: 0.0,
+            unbilled: Duration::ZERO,
+            process: None,
+            ..result
+        }
     )
 }
 

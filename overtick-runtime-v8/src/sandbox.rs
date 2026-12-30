@@ -228,6 +228,14 @@ impl V8BotInstance {
         }
     }
 
+    fn process_id(&self) -> Option<u32> {
+        match &self.host {
+            #[cfg(unix)]
+            Some(Host::Process(process)) => Some(process.id()),
+            _ => None,
+        }
+    }
+
     /// Starts the bot again if its last tick ended it: V8 wants the old isolate gone by then.
     pub(crate) fn prepare(&mut self) -> Result<(), V8Error> {
         if self.host.is_none() {
@@ -285,6 +293,7 @@ impl V8BotInstance {
             console_results: report.console_results,
             console_error: report.console_error,
             unbilled: Duration::ZERO,
+            process: self.process_id(),
         }
     }
 
@@ -301,6 +310,7 @@ impl V8BotInstance {
             console_results: Vec::new(),
             console_error: None,
             unbilled: Duration::ZERO,
+            process: self.process_id(),
         }
     }
 }

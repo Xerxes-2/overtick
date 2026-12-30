@@ -2,6 +2,7 @@ mod admin;
 mod code_queue;
 mod hubs;
 mod js_rests;
+mod perf;
 mod saving;
 mod segments;
 mod shared_world;
@@ -9,6 +10,7 @@ mod tokens;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -44,6 +46,8 @@ use overtick_types::{
     },
 };
 use overtick_wire::record::KEYFRAME_EXPRESSION;
+pub use perf::{BotCost, Performance, Timing};
+use perf::{BotRun, BotRuns, PerfLog, TickClock};
 use rayon::prelude::*;
 use saving::PeriodicSave;
 use segments::{SegmentCalls, Segments};
@@ -313,6 +317,7 @@ struct BotTickBatch {
     updated_memories: BTreeMap<UserId, Vec<u8>>,
     segment_calls: BTreeMap<UserId, SegmentCalls>,
     unbilled: Vec<(UserId, Duration)>,
+    bot_runs: BotRuns,
 }
 
 const TOO_MANY_INTENTS: ServerError = ServerError::Rejected("too many actions in one tick");
@@ -564,12 +569,15 @@ struct ServerInner {
     dirty_memories: Mutex<BTreeSet<UserId>>,
     last_tick_ms: AtomicU64,
     last_tick_at: Mutex<Option<Instant>>,
+    perf: Mutex<PerfLog>,
     persisted_once: AtomicBool,
     periodic_save: PeriodicSave,
     registration_open: AtomicBool,
     paused: AtomicBool,
     next_seed: Mutex<Option<u64>>,
     tick_interval_us: AtomicU64,
+    /// The file of `store`, which a slow disk keeps locked.
+    database: Option<PathBuf>,
     store: Option<Mutex<WorldStore>>,
 }
 
@@ -686,8 +694,10 @@ impl ServerState {
                 dirty_memories: Mutex::new(BTreeSet::new()),
                 last_tick_ms: AtomicU64::new(200),
                 last_tick_at: Mutex::new(None),
+                perf: Mutex::default(),
                 persisted_once: AtomicBool::new(loaded_from_db),
                 periodic_save: PeriodicSave::default(),
+                database: store.as_ref().map(|store| store.path().to_owned()),
                 store: store.map(Mutex::new),
             }),
         })
@@ -2132,7 +2142,8 @@ impl ServerState {
     /// observed rooms, and starts the periodic save, which [`Self::flush_snapshot`] waits for.
     /// Returns the new `world.time`.
     pub fn step_once(&self) -> u32 {
-        self.record_tick_interval();
+        let period = self.record_tick_interval();
+        let mut clock = TickClock::start();
         let edit_errors = self.apply_pending_memory_edits();
         if let Ok(mut segments) = self.inner.segments.write() {
             segments.forget_http_writes();
@@ -2150,13 +2161,16 @@ impl ServerState {
         if let Ok(mut ui_g) = self.inner.pending_ui_globals.lock() {
             batch.global_intents.append(&mut ui_g);
         }
+        clock.end("bots");
         let Some((new_time, stepped_rooms)) = self.advance_world_tick(&mut batch) else {
             return 0;
         };
+        clock.end("world");
         let finished =
             self.with_world(|world| self.inner.room_history.record(world, &stepped_rooms));
         // Waits while the last chunks are still being packed, so without a copy of the world.
         self.inner.room_history.pack(finished.unwrap_or_default());
+        clock.end("replays");
 
         if let Ok(mut vis) = self.inner.room_visuals.write() {
             *vis = batch.visuals;
@@ -2168,8 +2182,13 @@ impl ServerState {
         self.inner.hubs.publish_cpu(batch.cpu_by_user);
         self.publish_state(&self.inner.hubs.tools);
         self.catch_up_the_game();
+        clock.end("sending");
 
         self.save_on_tick(new_time);
+        clock.end("saving");
+        if let Ok(mut perf) = self.inner.perf.lock() {
+            perf.record(period, clock, batch.bot_runs);
+        }
         new_time
     }
 
@@ -2209,18 +2228,15 @@ impl ServerState {
             || self.inner.segments.read().is_ok_and(|s| s.has_unsaved())
     }
 
-    fn record_tick_interval(&self) {
-        let now_inst = Instant::now();
-        let Ok(mut prev) = self.inner.last_tick_at.lock() else {
-            return;
-        };
-        if let Some(p) = *prev {
-            let elapsed = now_inst.saturating_duration_since(p).as_millis() as u64;
-            if elapsed > 0 {
-                self.inner.last_tick_ms.store(elapsed, Ordering::Relaxed);
-            }
+    fn record_tick_interval(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let last = self.inner.last_tick_at.lock().ok()?.replace(now)?;
+        let period = now.saturating_duration_since(last);
+        let ms = period.as_millis() as u64;
+        if ms > 0 {
+            self.inner.last_tick_ms.store(ms, Ordering::Relaxed);
         }
-        *prev = Some(now_inst);
+        Some(period)
     }
 
     /// A save copies under this lock too, so it holds all of a tick or nothing.
@@ -2296,9 +2312,12 @@ impl ServerState {
         batch
     }
 
+    fn rest_left(&self, user: UserId) -> Option<Duration> {
+        self.inner.js_rests.lock().ok()?.left(user, Instant::now())
+    }
+
     fn is_resting(&self, user: UserId, batch: &mut BotTickBatch) -> bool {
-        let rests = self.inner.js_rests.lock();
-        let Some(left) = rests.map_or_default(|rests| rests.left(user, Instant::now())) else {
+        let Some(left) = self.rest_left(user) else {
             return false;
         };
         let error = format!("The script held up the server and rests for {} s", left.as_secs() + 1);
@@ -3219,6 +3238,7 @@ struct BotRunOutcome {
     cpu_limit_hit: bool,
     /// Of a JavaScript bot that ran.
     unbilled: Option<Duration>,
+    process: Option<u32>,
 }
 
 fn merge_visuals(dest: &mut BTreeMap<String, String>, incoming: BTreeMap<String, String>) {
@@ -3506,6 +3526,8 @@ fn record_metered_outcome(
     mem_len: usize,
     outcome: BotRunOutcome,
 ) {
+    let BotRunOutcome { cpu_used: cpu_ms, cpu_limit_hit: timed_out, process, .. } = outcome;
+    batch.bot_runs.insert(user, BotRun { cpu_ms, timed_out, process });
     let cpu = (!outcome.cpu_limit_hit).then_some(outcome.cpu_used);
     batch.cpu_by_user.insert(user, (cpu, mem_len));
     if let Some(bucket) = outcome.cpu_bucket {
@@ -3540,6 +3562,7 @@ fn v8_result_to_outcome(result: Result<V8TickResult, V8Error>) -> BotRunOutcome 
                 cpu_bucket: Some(res.cpu_bucket),
                 cpu_limit_hit,
                 unbilled: Some(res.unbilled),
+                process: res.process,
             }
         }
         Err(e) => BotRunOutcome { errors: vec![e.to_string()], ..BotRunOutcome::default() },

@@ -3,7 +3,7 @@ use std::{
     fmt::Display,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -30,6 +30,8 @@ pub(super) struct PeriodicSave {
     overdue: Mutex<Option<Instant>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     pub(super) is_failing: AtomicBool,
+    /// Zero before the first.
+    pub(super) last_write_us: AtomicU64,
 }
 
 struct PendingSave {
@@ -142,8 +144,13 @@ impl ServerState {
     fn write_pending(&self, db: &mut WorldStore) {
         let pending = self.inner.periodic_save.pending.lock().map_or(None, |mut p| p.take());
         if let Some(pending) = pending {
-            let time = pending.time;
-            self.report_save(time, self.write_save(db, pending, None));
+            let (time, start) = (pending.time, Instant::now());
+            let saved = self.write_save(db, pending, None);
+            if saved.is_ok() {
+                let took = start.elapsed().as_micros() as u64;
+                self.inner.periodic_save.last_write_us.store(took, Ordering::Relaxed);
+            }
+            self.report_save(time, saved);
         }
     }
 

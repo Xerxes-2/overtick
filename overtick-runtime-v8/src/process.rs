@@ -99,6 +99,10 @@ impl BotProcess {
         }
     }
 
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     pub(crate) fn run(&mut self, input: &TickInput) -> Result<TickReport, V8Error> {
         let limit = Duration::from_millis(self.config.timeout_ms) * 2 + TICK_GRACE;
         let start = Instant::now();

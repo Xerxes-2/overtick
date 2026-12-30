@@ -13,7 +13,9 @@ use compio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{UnixListener, UnixStream},
 };
-use overtick_server::{PlayerSummary, ServerError, ServerState, auth::generate_token};
+use overtick_server::{
+    BotCost, Performance, PlayerSummary, ServerError, ServerState, Timing, auth::generate_token,
+};
 use overtick_types::UserId;
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +37,8 @@ pub(crate) struct AdminArgs {
 enum AdminCommand {
     /// Show the tick, its speed, and whether saving works
     Status,
+    /// Show what the last ticks and each bot cost, and what the machine has left
+    Perf,
     /// List the players, their rooms and how their tokens start
     Players,
     /// Print a new token for a player
@@ -174,6 +178,7 @@ fn execute(command: AdminCommand, state: &ServerState, dir: &Path) -> Reply {
     let refused = |e: ServerError| e.to_string();
     Ok(match command {
         AdminCommand::Status => status(state),
+        AdminCommand::Perf => format!("{}\n\n{}", status(state), perf(&state.performance())),
         AdminCommand::Players => players(&state.players()),
         AdminCommand::Token { name } => {
             state.issue_noted_token(user(&name)?, "From the server's owner").map_err(refused)?
@@ -244,7 +249,7 @@ fn status(state: &ServerState) -> String {
         format!("starts in {} s", left.as_secs())
     } else {
         format!(
-            "running, one tick every {} ms (last took {} ms)",
+            "running, one tick every {} ms (the last came after {} ms)",
             state.tick_interval().as_millis(),
             state.last_tick_duration_ms()
         )
@@ -253,14 +258,85 @@ fn status(state: &ServerState) -> String {
     format!("tick {}: {world}\n{}\n{saving}", state.time(), registration(state))
 }
 
+fn mib(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "?".to_owned(), |b| format!("{:.1}", b as f64 / f64::from(1 << 20)))
+}
+
+fn perf(p: &Performance) -> String {
+    let ms = |time: Duration| format!("{:.1}", time.as_secs_f64() * 1000.0);
+    let mut out =
+        format!("{:<20}{:>10}{:>10}\n", format!("last {} ticks", p.ticks), "avg ms", "max ms");
+    let mut row = |name: &str, timing: Option<Timing>| {
+        let [average, longest] =
+            timing.map_or(["-".to_owned(), "-".to_owned()], |t| [ms(t.average), ms(t.longest)]);
+        let _ = writeln!(out, "{name:<20}{average:>10}{longest:>10}");
+    };
+    row("from tick to tick", p.period);
+    row("work in a tick", p.work);
+    for (name, timing) in &p.phases {
+        row(&format!("  {name}"), Some(*timing));
+    }
+    let fastest =
+        p.work.map_or_else(|| "?".to_owned(), |w| format!("{:.1}", 1.0 / w.average.as_secs_f64()));
+    let load = p.load.map_or_else(|| "?".to_owned(), |load| format!("{load:.2}"));
+    let save = p.last_save.map_or_else(|| "none yet".to_owned(), |t| format!("{} ms", ms(t)));
+    let _ = write!(
+        out,
+        "\nfastest possible: {fastest} ticks per second\n\
+         rooms: {} active of {}\nconnections: {} of the game, {} of tools\n\
+         load: {load} on {} CPUs\nmemory: server {} MiB, available {} MiB\n\
+         database: {} MiB, disk has {} MiB free, last save took {save}\n\n{}",
+        p.active_rooms,
+        p.rooms,
+        p.game_connections,
+        p.tool_connections,
+        p.cpus,
+        mib(p.server_bytes),
+        mib(p.available_bytes),
+        mib(p.database_bytes),
+        mib(p.free_disk_bytes),
+        bot_costs(&p.bots),
+    );
+    out
+}
+
+fn bot_costs(bots: &[BotCost]) -> String {
+    let mut out = format!(
+        "{:<20}{:>10}{:>10}{:>10}{:>9}{:>8}{:>12}{:>13}",
+        "bot", "CPU avg", "CPU max", "timeouts", "skipped", "bucket", "Memory KiB", "process MiB"
+    );
+    for b in bots {
+        let _ = write!(
+            out,
+            "\n{:<20}{:>10.1}{:>10.1}{:>10}{:>9}{:>8.0}{:>12.1}{:>13}",
+            shown_name(&b.name),
+            b.average_cpu_ms,
+            b.longest_cpu_ms,
+            b.timeouts,
+            b.skipped,
+            b.bucket,
+            b.memory_len as f64 / 1024.0,
+            b.process_bytes.map_or_else(|| "-".to_owned(), |bytes| mib(Some(bytes))),
+        );
+        if let Some(left) = b.rests {
+            let _ = write!(out, "  held up the server, rests for {} s", left.as_secs() + 1);
+        }
+    }
+    out
+}
+
+fn shown_name(name: &str) -> &str {
+    if name.is_empty() { "(no name yet)" } else { name }
+}
+
 fn players(players: &[PlayerSummary]) -> String {
     let mut out = String::new();
     for p in players {
-        let name = if p.name.is_empty() { "(no name yet)" } else { &p.name };
         let rooms: Vec<String> = p.rooms.iter().map(ToString::to_string).collect();
         let _ = writeln!(
             out,
-            "{name}: GCL {}, code {}, rooms [{}], tokens [{}]",
+            "{}: GCL {}, code {}, rooms [{}], tokens [{}]",
+            shown_name(&p.name),
             p.gcl,
             p.bot.unwrap_or("none"),
             rooms.join(" "),

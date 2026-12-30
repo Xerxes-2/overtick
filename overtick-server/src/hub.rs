@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     pin::Pin,
     sync::{
         Arc,
@@ -109,6 +109,7 @@ struct TerminalGridSub {
 #[derive(Debug, Default)]
 pub struct SubscriptionHub {
     next_id: u64,
+    clients: BTreeSet<u64>,
     room_subs: BTreeMap<RoomName, Vec<RoomSub>>,
     map2_subs: BTreeMap<RoomName, Vec<(u64, String, ClientTx)>>,
     terminal_grid_subs: Vec<TerminalGridSub>,
@@ -132,7 +133,12 @@ impl SubscriptionHub {
 
     pub fn alloc_client_id(&mut self) -> u64 {
         self.next_id += 1;
+        self.clients.insert(self.next_id);
         self.next_id
+    }
+
+    pub(crate) fn client_count(&self) -> usize {
+        self.clients.len()
     }
 
     /// Subscribes `client_id` to `room`. Returns `false` if the subscription is over the
@@ -360,6 +366,7 @@ impl SubscriptionHub {
 
     /// Removes a disconnected client from all channels.
     pub fn remove_client(&mut self, client_id: u64) {
+        self.clients.remove(&client_id);
         self.sent.forget_client(client_id);
         self.room_subs.retain(|&room, list| {
             list.retain(|s| s.client_id != client_id);

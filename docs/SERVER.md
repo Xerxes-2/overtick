@@ -149,6 +149,7 @@ sudo overtick admin --db /var/lib/overtick/world.redb status
 | Command | Effect |
 | :--- | :--- |
 | `status` | The tick, its speed, and whether saving works |
+| `perf` | What the last ticks and each bot cost; see below |
 | `players` | Each player's rooms, code, and how their tokens start |
 | `token NAME` | Prints a new token |
 | `revoke NAME` | Ends all of a player's tokens and their password |
@@ -162,6 +163,16 @@ sudo overtick admin --db /var/lib/overtick/world.redb status
 
 A pause, a speed and the registration setting last until the server restarts;
 the flags of `serve` decide what it starts with.
+
+**Is it fast enough?** In `perf`, the time from tick to tick stays near the wanted
+one while the work in a tick is shorter than that; `fastest possible` is the rate
+at which there would be no pause between ticks. The work is split: `bots` runs the
+code, `world` applies the rules, `replays`, `sending` and `saving` are for the
+history, the connections and the database, whose disk works beside the ticks. The
+bots are in the order of their CPU per tick that they ran. They are `skipped` with
+an empty bucket, or if they do not start. The memory of the server is without the
+processes of JavaScript bots, which the table has. `watch -n 2` before the command
+keeps it on the screen.
 
 **A new world.** `new-world` generates another map with the map flags the server
 runs with; `--seed N` picks one again. Accounts, tokens, badges, messages and
