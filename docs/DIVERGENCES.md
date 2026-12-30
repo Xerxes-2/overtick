@@ -108,7 +108,7 @@ ordering:
 | Area | Official | Overtick | Source |
 | :--- | :--- | :--- | :--- |
 | Shards | Private backend has no shards (no `Game.shard`) | Advertises single `shard0`, also as the MMO's `Game.shard`; MMO single-shard response shapes; `shard` param accepted | `overtick-server/src/http.rs`, `overtick-runtime-v8/src/shim.js` |
-| Steam auth | Web API with `STEAM_KEY`, else the local Steam client | Web API with `STEAM_KEY`, else password login only | `overtick-server/src/steam.rs` |
+| Steam auth | Web API with `STEAM_KEY`, else the local Steam client | Web API with `STEAM_KEY`, and then no passwords; else password login only | `overtick-server/src/steam.rs` |
 | Auth token | Rotated on responses; expires in 60 s | Fixed per session; expires after a day without use, but not one that a player or the owner made | `overtick-server/src/runtime/tokens.rs` |
 | Auth tokens page | MMO only; tokens can be limited to some endpoints | Full access only; lists the game's own sign-ins too, as one entry | `overtick-server/src/http_tokens.rs` |
 | Console command `overtick` | Runs in the bot | Answered by the server, with links to the client's pages that it hides on private servers | `overtick-server/src/http.rs` |

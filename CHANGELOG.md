@@ -2,6 +2,18 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- With a `STEAM_KEY`, the server no longer makes accounts with a password, nor signs any in. The game
+  never does, but a script could make any number of them without Steam. Look for names you do not
+  know in `overtick admin players`: `revoke NAME` ends their tokens, and `respawn NAME` takes what
+  they have out of the world.
+- A player you do know who has only a password can come back only with a token from
+  `overtick admin token NAME`: Steam would make them a new account.
+- `--load-password` is refused beside a `STEAM_KEY`: unset one of them.
+
 ## 0.2.26 — 2026-12-31
 
 **Servers**

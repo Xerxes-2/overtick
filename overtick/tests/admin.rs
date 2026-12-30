@@ -62,6 +62,7 @@ fn serve_with(test: &str, prepare: impl FnOnce(&ServerState), flags: &[&str]) ->
         .args(["serve", "--tick-ms", "20", "--bind", &addr.to_string(), "--db"])
         .arg(dir.join("world.redb"))
         .args(flags)
+        .env_remove("STEAM_KEY")
         .current_dir(&dir)
         .stdout(Stdio::piped())
         .spawn()

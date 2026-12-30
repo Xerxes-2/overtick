@@ -1134,12 +1134,20 @@ impl ServerState {
         Ok(())
     }
 
+    /// Else a script could make any number of accounts, where Steam asks for one who owns the game.
+    fn passwords_allowed(&self) -> Result<(), ServerError> {
+        let has_steam = self.config().steam.is_some();
+        let refusal = "with a STEAM_KEY, players sign in only through Steam";
+        if has_steam { Err(ServerError::Rejected(refusal)) } else { Ok(()) }
+    }
+
     pub fn register_user_with_password_and_email(
         &self,
         username: &str,
         email: Option<&str>,
         password: &str,
     ) -> Result<(UserId, String), ServerError> {
+        self.passwords_allowed()?;
         if !self.is_registration_open() {
             return Err(ServerError::RegistrationClosed);
         }
@@ -1279,6 +1287,8 @@ impl ServerState {
         username: &str,
         password: &str,
     ) -> Result<UserId, ServerError> {
+        // Any other error would refuse a request that needs no sign-in either.
+        self.passwords_allowed().map_err(|_| ServerError::InvalidCredentials)?;
         let trimmed = username.trim();
         let by_email = || {
             let lower = trimmed.to_ascii_lowercase();
@@ -1319,6 +1329,7 @@ impl ServerState {
 
     /// Sets or updates a user's password hash (useful when seeding pre-registered accounts).
     pub fn set_user_password(&self, user: UserId, password: &str) -> Result<(), ServerError> {
+        self.passwords_allowed()?;
         if password.is_empty() {
             return Err(ServerError::WeakPassword);
         }

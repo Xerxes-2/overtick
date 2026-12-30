@@ -3497,6 +3497,31 @@ async fn fake_steam() -> String {
     url
 }
 
+#[test]
+fn beside_steam_nobody_signs_in_with_a_password() {
+    let db = std::env::temp_dir().join(format!("overtick-steam-only-{}.redb", std::process::id()));
+    let start = |steam| {
+        let config = ServerConfig { steam, ..ServerConfig::default() };
+        let store = WorldStore::open(&db).unwrap();
+        ServerState::new(World::new(1), Some(store), config).unwrap()
+    };
+    let state = start(None);
+    let (alice, _) = state.register_user_with_password_and_email("alice", None, "secret").unwrap();
+    assert!(state.signin_with_password("alice", "secret").is_ok());
+    state.flush_snapshot().unwrap();
+    drop(state);
+
+    let state = start(Some(SteamConfig::new("key".to_owned())));
+    assert_eq!(state.find_user("alice"), Some(alice));
+    assert!(state.signin_with_password("alice", "secret").is_err());
+    assert!(state.authenticate_basic("alice", "secret").is_err());
+    assert!(state.set_user_password(alice, "other").is_err());
+    assert!(state.register_user_with_password_and_email("bob", None, "secret").is_err());
+    assert_eq!(state.with_world(|w| w.users.len()), Some(1));
+    drop(state);
+    std::fs::remove_file(&db).unwrap();
+}
+
 #[compio::test]
 async fn steam_ticket_creates_an_account_once_and_survives_a_restart() {
     let dir = std::env::temp_dir().join(format!("overtick-steam-{}", std::process::id()));
