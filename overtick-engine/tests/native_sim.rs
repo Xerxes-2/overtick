@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use overtick_engine::{
     Bot, ChainedMod, DirectorConfig, IntentSink, RoomState, Season12Mod, SectorConfig, SimRunner,
-    World, WorldDirectorMod, WorldSnapshot, generate_sector_world,
+    World, WorldDirectorMod, WorldSnapshot, generate_sector_world, spawn_satellite_core,
 };
 use overtick_pathfinder::{Goal, RoomDecision, SearchOpts, WorldPos};
 use overtick_types::{
@@ -12,9 +12,9 @@ use overtick_types::{
     ResourceType, RoomName, Source, SpawnAction, Store, Structure, StructureData, StructureType,
     Terrain, UserId,
     constants::{
-        INVADER_CORE_HITS, INVADERS_ENERGY_GOAL, OBSERVER_HITS, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
-        TERMINAL_CAPACITY, TERMINAL_COOLDOWN, TERMINAL_HITS, TOWER_CAPACITY, TOWER_HITS,
-        terminal_energy_cost,
+        CONTROLLER_RESERVE_MAX, INVADER_CORE_HITS, INVADERS_ENERGY_GOAL, OBSERVER_HITS,
+        SPAWN_ENERGY_CAPACITY, SPAWN_HITS, TERMINAL_CAPACITY, TERMINAL_COOLDOWN, TERMINAL_HITS,
+        TOWER_CAPACITY, TOWER_HITS, terminal_energy_cost,
     },
 };
 use smallvec::SmallVec;
@@ -673,6 +673,58 @@ fn keepers_with_nobody_to_fight_do_not_keep_their_rooms_awake() {
     assert!(awake[&keeper_room] < 250, "{awake:?}");
     // Its keeper tears down the terminal node.
     assert!(awake[&highway] > 1_000, "{awake:?}");
+}
+
+#[test]
+fn a_satellite_core_with_a_full_reservation_does_not_keep_its_room_awake() {
+    let name: RoomName = "E1N1".parse().unwrap();
+    let mut lazy = generate_sector_world(SectorConfig::default());
+    lazy.rooms.retain(|&n, _| n == name);
+    lazy.active_rooms.retain(|&n| n == name);
+    lazy.register_user(U1, "alice");
+    let collapse = Effect { id: EffectId::COLLAPSE_TIMER, level: 0, end_time: 9_000 };
+    spawn_satellite_core(&mut lazy, name, None, &[collapse], 7).unwrap();
+    let mut eager = lazy.clone();
+    let left = |world: &World| match world.rooms[&name].controller().unwrap().data {
+        StructureData::Controller { reservation: Some(ref r), .. } => r.end_time - world.time,
+        _ => 0,
+    };
+
+    let controller = lazy.rooms[&name].controller().unwrap().id;
+    let visitor = ObjId::from_u64(900_000);
+    let mut awake = 0;
+    for tick in 0..9_100 {
+        let mut intents = BTreeMap::new();
+        if tick == 7_000 {
+            for world in [&mut lazy, &mut eager] {
+                let room = world.rooms.get_mut(&name).unwrap();
+                let spot = room.controller().unwrap().pos;
+                let body = [BodyPartType::Claim; 10];
+                room.creeps.push(Creep::new(visitor, "visitor", U1, spot, &body));
+            }
+        }
+        if (7_000..7_030).contains(&tick) {
+            let action = CreepAction::AttackController(controller);
+            intents.insert(name, vec![(U1, Intent::Creep { actor: visitor, action })]);
+        }
+        eager.active_rooms.insert(name);
+        if (5_000..7_000).contains(&tick) {
+            awake += lazy.active_rooms.len();
+            assert!((4_900..CONTROLLER_RESERVE_MAX).contains(&left(&lazy)), "{}", left(&lazy));
+        }
+        lazy.step(&intents);
+        eager.step(&intents);
+        assert_eq!(lazy.rooms, eager.rooms, "after tick {tick}");
+        if tick == 7_029 {
+            assert!(left(&lazy) < 4_800, "the visitor took off too little");
+        }
+    }
+    assert!(awake < 100, "awake for {awake} of 2000 ticks");
+    let has_core = lazy.rooms[&name]
+        .structures
+        .iter()
+        .any(|s| s.structure_type() == StructureType::InvaderCore);
+    assert!(!has_core, "the core did not collapse");
 }
 
 #[test]

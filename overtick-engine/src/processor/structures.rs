@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use overtick_rules::active_effect;
 use overtick_types::{
     DestroyedObjectType, Effect, EffectId, EventKind, ObjId, PowerId, Reservation, RoomEvent, Ruin,
@@ -20,6 +22,10 @@ use crate::{
     },
     state::{RoomIdGen, RoomState},
 };
+
+/// Official tops up its reservation every other tick, which would keep the room of every satellite
+/// core awake for all its life. Ours lets a full one run down this far and refills it at once.
+pub(crate) const CORE_RESERVATION_REFILL_AT: u32 = CONTROLLER_RESERVE_MAX - 100;
 
 /// Official `structures/_destroy.js`: removes structure, clears spawning creep if spawn,
 /// and spawns a `Ruin` holding the structure's store. Only damage-driven destruction emits `ObjectDestroyed`.
@@ -237,14 +243,14 @@ fn invader_core_controller_action(
             return;
         }
         let res = reservation.get_or_insert(Reservation { user: core_owner, end_time: time + 1 });
-        let effect = INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE;
-        if res.end_time + effect <= time + CONTROLLER_RESERVE_MAX {
-            res.end_time += effect;
-            room.events.push(RoomEvent {
-                object_id: core_id,
-                kind: EventKind::ReserveController { amount: effect },
-            });
-        }
+        let amount = match res.end_time.saturating_sub(time).cmp(&CORE_RESERVATION_REFILL_AT) {
+            Ordering::Less => INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE,
+            Ordering::Equal => CONTROLLER_RESERVE_MAX - CORE_RESERVATION_REFILL_AT,
+            Ordering::Greater => return,
+        };
+        res.end_time += amount;
+        room.events
+            .push(RoomEvent { object_id: core_id, kind: EventKind::ReserveController { amount } });
         return;
     }
     if core_spawning {

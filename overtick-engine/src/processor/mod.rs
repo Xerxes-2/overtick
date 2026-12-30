@@ -19,10 +19,10 @@ pub(crate) mod work;
 use std::collections::BTreeMap;
 
 use overtick_types::{
-    BodyPartType, BoostAction, ControllerAction, CreepAction, ErrorCode, EventKind, GlobalIntent,
-    Intent, Nuke, ObjId, Pos, PowerCreepAction, PowerCreepGlobalAction, ResourceType, RoomAction,
-    RoomEvent, RoomName, RoomStatusInfo, RoomStatusKind, Structure, StructureData, StructureType,
-    TerminalNetwork, TowerAction, UserId,
+    BodyPartType, BoostAction, ControllerAction, CreepAction, EffectId, ErrorCode, EventKind,
+    GlobalIntent, Intent, Nuke, ObjId, Pos, PowerCreepAction, PowerCreepGlobalAction, ResourceType,
+    RoomAction, RoomEvent, RoomName, RoomStatusInfo, RoomStatusKind, Structure, StructureData,
+    StructureType, TerminalNetwork, TowerAction, UserId,
     constants::{LAB_MINERAL_CAPACITY, creep_life_time},
 };
 use rayon::prelude::*;
@@ -75,7 +75,8 @@ use crate::{
             exec_spawn_set_directions, tick_spawns, try_born_orphaned_creep,
         },
         structures::{
-            run_invader_core_intents, tick_ruins, tick_structures_decay, tick_tombstones,
+            CORE_RESERVATION_REFILL_AT, run_invader_core_intents, tick_ruins,
+            tick_structures_decay, tick_tombstones,
         },
         terminal_nodes::{
             rebuild_terminal_network, respawn_position, respawn_terminal_node, tick_terminal_nodes,
@@ -453,7 +454,7 @@ fn room_needs_immediate_next_tick(room: &Room) -> bool {
         || !room.power_creeps.is_empty()
         || !room.sites.is_empty()
         || !room.resources.is_empty()
-        || !room.effects.is_empty()
+        || room.effects.values().flatten().any(|e| e.id != EffectId::COLLAPSE_TIMER)
     {
         return true;
     }
@@ -464,6 +465,9 @@ fn room_needs_immediate_next_tick(room: &Room) -> bool {
 fn collect_ephemeral_wakes(room: &RoomState, schedule: &mut impl FnMut(u32)) {
     for age in room.creeps.iter().filter_map(|c| c.age_time) {
         schedule(age.saturating_sub(1));
+    }
+    for effect in room.effects.values().flatten() {
+        schedule(effect.end_time);
     }
     for t in &room.tombstones {
         schedule(t.decay_time.saturating_sub(1));
@@ -531,15 +535,36 @@ fn collect_structure_wakes(room: &RoomState, time: u32, schedule: &mut impl FnMu
             {
                 schedule(time + 1);
             }
-            _ => collect_special_structure_wakes(s, time, schedule),
+            _ => collect_special_structure_wakes(room, s, time, schedule),
         }
     }
 }
 
-fn collect_special_structure_wakes(s: &Structure, time: u32, schedule: &mut impl FnMut(u32)) {
+/// When a core that holds the reservation of its room has to renew it.
+fn core_reserves_at(room: &RoomState, core: &Structure) -> Option<u32> {
+    let controller = room.controller().filter(|c| c.owner.is_none())?;
+    match &controller.data {
+        StructureData::Controller { reservation: Some(res), .. }
+            if Some(res.user) == core.owner =>
+        {
+            Some(res.end_time.saturating_sub(CORE_RESERVATION_REFILL_AT))
+        }
+        _ => None,
+    }
+}
+
+fn collect_special_structure_wakes(
+    room: &RoomState,
+    s: &Structure,
+    time: u32,
+    schedule: &mut impl FnMut(u32),
+) {
     match &s.data {
         // With no time set its keeper is well: what hurts one leaves an event for the next tick.
         StructureData::KeeperLair { next_spawn_time: Some(t) } => schedule(t.saturating_sub(1)),
+        StructureData::InvaderCore { level: 0, deploy_time: None, spawning: None, .. } => {
+            schedule(core_reserves_at(room, s).unwrap_or(time + 1));
+        }
         StructureData::InvaderCore { .. } => schedule(time + 1),
         StructureData::TerminalNode { active } => {
             if !*active || s.hits < overtick_types::constants::TERMINAL_NODE_HITS {

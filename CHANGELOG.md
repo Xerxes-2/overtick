@@ -2,6 +2,18 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- Lesser invader cores, of which an empty 4x4 map can hold more than 300, no longer cost time every
+  tick once they hold a full reservation.
+
+**Bots**
+
+- The full reservation of an invader core now has 4,900 to 4,999 ticks left: it runs down and is
+  then filled at once. It used to stay at 4,998 or 4,999, as on the official server.
+
 ## 0.2.20 — 2026-12-30
 
 **Servers**
