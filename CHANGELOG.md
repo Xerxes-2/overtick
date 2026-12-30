@@ -18,6 +18,8 @@ What a bot or a server owner has to change, newest first.
   2 µs less for each, more with a `CostMatrix`.
 - `getTerrain`, `find(FIND_EXIT…)`, `describeExits`, `findRoute` and `CostMatrix.set` of JavaScript
   bots no longer cost more CPU than on the official server: up to 80 times less than before.
+- Intents whose target is in another room are refused in half the time if there are many of them, as
+  the first one of a tick makes an index: 0.5 µs less for each, in the SDK too.
 - `getRawBuffer` of a terrain throws for a destination that is no typed array or too short, as on
   the official server.
 

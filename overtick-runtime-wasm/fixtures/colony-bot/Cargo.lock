@@ -104,6 +104,7 @@ name = "overtick-rules"
 version = "0.2.22"
 dependencies = [
  "overtick-types",
+ "rustc-hash",
  "smallvec",
  "smol_str",
 ]

@@ -11,8 +11,8 @@ pub(crate) mod guest {
 
     #[cfg(feature = "local-validate")]
     use overtick_rules::{
-        GlobalValidationCtx, GlobalView, IntentValidationCtx, validate_global_intent_view,
-        validate_visible_intent,
+        GlobalValidationCtx, GlobalView, IntentValidationCtx, ObjectRooms,
+        validate_global_intent_view, validate_visible_intent,
     };
     use overtick_types::{
         ConstructionSite, CpuInfo, ErrorCode, Flag, ForeignSegment, GlobalIntent, Intent,
@@ -537,6 +537,8 @@ pub(crate) mod guest {
         #[cfg(feature = "local-validate")]
         val_ctx: Option<IntentValidationCtx>,
         #[cfg(feature = "local-validate")]
+        object_rooms: ObjectRooms,
+        #[cfg(feature = "local-validate")]
         global_ctx: GlobalValidationCtx,
         out_buf: Vec<u8>,
         refusal_buf: Vec<u8>,
@@ -555,6 +557,8 @@ pub(crate) mod guest {
                 #[cfg(feature = "local-validate")]
                 val_ctx: None,
                 #[cfg(feature = "local-validate")]
+                object_rooms: ObjectRooms::default(),
+                #[cfg(feature = "local-validate")]
                 global_ctx: GlobalValidationCtx::default(),
                 out_buf,
                 refusal_buf,
@@ -562,8 +566,11 @@ pub(crate) mod guest {
         }
 
         #[cfg(feature = "local-validate")]
-        fn init_validation_ctx(&mut self, read: &WasmReadBackend) -> &mut IntentValidationCtx {
-            self.val_ctx.get_or_insert_with(|| {
+        fn init_validation_ctx<'c>(
+            ctx: &'c mut Option<IntentValidationCtx>,
+            read: &WasmReadBackend,
+        ) -> &'c mut IntentValidationCtx {
+            ctx.get_or_insert_with(|| {
                 IntentValidationCtx::from_parts(
                     read.time(),
                     read.user_id(),
@@ -655,8 +662,9 @@ pub(crate) mod guest {
                 let rooms = &read.frame.rooms;
                 if let Some(room) = rooms.get(&room_name) {
                     let net = read.terminal_network();
-                    let ctx = self.init_validation_ctx(read);
-                    validate_visible_intent(room, rooms, time, user, &intent, ctx, net)?;
+                    let rooms = self.object_rooms.of(rooms);
+                    let ctx = Self::init_validation_ctx(&mut self.val_ctx, read);
+                    validate_visible_intent(room, &rooms, time, user, &intent, ctx, net)?;
                     ctx.record_accepted_intent(room, user, &intent);
                 } else {
                     let sites = read.my_construction_sites().iter();

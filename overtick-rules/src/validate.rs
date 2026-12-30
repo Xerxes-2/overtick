@@ -1,5 +1,6 @@
 use std::{
     borrow::Borrow,
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
 };
 
@@ -21,6 +22,7 @@ use overtick_types::{
     },
     power_level,
 };
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::helpers::{
     active_effect, check_construction_site_placement, has_fortify_effect,
@@ -334,6 +336,40 @@ pub trait VisibleRooms {
 impl<R: Borrow<RoomState>> VisibleRooms for BTreeMap<RoomName, R> {
     fn room_with_object(&self, id: ObjId) -> Option<&RoomState> {
         self.values().map(R::borrow).find(|r| any_room_object_pos(r, id).is_some())
+    }
+}
+
+/// Which visible room holds each object: many bots submit an intent to learn whether its target is
+/// in range, and a target in another room took a search of all of them.
+#[derive(Debug, Default)]
+pub struct ObjectRooms(OnceCell<FxHashMap<ObjId, RoomName>>);
+
+impl ObjectRooms {
+    /// The first use reads all `rooms`, so later ones must pass the same.
+    pub const fn of<'a, R>(&'a self, rooms: &'a BTreeMap<RoomName, R>) -> RoomsByObject<'a, R> {
+        RoomsByObject { names: &self.0, rooms }
+    }
+}
+
+#[derive(Debug)]
+pub struct RoomsByObject<'a, R> {
+    names: &'a OnceCell<FxHashMap<ObjId, RoomName>>,
+    rooms: &'a BTreeMap<RoomName, R>,
+}
+
+impl<R: Borrow<RoomState>> VisibleRooms for RoomsByObject<'_, R> {
+    fn room_with_object(&self, id: ObjId) -> Option<&RoomState> {
+        let names = self.names.get_or_init(|| {
+            let rooms = || self.rooms.iter().map(|(&name, room)| (name, room.borrow()));
+            let count = rooms().map(|(_, room)| room_objects(room).size_hint().0).sum();
+            let mut names = FxHashMap::with_capacity_and_hasher(count, FxBuildHasher);
+            // In reverse, so that the first room with an id wins, as in a search.
+            for (name, room) in rooms().rev() {
+                names.extend(room_objects(room).map(|(id, _)| (id, name)));
+            }
+            names
+        });
+        self.rooms.get(names.get(&id)?).map(R::borrow)
     }
 }
 
@@ -2479,15 +2515,22 @@ fn validate_pc_use_power(
 }
 
 fn any_room_object_pos(room: &RoomState, id: ObjId) -> Option<Pos> {
-    power_target_pos(room, id)
-        .or_else(|| room.creep(id).map(|c| c.pos))
-        .or_else(|| room.power_creep(id).map(|p| p.pos))
-        .or_else(|| room.deposit(id).map(|d| d.pos))
-        .or_else(|| room.tombstone(id).map(|t| t.pos))
-        .or_else(|| room.ruin(id).map(|r| r.pos))
-        .or_else(|| room.dropped_resource(id).map(|r| r.pos))
-        .or_else(|| room.site(id).map(|s| s.pos))
-        .or_else(|| room.nukes.iter().find(|n| n.id == id).map(|n| n.pos))
+    room_objects(room).find(|&(object, _)| object == id).map(|(_, pos)| pos)
+}
+
+fn room_objects(room: &RoomState) -> impl Iterator<Item = (ObjId, Pos)> {
+    let structures = room.structures.iter().map(|s| (s.id, s.pos));
+    structures
+        .chain(room.sources.iter().map(|s| (s.id, s.pos)))
+        .chain(room.minerals.iter().map(|m| (m.id, m.pos)))
+        .chain(room.creeps.iter().map(|c| (c.id, c.pos)))
+        .chain(room.power_creeps.iter().map(|p| (p.id, p.pos)))
+        .chain(room.deposits.iter().map(|d| (d.id, d.pos)))
+        .chain(room.tombstones.iter().map(|t| (t.id, t.pos)))
+        .chain(room.ruins.iter().map(|r| (r.id, r.pos)))
+        .chain(room.resources.iter().map(|r| (r.id, r.pos)))
+        .chain(room.sites.iter().map(|s| (s.id, s.pos)))
+        .chain(room.nukes.iter().map(|n| (n.id, n.pos)))
 }
 
 #[allow(clippy::too_many_arguments)]

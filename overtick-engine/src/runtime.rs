@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use overtick_pathfinder::{
     Goal, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
-use overtick_rules::GlobalPushes;
+use overtick_rules::{GlobalPushes, ObjectRooms};
 use overtick_types::{
     BotOutput, CpuInfo, Creep, ErrorCode, ForeignSegment, GlobalIntent, Intent, MarketOrder, ObjId,
     RoomName, ServerRules, Structure, StructureType, Terrain, TickSnapshot, UserId,
@@ -481,6 +481,7 @@ pub struct IntentSink<'a> {
     snapshot: &'a WorldSnapshot<'a>,
     meter: &'a mut dyn CpuMeter,
     ctx: IntentValidationCtx,
+    object_rooms: ObjectRooms,
     global_ctx: GlobalValidationCtx,
     global_pushes: GlobalPushes,
     output: SinkOutput,
@@ -507,6 +508,7 @@ impl<'a> IntentSink<'a> {
             ctx,
             snapshot,
             meter,
+            object_rooms: ObjectRooms::default(),
             global_ctx: GlobalValidationCtx::default(),
             global_pushes: GlobalPushes::default(),
             output: SinkOutput::default(),
@@ -606,7 +608,7 @@ impl<'a> IntentSink<'a> {
             intent = self.ctx.named_spawn_site(room, user, &intent).unwrap_or(intent);
             validate_visible_intent(
                 room,
-                &self.snapshot.visible_rooms,
+                &self.object_rooms.of(&self.snapshot.visible_rooms),
                 self.snapshot.time(),
                 user,
                 &intent,

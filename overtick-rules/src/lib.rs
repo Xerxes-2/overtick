@@ -16,7 +16,8 @@ pub use intent_cpu::{
 };
 pub use submit::{foreign_segment_id, push_accepted, validate_blind_intent};
 pub use validate::{
-    GlobalValidationCtx, GlobalView, IntentValidationCtx, VisibleRooms, has_factory_operate_effect,
-    lab_reaction_amount, spawn_names, validate_global_intent_snapshot, validate_global_intent_view,
-    validate_intent, validate_intent_with_network, validate_visible_intent,
+    GlobalValidationCtx, GlobalView, IntentValidationCtx, ObjectRooms, RoomsByObject, VisibleRooms,
+    has_factory_operate_effect, lab_reaction_amount, spawn_names, validate_global_intent_snapshot,
+    validate_global_intent_view, validate_intent, validate_intent_with_network,
+    validate_visible_intent,
 };

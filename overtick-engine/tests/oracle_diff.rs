@@ -5511,7 +5511,7 @@ fn diff_p1_npc_order_spawn_validation_intershard_drop_and_ctrl_sleep_parity() {
 
 #[test]
 fn diff_cross_room_targets_resolve_globally_then_fail_range() {
-    use overtick_engine::validate::{IntentValidationCtx, validate_visible_intent};
+    use overtick_engine::validate::{IntentValidationCtx, VisibleRooms, validate_visible_intent};
 
     let home: RoomName = "W1N1".parse().unwrap();
     let away: RoomName = "W2N1".parse().unwrap();
@@ -5702,11 +5702,15 @@ fn diff_cross_room_targets_resolve_globally_then_fail_range() {
         assert!(codes.contains(&code), "oracle probe lacks {code}: {codes:?}");
     }
     let visible: BTreeMap<RoomName, RoomState> = [(home, a.clone()), (away, b)].into();
+    let object_rooms = overtick_rules::ObjectRooms::default();
     let ctx = IntentValidationCtx::default();
     for (i, (js, intent)) in cases.into_iter().enumerate() {
-        let ours = validate_visible_intent(&a, &visible, 100, U1, &intent, &ctx, None)
-            .err()
-            .map_or(0, |e| i64::from(e.as_i8()));
+        let [ours, indexed] =
+            [&visible as &dyn VisibleRooms, &object_rooms.of(&visible)].map(|v| {
+                let refusal = validate_visible_intent(&a, v, 100, U1, &intent, &ctx, None).err();
+                refusal.map_or(0, |e| i64::from(e.as_i8()))
+            });
+        assert_eq!(ours, indexed, "{js}");
         assert_eq!(Some(ours), oracle[i].as_i64(), "{js}");
     }
 }
@@ -6102,7 +6106,7 @@ fn diff_structures_and_site_names_look_into_other_visible_rooms() {
 
 #[test]
 fn diff_power_creep_cross_room_targets_fail_range() {
-    use overtick_engine::validate::{IntentValidationCtx, validate_visible_intent};
+    use overtick_engine::validate::{IntentValidationCtx, VisibleRooms, validate_visible_intent};
     use overtick_types::{PowerCreep, PowerCreepAction, PowerId, PowerState};
 
     let home: RoomName = "W1N1".parse().unwrap();
@@ -6172,12 +6176,16 @@ fn diff_power_creep_cross_room_targets_fail_range() {
     let oracle = official_codes(&a, &b, Some((account, in_room)), &calls);
 
     let visible: BTreeMap<RoomName, RoomState> = [(home, a.clone()), (away, b)].into();
+    let object_rooms = overtick_rules::ObjectRooms::default();
     let ctx = IntentValidationCtx::default();
     for (i, (js, action)) in cases.into_iter().enumerate() {
         let intent = Intent::PowerCreep { actor: id(10), action };
-        let ours = validate_visible_intent(&a, &visible, 100, U1, &intent, &ctx, None)
-            .err()
-            .map_or(0, |e| i64::from(e.as_i8()));
+        let [ours, indexed] =
+            [&visible as &dyn VisibleRooms, &object_rooms.of(&visible)].map(|v| {
+                let refusal = validate_visible_intent(&a, v, 100, U1, &intent, &ctx, None).err();
+                refusal.map_or(0, |e| i64::from(e.as_i8()))
+            });
+        assert_eq!(ours, indexed, "{js}");
         assert_eq!(ours, oracle[i], "{js}");
         assert_eq!(ours, i64::from(ErrorCode::NotInRange.as_i8()), "{js}");
     }

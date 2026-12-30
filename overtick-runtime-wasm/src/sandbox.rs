@@ -8,7 +8,7 @@ use overtick_engine::{
     BOT_WALL_LIMIT_MS, Bot, CpuDeadline, GlobalValidationCtx, IntentSink, IntentValidationCtx,
     ThreadClock, World, WorldSnapshot, validate_global_intent_snapshot, validate_visible_intent,
 };
-use overtick_rules::IntentCpu;
+use overtick_rules::{IntentCpu, ObjectRooms};
 use overtick_types::{
     BotOutput, CpuInfo, ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, RoomStatusKind,
     TERRAIN_BYTES, Terrain, TickSnapshot, UserId,
@@ -110,6 +110,7 @@ struct ActiveTick {
     raw_memory: Vec<u8>,
     out: BotOutput,
     validation_ctx: IntentValidationCtx,
+    object_rooms: ObjectRooms,
     global_ctx: GlobalValidationCtx,
     accepted: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     global_accepted: Vec<(UserId, GlobalIntent)>,
@@ -398,6 +399,7 @@ impl WasmBotInstance {
             raw_memory: std::mem::take(&mut self.last_memory),
             out: BotOutput::default(),
             validation_ctx,
+            object_rooms: ObjectRooms::default(),
             global_ctx: GlobalValidationCtx::default(),
             accepted: BTreeMap::new(),
             global_accepted: Vec::new(),
@@ -775,7 +777,7 @@ fn validate_and_record_intent(
         intent = active.validation_ctx.named_spawn_site(room, user, &intent).unwrap_or(intent);
         validate_visible_intent(
             room,
-            &active.snapshot.rooms,
+            &active.object_rooms.of(&active.snapshot.rooms),
             active.snapshot.time,
             user,
             &intent,
