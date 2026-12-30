@@ -391,13 +391,8 @@ fn run_keeper(room: &RoomState, creep: &Creep, moves: &mut NpcMoves, table: &mut
     engage_keeper_hostiles(room, creep, table);
 }
 
-fn move_keeper_to_guard(
-    room: &RoomState,
-    creep: &Creep,
-    moves: &mut NpcMoves,
-    table: &mut RoomIntentTable,
-) {
-    let target = if is_highway_corridor(room.name) {
+fn keeper_guard_pos(room: &RoomState, creep: &Creep) -> Option<Pos> {
+    if is_highway_corridor(room.name) {
         // Season 12 points `memory_sourceId` at the node; only it has lairs on a highway.
         room.structures
             .iter()
@@ -407,8 +402,25 @@ fn move_keeper_to_guard(
         // Official binds `memory_sourceId` once, on the keeper's first tick, spent on its lair.
         let anchor = keeper_lair_pos(room, &creep.name).unwrap_or(creep.pos);
         find_keeper_resource_pos(room, anchor)
-    };
-    let Some(target_pos) = target else {
+    }
+}
+
+/// Such a keeper changes nothing until it dies of age or something else happens in its room.
+pub(crate) fn is_keeper_at_rest(room: &RoomState, creep: &Creep) -> bool {
+    creep.owner == UserId::SOURCE_KEEPER
+        && !creep.spawning
+        && creep.fatigue == 0
+        && creep.age_time.is_some()
+        && keeper_guard_pos(room, creep).is_none_or(|pos| creep.pos.range_to(pos) <= 1)
+}
+
+fn move_keeper_to_guard(
+    room: &RoomState,
+    creep: &Creep,
+    moves: &mut NpcMoves,
+    table: &mut RoomIntentTable,
+) {
+    let Some(target_pos) = keeper_guard_pos(room, creep) else {
         return;
     };
     if creep.pos.range_to(target_pos) <= 1 {

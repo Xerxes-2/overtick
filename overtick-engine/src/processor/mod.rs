@@ -449,7 +449,7 @@ fn next_room_wake_time(room: &Room, time: u32) -> Option<u32> {
 fn room_needs_immediate_next_tick(room: &Room) -> bool {
     if !room.events.is_empty()
         || !room.actions.is_empty()
-        || !room.creeps.is_empty()
+        || room.creeps.iter().any(|c| !npc::is_keeper_at_rest(room, c))
         || !room.power_creeps.is_empty()
         || !room.sites.is_empty()
         || !room.resources.is_empty()
@@ -462,6 +462,9 @@ fn room_needs_immediate_next_tick(room: &Room) -> bool {
 }
 
 fn collect_ephemeral_wakes(room: &RoomState, schedule: &mut impl FnMut(u32)) {
+    for age in room.creeps.iter().filter_map(|c| c.age_time) {
+        schedule(age.saturating_sub(1));
+    }
     for t in &room.tombstones {
         schedule(t.decay_time.saturating_sub(1));
     }
@@ -535,9 +538,8 @@ fn collect_structure_wakes(room: &RoomState, time: u32, schedule: &mut impl FnMu
 
 fn collect_special_structure_wakes(s: &Structure, time: u32, schedule: &mut impl FnMut(u32)) {
     match &s.data {
-        StructureData::KeeperLair { next_spawn_time } => {
-            schedule(next_spawn_time.map_or(time + 1, |t| t.saturating_sub(1)));
-        }
+        // With no time set its keeper is well: what hurts one leaves an event for the next tick.
+        StructureData::KeeperLair { next_spawn_time: Some(t) } => schedule(t.saturating_sub(1)),
         StructureData::InvaderCore { .. } => schedule(time + 1),
         StructureData::TerminalNode { active } => {
             if !*active || s.hits < overtick_types::constants::TERMINAL_NODE_HITS {

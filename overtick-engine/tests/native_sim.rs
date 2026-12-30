@@ -8,7 +8,7 @@ use overtick_engine::{
 };
 use overtick_pathfinder::{Goal, RoomDecision, SearchOpts, WorldPos};
 use overtick_types::{
-    BodyPartType, Creep, CreepAction, Effect, EffectId, ErrorCode, Intent, ObjId, Pos,
+    BodyPartType, Creep, CreepAction, Effect, EffectId, ErrorCode, Intent, Nuke, ObjId, Pos,
     ResourceType, RoomName, Source, SpawnAction, Store, Structure, StructureData, StructureType,
     Terrain, UserId,
     constants::{
@@ -611,6 +611,68 @@ fn event_driven_room_sleep_is_bit_exact_with_forced_every_tick() {
         lazy_active_room_ticks < 100,
         "expected lazy sleep to skip idle room ticks, ran {lazy_active_room_ticks}/480"
     );
+}
+
+#[test]
+fn keepers_with_nobody_to_fight_do_not_keep_their_rooms_awake() {
+    let [keeper_room, visited, highway] =
+        ["E4N4", "E5N4", "E0N3"].map(|r| r.parse::<RoomName>().unwrap());
+    let mut lazy =
+        generate_sector_world(SectorConfig { enable_highway_lairs: true, ..Default::default() });
+    lazy.rooms.retain(|name, _| [keeper_room, visited, highway].contains(name));
+    lazy.active_rooms.retain(|name| lazy.rooms.contains_key(name));
+    lazy.register_user(U1, "alice");
+    lazy.rooms.get_mut(&keeper_room).unwrap().nukes.push(Nuke {
+        id: ObjId::from_u64(900_000),
+        pos: Pos::new(25, 25).unwrap(),
+        launch_room: visited,
+        land_time: 1_000,
+    });
+    let mut eager = lazy.clone();
+
+    let season12 = Season12Mod::default();
+    let mut awake: BTreeMap<RoomName, u32> = BTreeMap::new();
+    let mut wounded = 0;
+    for tick in 0..2_500 {
+        // The first visitor just dies; the second one strikes back and wounds the keeper.
+        if tick == 700 || tick == 1_100 {
+            for world in [&mut lazy, &mut eager] {
+                let room = world.rooms.get_mut(&visited).unwrap();
+                let keeper = room.creeps.iter().find(|c| c.owner == UserId::SOURCE_KEEPER);
+                let pos = keeper.unwrap().pos;
+                let spot = room.sources.iter().find(|s| s.pos.range_to(pos) <= 1).unwrap().pos;
+                let mut body = vec![BodyPartType::Move];
+                if tick == 1_100 {
+                    body = vec![BodyPartType::Attack; 20];
+                }
+                room.creeps.push(Creep::new(
+                    ObjId::from_u64(900_000 + tick),
+                    "visitor",
+                    U1,
+                    spot,
+                    &body,
+                ));
+                world.active_rooms.insert(visited);
+            }
+        }
+        eager.active_rooms = eager.rooms.keys().copied().collect();
+        for &name in &lazy.active_rooms {
+            *awake.entry(name).or_default() += 1;
+        }
+        lazy.step_with_mod(&BTreeMap::new(), &season12);
+        eager.step_with_mod(&BTreeMap::new(), &season12);
+        assert_eq!(lazy.rooms, eager.rooms, "after tick {tick}");
+        wounded += u32::from(
+            lazy.rooms[&visited]
+                .creeps
+                .iter()
+                .any(|c| c.owner == UserId::SOURCE_KEEPER && c.hits < c.hits_max),
+        );
+    }
+    assert!(wounded > 0, "no visitor wounded a keeper");
+    assert!(awake[&keeper_room] < 250, "{awake:?}");
+    // Its keeper tears down the terminal node.
+    assert!(awake[&highway] > 1_000, "{awake:?}");
 }
 
 #[test]
