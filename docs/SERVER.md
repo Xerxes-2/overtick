@@ -256,11 +256,15 @@ jq -n --rawfile main main.js '{branch: "default", modules: {main: $main}}' |
 Both answer `{"ok":1,…}` on success, and `{"error":…}` with the reason
 otherwise.
 
-### 3. Compare yourselves
+### 3. Watch, and compare yourselves
 
-`http://HOST:21025/` in a browser ranks the players of this world by the control
-points and the power they have. The game has these pages too: enter `overtick`
-in the console of a room and click one in the answer.
+`http://HOST:21025/` in a browser shows the world live, to anyone who can open it:
+the land of each player, and who is fighting. Click a room to watch it, and drag its
+slider to see what happened before; the address then leads others to the same room.
+**Tour** goes from room to room by itself.
+
+Beside the map are the ranks by control points and by power. The game has these too:
+enter `overtick` in the console of a room and click one in the answer.
 
 With `--season12` there is also the season score, the credits you got for
 commodities sold to NPC orders. In the game it is in the menu on the left.

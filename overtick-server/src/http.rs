@@ -133,6 +133,7 @@ pub fn build_router(state: ServerState) -> Router {
     let router =
         crate::http_game::mount_game_routes(mount_token_routes(mount_extra_routes(router)));
     let router = mount_leaderboard_routes(router, state.config().enable_season12);
+    let router = crate::web_page::mount_web_page_routes(router);
     crate::map_tiles::mount_map_tile_routes(router)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), token_middleware))
@@ -859,6 +860,15 @@ fn build_map_stat_entry(
     info
 }
 
+/// Who has the room of a controller, and its level: 0 for a reservation.
+pub(crate) fn holder(controller: &overtick_types::Structure) -> Option<(UserId, u8)> {
+    let StructureData::Controller { level, reservation, .. } = &controller.data else {
+        return None;
+    };
+    let reserved = || reservation.as_ref().map(|r| (r.user, 0));
+    controller.owner.map(|user| (user, *level)).or_else(reserved)
+}
+
 fn attach_map_stat_controller(
     state: &ServerState,
     info: &mut Value,
@@ -866,16 +876,13 @@ fn attach_map_stat_controller(
     ctrl: &overtick_types::Structure,
     users_out: &mut Map,
 ) {
-    let StructureData::Controller { level, ref reservation, ref sign, safe_mode, .. } = ctrl.data
-    else {
+    let StructureData::Controller { ref sign, safe_mode, .. } = ctrl.data else {
         return;
     };
     if safe_mode.is_some_and(|t| t > world.time) {
         let _ = info.insert("safeMode", true);
     }
-    let own_pair =
-        ctrl.owner.map(|uid| (uid, level)).or_else(|| reservation.as_ref().map(|r| (r.user, 0)));
-    if let Some((uid, lvl)) = own_pair {
+    if let Some((uid, lvl)) = holder(ctrl) {
         let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": lvl }));
         insert_map_stat_user(state, world, uid, users_out);
     }

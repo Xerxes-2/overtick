@@ -17,6 +17,7 @@ pub mod persistence;
 pub mod runtime;
 mod sent_frames;
 mod steam;
+mod web_page;
 
 use std::{
     future::IntoFuture,

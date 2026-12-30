@@ -1,0 +1,775 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<link rel="icon" href="data:,">
+<title>overtick</title>
+<style>
+  :root { color-scheme: dark; --line: #2c313a; --dim: #8b93a1; --bright: #f2f4f8; --accent: #ffd76e }
+  * { box-sizing: border-box }
+  body { background: #14161a; color: #c9ced8; font: 15px/1.4 system-ui, sans-serif; margin: 0 auto; padding: 1em; max-width: 100em }
+  header { display: flex; flex-wrap: wrap; gap: .3em 1.5em; align-items: baseline; margin-bottom: 1em }
+  h1 { font-size: 1.3em; color: var(--bright); margin: 0 }
+  h2 { font-size: 1em; color: var(--bright); margin: 1.6em 0 .5em }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 20em; gap: 1.5em }
+  @media (max-width: 60em) { main { grid-template-columns: minmax(0, 1fr) } }
+  aside h2:first-child { margin-top: 0 }
+  .view { position: relative; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #0b0c0e }
+  canvas { display: block; width: 100%; height: min(100vw, 100vh - 8em); touch-action: none }
+  .bar { display: flex; flex-wrap: wrap; gap: .6em; align-items: center; padding: .6em .8em; border-bottom: 1px solid var(--line); background: #1b1e24 }
+  .bar input { flex: 1; min-width: 8em; accent-color: var(--accent) }
+  .tip { position: absolute; pointer-events: none; background: #000c; color: var(--bright); padding: .3em .6em; border-radius: 4px; font-size: .85em; white-space: pre; z-index: 1 }
+  button { background: #262b33; color: inherit; border: 1px solid var(--line); border-radius: 5px; padding: .25em .7em; font: inherit; cursor: pointer }
+  button:hover { color: var(--bright) }
+  #fit { position: absolute; right: .6em; top: .6em }
+  button.on { background: var(--accent); border-color: var(--accent); color: #14161a }
+  table { width: 100%; border-collapse: collapse }
+  td { padding: .35em .3em; border-bottom: 1px solid var(--line) }
+  td:first-child { color: var(--dim); width: 2em }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums }
+  tr { cursor: pointer }
+  tr:hover, tr.on { background: #ffffff0d }
+  img { width: 1.5em; height: 1.5em; margin-right: .5em; vertical-align: middle }
+  a { color: var(--accent) }
+  .dim { color: var(--dim) }
+  .dot { display: inline-block; width: .7em; height: .7em; border-radius: 50%; margin-right: .5em }
+  [hidden] { display: none !important }
+</style>
+
+<header>
+  <h1>overtick</h1>
+  <span id="status" class="dim">…</span>
+  <button id="tour" title="Goes from room to room by itself, fights first">▶ Tour</button>
+</header>
+<main>
+  <div>
+    <div class="view" id="world"><button id="fit" title="Show the whole world">⤢</button><canvas></canvas><div class="tip" hidden></div></div>
+    <div class="view" id="room" hidden>
+      <div class="bar">
+        <button id="back">← World</button>
+        <b id="name"></b><span id="owner"></span>
+        <input id="seek" type="range" title="Replay">
+        <span id="at" class="dim"></span>
+        <button id="speed" title="Speed of the replay">1×</button>
+        <button id="live">Live</button>
+      </div>
+      <canvas></canvas><div class="tip" hidden></div>
+    </div>
+  </div>
+  <aside>
+    <div id="fights" hidden><h2>⚔ Fighting now</h2><table></table></div>
+    <h2>Leaderboard</h2>
+    <p id="modes"><button data-mode="world" class="on">Expansion</button>
+      <button data-mode="power">Power</button>
+      <!-- season --></p>
+    <table id="ranks"></table>
+    <h2>Join</h2>
+    <p>In the game, add a private server: host <b id="host"></b>, port <b id="port"></b>.
+      <a href="https://github.com/Xerxes-2/overtick/blob/main/docs/SERVER.md#4-let-your-friends-in">How to join safely</a></p>
+  </aside>
+</main>
+
+<script>
+const $ = selector => document.querySelector(selector)
+const get = async path => {
+  const reply = await fetch(path)
+  if (!reply.ok) throw new Error(path + ': ' + reply.status)
+  return reply.json()
+}
+$('#host').textContent = location.hostname
+$('#port').textContent = location.port || 80
+
+// ---- Players
+
+const HUES = { 2: '8 72% 56%', 3: '0 0% 55%' }
+/** Far apart in hue for players who came one after the other. */
+const color = (id, alpha = 1) => {
+  const hue = !id ? '0 0% 60%' : HUES[id] ?? `${parseInt(id.replace(/\D/g, '')) * 137.5 % 360} 75% 62%`
+  return `hsl(${hue} / ${alpha})`
+}
+const images = new Map()
+/** Asked for again a while after it failed, as while the server restarts. */
+const image = src => {
+  if (!images.has(src)) {
+    images.set(src, Object.assign(new Image(), { src, onerror: () => setTimeout(() => images.delete(src), 10000) }))
+  }
+  return images.get(src)
+}
+const BADGE = 'api/user/badge-svg?'
+let badgesOf = 0
+/** Another URL every ten minutes, else the browser would never show a new badge. */
+const badge = username => {
+  const v = Math.floor(Date.now() / 600000)
+  if (v !== badgesOf) [...images.keys()].filter(src => src.startsWith(BADGE)).forEach(src => images.delete(src))
+  badgesOf = v
+  return image(BADGE + new URLSearchParams({ username, v }))
+}
+const isReady = image => image.complete && image.naturalWidth > 0
+const drawBadge = (g, username, x, y, size) => {
+  if (username && isReady(badge(username))) g.drawImage(badge(username), x - size / 2, y - size / 2, size, size)
+}
+
+// ---- What the server pushes
+
+const socket = { wanted: new Map(), ws: null, retry: 0 }
+socket.send = command => socket.ws?.readyState === 1 && socket.ws.send(JSON.stringify([command]))
+socket.want = (channel, show) => {
+  if (!socket.wanted.has(channel)) socket.send('subscribe ' + channel)
+  socket.wanted.set(channel, show)
+}
+socket.drop = channel => socket.wanted.delete(channel) && socket.send('unsubscribe ' + channel)
+socket.open = () => {
+  clearTimeout(socket.retry)
+  // A forgotten tab costs the server nothing.
+  if (document.hidden) return
+  // The game's kind of socket: the other one gets every tick, however short.
+  const url = new URL('socket/0/web/websocket', location.href.split('#')[0])
+  url.protocol = url.protocol.replace('http', 'ws')
+  const ws = socket.ws = new WebSocket(url)
+  ws.onmessage = ({ data }) => {
+    if (ws !== socket.ws) return
+    if (data === 'o') {
+      // The whole room comes again.
+      if (!room.replay) clear()
+      return socket.wanted.forEach((_, channel) => socket.send('subscribe ' + channel))
+    }
+    if (data[0] !== 'a') return
+    for (const message of JSON.parse(data.slice(1))) {
+      if (message[0] !== '[') continue
+      const [channel, frame] = JSON.parse(message)
+      socket.wanted.get(channel)?.(frame)
+    }
+  }
+  ws.onclose = () => { if (ws === socket.ws) socket.retry = setTimeout(socket.open, 3000) }
+}
+addEventListener('visibilitychange', () => {
+  if (document.hidden) socket.ws?.close()
+  else if (!(socket.ws?.readyState < 2)) socket.open()
+})
+
+// ---- Canvases
+
+const sized = canvas => {
+  const { clientWidth: width, clientHeight: height } = canvas, scale = devicePixelRatio
+  if (canvas.width !== Math.round(width * scale) || canvas.height !== Math.round(height * scale)) {
+    canvas.width = Math.round(width * scale)
+    canvas.height = Math.round(height * scale)
+  }
+  const g = canvas.getContext('2d')
+  g.setTransform(scale, 0, 0, scale, 0, 0)
+  g.clearRect(0, 0, width, height)
+  return { g, width, height }
+}
+const showTip = (view, event, text) => {
+  const tip = view.querySelector('.tip'), box = view.getBoundingClientRect()
+  tip.hidden = !text
+  tip.textContent = text
+  tip.style.left = Math.min(event.clientX - box.left + 14, box.width - tip.offsetWidth - 4) + 'px'
+  tip.style.top = Math.min(event.clientY - box.top + 14, box.height - tip.offsetHeight - 4) + 'px'
+}
+
+// ---- The world
+
+const world = { rooms: {}, users: {}, time: 0, units: {}, chosen: null, view: null, isFit: true, loaded: 0, fitSize: 8 }
+const mapCanvas = $('#world canvas')
+const position = name => {
+  const [, we, x, ns, y] = name.match(/^([WE])(\d+)([NS])(\d+)$/)
+  return [we === 'E' ? +x : -x - 1, ns === 'S' ? +y : -y - 1]
+}
+const roomAt = (x, y) => (x < 0 ? 'W' + (-x - 1) : 'E' + x) + (y < 0 ? 'N' + (-y - 1) : 'S' + y)
+const nameOf = id => world.users[id]?.username ?? (id === '2' ? 'Invader' : id === '3' ? 'Source Keeper' : 'someone')
+
+const fit = () => {
+  const places = Object.keys(world.rooms).map(position)
+  if (!places.length || !mapCanvas.clientWidth) return
+  const [xs, ys] = [0, 1].map(i => places.map(p => p[i]))
+  const [left, top] = [Math.min(...xs), Math.min(...ys)]
+  const [wide, high] = [Math.max(...xs) - left + 1, Math.max(...ys) - top + 1]
+  const { clientWidth, clientHeight } = mapCanvas
+  const size = Math.min(clientWidth / wide, clientHeight / high)
+  world.isFit = true
+  world.fitSize = size
+  world.view = { size, x: left - (clientWidth / size - wide) / 2, y: top - (clientHeight / size - high) / 2 }
+}
+
+const drawTiles = (g, width, height) => {
+  const { size, x, y } = world.view
+  for (let ty = Math.floor(y / 4) * 4; ty < y + height / size; ty += 4) {
+    for (let tx = Math.floor(x / 4) * 4; tx < x + width / size; tx += 4) {
+      const rooms = Array.from({ length: 16 }, (_, i) => roomAt(tx + i % 4, ty + (i >> 2)))
+      if (!rooms.some(name => world.rooms[name])) continue
+      const tile = image(`assets/map/shard0/zoom2/${rooms[0]}.png`)
+      if (isReady(tile)) g.drawImage(tile, (tx - x) * size, (ty - y) * size, 4 * size, 4 * size)
+    }
+  }
+}
+/** A border only where the land of another player begins. */
+const drawLand = (g, name, { user, level }, left, top) => {
+  const { size } = world.view, [x, y] = position(name)
+  g.globalAlpha = !world.chosen || world.chosen === user ? 1 : .25
+  g.fillStyle = color(user, level ? .28 : .1)
+  g.fillRect(left, top, size, size)
+  g.strokeStyle = color(user)
+  g.lineWidth = Math.max(1, size / 30)
+  g.beginPath()
+  const sides = [[0, -1, 0, 0, 1, 0], [1, 0, 1, 0, 1, 1], [0, 1, 0, 1, 1, 1], [-1, 0, 0, 0, 0, 1]]
+  for (const [dx, dy, x1, y1, x2, y2] of sides) {
+    if (world.rooms[roomAt(x + dx, y + dy)]?.user === user) continue
+    g.moveTo(left + x1 * size, top + y1 * size)
+    g.lineTo(left + x2 * size, top + y2 * size)
+  }
+  g.stroke()
+}
+const drawUnits = (g, name, left, top) => {
+  const cell = world.view.size / 50, dot = Math.max(1.2, cell)
+  for (const [id, places] of Object.entries(world.units[name] ?? {})) {
+    if (!/^(u?\d+|[0-9a-f]{8,})$/.test(id)) continue
+    g.fillStyle = color(id)
+    for (const [x, y] of places) g.fillRect(left + x * cell, top + y * cell, dot, dot)
+  }
+}
+const drawWorld = () => {
+  if ($('#world').hidden || !world.view) return
+  const { g, width, height } = sized(mapCanvas), { size, x, y } = world.view
+  drawTiles(g, width, height)
+  const pulse = .5 + .5 * Math.sin(performance.now() / 200)
+  const shown = Object.entries(world.rooms).map(([name, room]) => {
+    const [rx, ry] = position(name)
+    return [name, room, (rx - x) * size, (ry - y) * size]
+  }).filter(([, , left, top]) => left > -size && top > -size && left < width && top < height)
+  for (const [name, room, left, top] of shown) {
+    if (room.user) drawLand(g, name, room, left, top)
+    drawUnits(g, name, left, top)
+  }
+  g.textAlign = 'center'
+  g.textBaseline = 'middle'
+  for (const [name, room, left, top] of shown) {
+    g.globalAlpha = !world.chosen || world.chosen === room.user ? 1 : .3
+    if (room.level) {
+      drawBadge(g, nameOf(room.user), left + size / 2, top + size / 2, Math.min(size * .5, 48))
+      g.fillStyle = '#fff'
+      g.font = `bold ${size * .2}px system-ui`
+      g.fillText(room.level, left + size * .82, top + size * .84)
+    }
+    g.globalAlpha = 1
+    if (room.fight) {
+      g.strokeStyle = `rgb(255 80 60 / ${pulse})`
+      g.lineWidth = size / 12
+      g.strokeRect(left + size / 24, top + size / 24, size * 11 / 12, size * 11 / 12)
+    }
+    if (size > 70) {
+      g.fillStyle = '#ffffff60'
+      g.font = '11px system-ui'
+      g.fillText(name, left + size / 2, top + 9)
+    }
+  }
+}
+
+const pointed = event => {
+  const box = mapCanvas.getBoundingClientRect(), { size, x, y } = world.view
+  return [x + (event.clientX - box.left) / size, y + (event.clientY - box.top) / size]
+}
+const zoom = (event, factor) => {
+  const { view } = world, [x, y] = pointed(event)
+  const size = Math.min(Math.max(400, world.fitSize), Math.max(Math.min(8, world.fitSize), view.size * factor))
+  world.isFit = false
+  world.view = { size, x: x - (x - view.x) * view.size / size, y: y - (y - view.y) * view.size / size }
+}
+mapCanvas.onwheel = event => {
+  event.preventDefault()
+  if (world.view) zoom(event, Math.exp(-event.deltaY / 500))
+}
+let drag = null
+const fingers = new Map()
+const spread = () => {
+  const [a, b] = [...fingers.values()]
+  return { clientX: (a.clientX + b.clientX) / 2, clientY: (a.clientY + b.clientY) / 2, far: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) }
+}
+mapCanvas.onpointerdown = event => {
+  if (!world.view || event.button) return
+  fingers.set(event.pointerId, event)
+  drag = { x: event.clientX, y: event.clientY, view: world.view, moved: fingers.size > 1 }
+  mapCanvas.setPointerCapture(event.pointerId)
+}
+mapCanvas.onpointermove = event => {
+  if (!world.view) return
+  const before = fingers.size === 2 && spread().far
+  if (fingers.has(event.pointerId)) fingers.set(event.pointerId, event)
+  if (before !== false && fingers.has(event.pointerId)) return zoom(spread(), spread().far / (before || 1))
+  if (drag && fingers.size < 2) {
+    const dx = event.clientX - drag.x, dy = event.clientY - drag.y
+    drag.moved ||= Math.hypot(dx, dy) > 5
+    const { size, x, y } = drag.view
+    if (drag.moved) {
+      world.isFit = false
+      world.view = { size, x: x - dx / size, y: y - dy / size }
+    }
+    return
+  }
+  const name = roomAt(...pointed(event).map(Math.floor)), room = world.rooms[name]
+  const owner = room?.user && `\n${nameOf(room.user)}, ${room.level ? 'level ' + room.level : 'reserved'}`
+  showTip($('#world'), event, room && name + (owner ?? ''))
+}
+mapCanvas.onpointerup = mapCanvas.onpointercancel = event => {
+  const isClick = event.type === 'pointerup' && drag && !drag.moved
+  fingers.delete(event.pointerId)
+  const [left] = fingers.values()
+  drag = left ? { x: left.clientX, y: left.clientY, view: world.view, moved: true } : null
+  if (!isClick) return
+  const name = roomAt(...pointed(event).map(Math.floor))
+  if (world.rooms[name]) location.hash = name
+}
+mapCanvas.onpointerleave = event => showTip($('#world'), event, '')
+$('#fit').onclick = fit
+
+const loadWorld = async () => {
+  const { rooms, users, time, tickMs } = await get('api/world-map')
+  // The server went on with a new world.
+  if (time < world.loaded) return location.reload()
+  Object.assign(world, { rooms, users, time: Math.max(world.time, time), loaded: time })
+  if (!world.view) fit()
+  const owners = new Set(Object.values(rooms).filter(r => r.level).map(r => r.user))
+  $('#status').textContent =
+    `tick ${time.toLocaleString()} · ${(tickMs / 1000).toFixed(tickMs < 1000 ? 2 : 1)} s each · ${owners.size} players on the map`
+  syncUnits()
+  showFights()
+}
+/** Only of rooms in view that belong to someone: the server sends each whole, many times a second. */
+const syncUnits = () => {
+  const rooms = Object.keys(world.rooms).filter(name => {
+    if ($('#world').hidden || !world.view || !world.rooms[name].user) return false
+    const { size, x, y } = world.view, [rx, ry] = position(name)
+    return size > 15 && rx > x - 1 && ry > y - 1 && rx < x + mapCanvas.clientWidth / size && ry < y + mapCanvas.clientHeight / size
+  })
+  const wanted = new Set(rooms.map(name => 'roomMap2:shard0/' + name))
+  for (const channel of [...socket.wanted.keys()]) {
+    if (!channel.startsWith('roomMap2:') || wanted.has(channel)) continue
+    socket.drop(channel)
+    delete world.units[channel.split('/')[1]]
+  }
+  for (const name of rooms) socket.want('roomMap2:shard0/' + name, frame => { world.units[name] = frame })
+}
+
+// ---- One room
+
+const room = { name: null, objects: {}, before: {}, users: {}, time: 0, at: 0, pace: 1000, replay: null, missedAt: -Infinity }
+const roomCanvas = $('#room canvas')
+const SPEEDS = [1, 3, 10]
+let speed = 0
+
+const merge = (objects, changes) => {
+  for (const [id, change] of Object.entries(changes)) {
+    if (!change) delete objects[id]
+    else if (!objects[id]) objects[id] = change
+    else {
+      const next = { ...objects[id] }
+      for (const [key, value] of Object.entries(change)) {
+        const nested = value && next[key] && [value, next[key]].every(v => typeof v === 'object' && !Array.isArray(v))
+        next[key] = nested ? { ...next[key], ...value } : value
+      }
+      objects[id] = next
+    }
+  }
+}
+/** `isWhole`: what is not in `changes` is gone. */
+const advance = (changes, time, isWhole = false) => {
+  const now = performance.now()
+  if (room.at) room.pace = Math.min(3000, Math.max(50, now - room.at))
+  room.at = now
+  room.before = Object.fromEntries(Object.entries(room.objects).map(([id, { x, y }]) => [id, { x, y }]))
+  if (isWhole) room.objects = {}
+  merge(room.objects, changes)
+  room.time = time
+  showTime()
+}
+const showTime = () => {
+  const seek = $('#seek')
+  seek.max = world.time
+  seek.min = Math.max(0, world.time - 2000)
+  $('#live').classList.toggle('on', !room.replay)
+  $('#speed').hidden = !room.replay
+  // Being dragged.
+  if (seek.matches(':active')) return
+  seek.value = room.replay ? room.time : world.time
+  const missed = performance.now() - room.missedAt < 4000
+  $('#at').textContent = missed ? 'no replay of then' : 'tick ' + room.time.toLocaleString()
+}
+
+const channel = () => 'room:shard0/' + room.name
+const clear = () => Object.assign(room, { objects: {}, before: {}, at: 0 })
+const goLive = () => {
+  clearTimeout(room.replay?.timer)
+  room.replay = null
+  socket.drop(channel())
+  clear()
+  socket.want(channel(), ({ objects, users, gameTime }) => {
+    Object.assign(room.users, users)
+    world.time = Math.max(world.time, gameTime ?? 0)
+    advance(objects ?? {}, gameTime ?? world.time)
+  })
+  showTime()
+}
+const chunk = base => get(`room-history/shard0/${room.name}/${base}.json`).catch(() => null)
+const replayFrom = async time => {
+  clearTimeout(room.replay?.timer)
+  socket.drop(channel())
+  const replay = room.replay = { timer: 0 }, name = room.name
+  const isOver = () => room.replay !== replay || room.name !== name
+  let base = Math.floor(time / 20) * 20, ticks = (await chunk(base))?.ticks
+  if (isOver()) return
+  if (!(time in (ticks ?? {}))) {
+    room.missedAt = performance.now()
+    return goLive()
+  }
+  clear()
+  for (let t = base; t < time; t++) merge(room.objects, ticks[t] ?? {})
+  const step = async () => {
+    if (time >= base + 20) {
+      base += 20
+      ticks = (await chunk(base))?.ticks
+      if (isOver()) return
+    }
+    // Nothing is recorded of now, nor of a room where nothing moves.
+    if (!ticks || !(time in ticks)) return goLive()
+    advance(ticks[time], time, time === base)
+    time++
+    replay.timer = setTimeout(step, 1000 / SPEEDS[speed])
+  }
+  step()
+}
+
+const STRUCTURES = {
+  extension: '#d9b84a', tower: '#cfd6e4', storage: '#d9b84a', terminal: '#7fb8ff', container: '#a98d4f', link: '#8fe0d0',
+  lab: '#c08bff', factory: '#d88a5a', observer: '#9aa4b5', nuker: '#ff6b6b', powerSpawn: '#ff5470', extractor: '#777f8c',
+  portal: '#5b7cff', powerBank: '#ff3355', invaderCore: '#e0533d', keeperLair: '#444', terminalNode: '#7fb8ff',
+}
+const BEAMS = {
+  attack: '#ff4d3d', rangedAttack: '#5f8dff', heal: '#56e06f', rangedHeal: '#56e06f', build: '#ffe066', repair: '#ffe066',
+  upgradeController: '#ffe066', reserveController: '#c08bff', attackController: '#ff4d3d', harvest: '#ffffff80', transferEnergy: '#8fe0d0',
+}
+const circle = (g, x, y, r) => { g.beginPath(); g.arc(x, y, r, 0, 7) }
+const fullness = ({ store, storeCapacity, storeCapacityResource }) => {
+  const sum = all => Object.values(all ?? {}).reduce((a, b) => a + (b ?? 0), 0)
+  return Math.min(1, sum(store) / (storeCapacity || sum(storeCapacityResource) || 1))
+}
+
+const drawRoads = (g, objects) => {
+  const roads = new Set(objects.filter(o => o.type === 'road').map(o => o.x + o.y * 50))
+  g.strokeStyle = g.fillStyle = '#5a606b'
+  g.lineWidth = .3
+  g.lineCap = 'round'
+  g.beginPath()
+  for (const at of roads) {
+    const x = at % 50, y = Math.floor(at / 50)
+    g.moveTo(x, y)
+    g.lineTo(x, y)
+    for (const [dx, dy] of [[1, 0], [0, 1], [1, 1], [-1, 1]]) {
+      if (x + dx < 0 || x + dx > 49 || !roads.has(x + dx + (y + dy) * 50)) continue
+      g.moveTo(x, y)
+      g.lineTo(x + dx, y + dy)
+    }
+  }
+  g.stroke()
+}
+const drawThing = (g, o) => {
+  const { type, x, y } = o
+  g.fillStyle = STRUCTURES[type] ?? '#888'
+  g.strokeStyle = color(o.user)
+  g.lineWidth = .12
+  if (type === 'constructedWall') {
+    g.fillStyle = '#3c424d'
+    g.fillRect(x - .5, y - .5, 1, 1)
+  } else if (type === 'rampart') {
+    g.fillStyle = color(o.user, .22)
+    g.fillRect(x - .5, y - .5, 1, 1)
+  } else if (type === 'source') {
+    g.fillStyle = '#ffe066'
+    g.shadowColor = '#ffe066'
+    g.shadowBlur = 12
+    g.fillRect(x - .3, y - .3, .6, .6)
+    g.shadowBlur = 0
+  } else if (type === 'mineral' || type === 'deposit') {
+    circle(g, x, y, .5)
+    g.fillStyle = '#e8ecf3'
+    g.fill()
+    g.fillStyle = '#14161a'
+    g.font = 'bold .6px system-ui'
+    g.fillText(o.mineralType ?? '◆', x, y + .04)
+  } else if (type === 'controller') {
+    circle(g, x, y, .75)
+    g.fillStyle = '#1b1e24'
+    g.fill()
+    g.stroke()
+    g.fillStyle = '#fff'
+    g.font = 'bold .8px system-ui'
+    g.fillText(o.level || '', x, y + .05)
+  } else if (type === 'spawn') {
+    circle(g, x, y, .7)
+    g.fillStyle = '#1b1e24'
+    g.fill()
+    g.stroke()
+    circle(g, x, y, .42)
+    g.fillStyle = '#ffe066'
+    g.globalAlpha = o.spawning ? .6 + .4 * Math.sin(performance.now() / 150) : .3 + .7 * fullness(o)
+    g.fill()
+    g.globalAlpha = 1
+  } else if (type === 'extension' || type === 'lab' || type === 'tower' || type === 'link') {
+    circle(g, x, y, .38)
+    g.fillStyle = '#1b1e24'
+    g.fill()
+    g.stroke()
+    circle(g, x, y, .3 * Math.sqrt(fullness(o)))
+    g.fillStyle = STRUCTURES[type]
+    g.fill()
+  } else if (type === 'constructionSite') {
+    circle(g, x, y, .3)
+    g.globalAlpha = .7
+    g.stroke()
+    g.globalAlpha = 1
+  } else if (type === 'tombstone' || type === 'ruin') {
+    g.strokeStyle = '#8b93a180'
+    g.strokeRect(x - .2, y - .25, .4, .5)
+  } else if (type === 'nuke') {
+    circle(g, x, y, 1 + Math.sin(performance.now() / 200) * .5)
+    g.strokeStyle = '#ff3355'
+    g.stroke()
+  } else if (o.resourceType) {
+    circle(g, x, y, .18)
+    g.fillStyle = o.resourceType === 'energy' ? '#ffe066' : '#e8ecf3'
+    g.fill()
+  } else {
+    const r = type === 'storage' || type === 'terminal' || type === 'powerBank' ? .6 : .38
+    g.beginPath()
+    g.roundRect(x - r, y - r, 2 * r, 2 * r, .15)
+    g.fill()
+    if (o.user) g.stroke()
+  }
+}
+const drawCreep = (g, o, { x, y }) => {
+  circle(g, x, y, .48)
+  g.fillStyle = '#0b0c0e'
+  g.fill()
+  drawBadge(g, room.users[o.user]?.username ?? world.users[o.user]?.username, x, y, .66)
+  g.strokeStyle = color(o.user)
+  g.lineWidth = .13
+  g.stroke()
+  if (o.hits < o.hitsMax) {
+    g.beginPath()
+    g.arc(x, y, .62, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * o.hits / o.hitsMax)
+    g.strokeStyle = '#56e06f'
+    g.stroke()
+  }
+}
+const drawActions = (g, o, from, fade) => {
+  for (const [action, target] of Object.entries(o.actionLog ?? {})) {
+    if (!target) continue
+    if (action === 'say') {
+      g.font = '.7px system-ui'
+      const width = g.measureText(target.message).width + .5
+      g.fillStyle = '#f2f4f8'
+      g.beginPath()
+      g.roundRect(from.x - width / 2, from.y - 1.6, width, .9, .2)
+      g.fill()
+      g.fillStyle = '#14161a'
+      g.fillText(target.message, from.x, from.y - 1.12)
+    } else if (action === 'rangedMassAttack') {
+      circle(g, from.x, from.y, 3 * (1 - fade) + .5)
+      g.strokeStyle = BEAMS.rangedAttack
+      g.globalAlpha = fade
+      g.stroke()
+    } else if (BEAMS[action] && target.x !== undefined) {
+      g.strokeStyle = BEAMS[action]
+      g.globalAlpha = fade
+      g.lineWidth = .16
+      g.beginPath()
+      g.moveTo(from.x, from.y)
+      g.lineTo(target.x, target.y)
+      g.stroke()
+    }
+    g.globalAlpha = 1
+  }
+}
+const drawRoom = () => {
+  if ($('#room').hidden) return
+  const { g, width, height } = sized(roomCanvas), size = Math.min(width, height) / 50
+  g.translate((width - 50 * size) / 2, (height - 50 * size) / 2)
+  g.scale(size, size)
+  g.imageSmoothingEnabled = false
+  const terrain = image(`assets/map/shard0/${room.name}.png`)
+  if (isReady(terrain)) g.drawImage(terrain, 0, 0, 50, 50)
+  g.imageSmoothingEnabled = true
+  g.translate(.5, .5)
+  g.textAlign = 'center'
+  g.textBaseline = 'middle'
+  const isCreep = o => o.type === 'creep' || o.type === 'powerCreep'
+  const objects = Object.entries(room.objects), all = objects.map(([, o]) => o)
+  drawRoads(g, all)
+  const done = Math.min(1, (performance.now() - room.at) / room.pace)
+  const isLast = o => o.type === 'rampart'
+  const things = all.filter(o => !isCreep(o) && o.type !== 'road').sort((a, b) => isLast(a) - isLast(b))
+  things.forEach(o => drawThing(g, o))
+  const place = ([id, o]) => {
+    const from = room.before[id] ?? o
+    // Not across the room to an exit on the other side.
+    if (Math.hypot(o.x - from.x, o.y - from.y) > 2) return o
+    return { x: from.x + (o.x - from.x) * done, y: from.y + (o.y - from.y) * done }
+  }
+  const creeps = objects.filter(([, o]) => isCreep(o) && !o.spawning).map(entry => [entry[1], place(entry)])
+  creeps.forEach(([o, at]) => drawCreep(g, o, at))
+  creeps.forEach(([o, at]) => drawActions(g, o, at, 1 - done))
+  things.forEach(o => drawActions(g, o, o, 1 - done))
+}
+
+roomCanvas.onpointermove = event => {
+  const box = roomCanvas.getBoundingClientRect(), size = Math.min(box.width, box.height) / 50
+  const x = Math.floor((event.clientX - box.left - (box.width - 50 * size) / 2) / size)
+  const y = Math.floor((event.clientY - box.top - (box.height - 50 * size) / 2) / size)
+  const here = Object.values(room.objects).filter(o => o.x === x && o.y === y)
+  showTip($('#room'), event, here.map(o => [
+    o.type + (o.level ? ' ' + o.level : ''),
+    o.user && 'of ' + (room.users[o.user]?.username ?? nameOf(o.user)),
+    o.hits && `${o.hits.toLocaleString()} hits`,
+    ...Object.entries(o.store ?? {}).filter(([, n]) => n).map(([what, n]) => `${n.toLocaleString()} ${what}`),
+  ].filter(Boolean).join(', ')).join('\n'))
+}
+roomCanvas.onpointerleave = event => showTip($('#room'), event, '')
+
+const showPlace = () => {
+  const name = location.hash.slice(1), isRoom = /^[WE]\d+[NS]\d+$/.test(name)
+  if (room.name) {
+    clearTimeout(room.replay?.timer)
+    socket.drop(channel())
+  }
+  $('#world').hidden = isRoom
+  $('#room').hidden = !isRoom
+  document.title = isRoom ? name + ' · overtick' : 'overtick'
+  Object.assign(room, { name: isRoom ? name : null, replay: null, users: {}, missedAt: -Infinity })
+  clear()
+  syncUnits()
+  if (world.isFit) fit()
+  if (!isRoom) return
+  $('#name').textContent = name
+  showOwner()
+  goLive()
+}
+const showOwner = () => {
+  const { user, level } = world.rooms[room.name] ?? {}
+  $('#owner').replaceChildren(...user ? [player(user), level ? ` level ${level}` : ' reserved'] : [])
+}
+$('#back').onclick = () => { location.hash = '' }
+$('#live').onclick = goLive
+$('#seek').oninput = () => { $('#at').textContent = 'tick ' + (+$('#seek').value).toLocaleString() }
+$('#seek').onchange = () => { stopTour(); replayFrom(+$('#seek').value) }
+$('#speed').onclick = () => {
+  speed = (speed + 1) % SPEEDS.length
+  $('#speed').textContent = SPEEDS[speed] + '×'
+}
+addEventListener('hashchange', () => {
+  if (tour && location.hash !== tour.stop) stopTour()
+  showPlace()
+})
+addEventListener('keydown', event => { if (event.key === 'Escape') $('#back').click() })
+
+// ---- Beside the map
+
+const player = id => {
+  const span = document.createElement('span'), name = nameOf(id)
+  span.append(badge(name).cloneNode(), name)
+  return span
+}
+const showFights = () => {
+  const fights = Object.entries(world.rooms).filter(([, r]) => r.fight), table = $('#fights table')
+  $('#fights').hidden = !fights.length
+  table.replaceChildren()
+  for (const [name, { fight }] of fights) {
+    const row = table.insertRow()
+    row.insertCell().append(name)
+    row.insertCell().append(...fight.flatMap((id, i) => i ? [' vs ', player(id)] : [player(id)]))
+    row.onclick = () => { location.hash = name }
+  }
+}
+const UNITS = { world: 'Control points', power: 'Power', season: 'Score' }
+let mode = 'world'
+const loadRanks = async () => {
+  const list = [], users = {}, shown = mode
+  for (let page; !page || page.list.length; list.push(...page.list)) {
+    page = await get('api/leaderboard/list?' + new URLSearchParams({ mode, offset: list.length }))
+    Object.assign(users, page.users)
+  }
+  if (shown !== mode) return
+  const rows = list.map(({ rank, user, score }) => {
+    const row = document.createElement('tr'), dot = document.createElement('span')
+    const image = badge(users[user].username).cloneNode()
+    dot.className = 'dot'
+    dot.style.background = color(user)
+    row.insertCell().append(rank + 1)
+    row.insertCell().append(dot, image, users[user].username)
+    row.insertCell().append(score.toLocaleString())
+    row.classList.toggle('on', world.chosen === user)
+    row.onclick = () => {
+      world.chosen = world.chosen === user ? null : user
+      loadRanks()
+      location.hash = ''
+    }
+    return row
+  })
+  const head = document.createElement('tr')
+  head.className = 'dim'
+  for (const title of ['', 'Player', UNITS[mode]]) head.insertCell().append(title)
+  $('#ranks').replaceChildren(head, ...rows)
+}
+for (const button of document.querySelectorAll('#modes button')) {
+  button.onclick = () => {
+    mode = button.dataset.mode
+    document.querySelectorAll('#modes button').forEach(b => b.classList.toggle('on', b === button))
+    loadRanks()
+  }
+}
+
+let tour = null
+const nextStop = () => {
+  if (document.hidden) return
+  const names = Object.keys(world.rooms), others = names.filter(name => name !== room.name)
+  const pick = list => list[Math.floor(Math.random() * list.length)]
+  const next = pick(others.filter(name => world.rooms[name].fight)) ?? pick(others.filter(name => world.rooms[name].level))
+  if (!next) return
+  tour.stop = '#' + next
+  // Not a step for the browser's way back.
+  location.replace(tour.stop)
+}
+const stopTour = () => {
+  clearInterval(tour?.timer)
+  tour = null
+  $('#tour').classList.remove('on')
+}
+$('#tour').onclick = () => {
+  if (tour) return stopTour()
+  tour = { timer: setInterval(nextStop, 20000) }
+  $('#tour').classList.add('on')
+  nextStop()
+}
+
+const every = (ms, load) => {
+  let isRunning = false
+  const run = async () => {
+    if (document.hidden || isRunning) return
+    isRunning = true
+    await load().catch(error => console.warn(error))
+    isRunning = false
+  }
+  run()
+  setInterval(run, ms)
+}
+const draw = () => {
+  requestAnimationFrame(draw)
+  drawWorld()
+  drawRoom()
+}
+socket.open()
+showPlace()
+every(3000, async () => { await loadWorld(); if (room.name) showOwner() })
+every(15000, loadRanks)
+setInterval(syncUnits, 500)
+addEventListener('resize', () => { if (world.isFit) fit() })
+draw()
+</script>

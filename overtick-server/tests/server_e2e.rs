@@ -2389,6 +2389,60 @@ async fn leaderboards_rank_who_has_scored() {
 }
 
 #[compio::test]
+async fn the_web_page_gets_the_map_without_an_account() {
+    let creep = |id: &str, user: &str| {
+        json!({
+            "_id": id, "type": "creep", "x": 5, "y": 5, "name": id, "user": user, "hits": 100,
+            "hitsMax": 100, "body": [{ "type": "attack", "hits": 100 }], "store": {}, "ageTime": 900,
+        })
+    };
+    let controller = json!({ "_id": "c1", "type": "controller", "x": 9, "y": 9 });
+    let (mut owned, mut reserved) = (controller.clone(), controller);
+    owned.insert("user", "alice").unwrap();
+    owned.insert("level", 3).unwrap();
+    reserved.insert("level", 0).unwrap();
+    reserved.insert("reservation", json!({ "user": "bob", "endTime": 5000 })).unwrap();
+    let saved = overtick_engine::load_screeps_world_str(
+        &json!({
+            "gameTime": 100,
+            "users": { "alice": "alice", "bob": "bob" },
+            "rooms": [
+                { "name": "W0N0", "objects": [] },
+                { "name": "W1N1", "objects": [owned.clone(), creep("a1", "alice"), creep("a2", "bob")] },
+                { "name": "W2N1", "objects": [reserved, creep("a3", "bob"), creep("a4", "2")] },
+                { "name": "W3N1", "objects": [owned, creep("a5", "2"), creep("a6", "bob"), creep("a7", "alice")] },
+            ],
+        })
+        .encode(),
+    )
+    .unwrap();
+    let mut world = saved.world;
+    for room in world.rooms.values_mut().filter(|room| room.creeps.len() > 1) {
+        let [by, target] = [room.creeps[0].id, room.creeps[1].id];
+        room.events.push(overtick_types::RoomEvent {
+            object_id: by,
+            kind: overtick_types::EventKind::Attack {
+                target_id: target,
+                damage: 30,
+                attack_type: overtick_types::AttackType::Melee,
+            },
+        });
+    }
+    let app = build_router(ServerState::new(world, None, ServerConfig::default()).unwrap());
+
+    let map = get_json(&app, "/api/world-map").await;
+    let [alice, bob] = ["alice", "bob"].map(|name| format!("u{}", saved.user_ids[name].0));
+    assert_eq!(map["rooms"]["W0N0"], json!({}));
+    assert_eq!(map["rooms"]["W2N1"], json!({ "user": bob.as_str(), "level": 0 }));
+    let w1n1 = &map["rooms"]["W1N1"];
+    assert_eq!((w1n1["user"].as_str(), w1n1["level"].as_u64()), (Some(alice.as_str()), Some(3)));
+    assert_eq!(w1n1["fight"].as_array().map(Vec::len), Some(2));
+    let w3n1 = &map["rooms"]["W3N1"];
+    assert!(w3n1.get("fight").is_none(), "the invader attacks one of two allies: {w3n1}");
+    assert_eq!(map["users"][bob.as_str()]["username"], "bob");
+}
+
+#[compio::test]
 async fn season12_ranks_who_sold_commodities() {
     let mut world = World::new(1);
     for (id, name, score) in

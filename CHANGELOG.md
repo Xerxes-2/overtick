@@ -13,6 +13,8 @@ What a bot or a server owner has to change, newest first.
 - A player you do know who has only a password can come back only with a token from
   `overtick admin token NAME`: Steam would make them a new account.
 - `--load-password` is refused beside a `STEAM_KEY`: unset one of them.
+- The web page at `http://HOST:21025/` shows the map and each room live, with replays, beside the
+  leaderboard. No account is needed, so whoever can open the page sees every base.
 - `overtick admin perf` shows where the time of a tick goes, what each bot takes, and what the machine
   has left.
 

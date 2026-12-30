@@ -1825,7 +1825,7 @@ impl ServerState {
         self.alloc_socket_id(false)
     }
 
-    /// Of all clients, only the game speaks SockJS.
+    /// Of all clients, only the game and the web page speak SockJS.
     pub(crate) fn alloc_socket_id(&self, sockjs: bool) -> u64 {
         let hub = if sockjs { &self.inner.hubs.game } else { &self.inner.hubs.tools };
         hub.lock().map_or(0, |mut h| h.alloc_client_id())

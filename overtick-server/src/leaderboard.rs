@@ -1,4 +1,4 @@
-use axum::{Router, extract::State, http::HeaderMap, response::Html, routing::get};
+use axum::{Router, extract::State, http::HeaderMap, routing::get};
 use overtick_engine::{UserState, World};
 use serde::Deserialize;
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
@@ -27,7 +27,6 @@ pub(crate) fn mount_leaderboard_routes(
         router
     };
     router
-        .route("/", get(page))
         .route("/api/leaderboard/list", get(api_leaderboard_list))
         .route("/api/leaderboard/find", get(api_leaderboard_find))
         .route("/api/leaderboard/seasons", get(api_leaderboard_seasons))
@@ -133,15 +132,6 @@ async fn api_leaderboard_find(
 
 async fn api_leaderboard_seasons() -> Json<Value> {
     Json(json!({ "ok": 1, "seasons": [{ "_id": SEASON, "name": "This world" }] }))
-}
-
-async fn page(State(state): State<ServerState>) -> Html<String> {
-    let season = if state.config().enable_season12 {
-        "<h1>Season score</h1>\n<table data-mode=\"season\"><tr><th>Rank<th>Player<th>Score</table>"
-    } else {
-        ""
-    };
-    Html(include_str!("leaderboard.html").replace("<!-- season -->", season))
 }
 
 #[derive(Deserialize)]

@@ -283,7 +283,7 @@ fn perf(p: &Performance) -> String {
     let _ = write!(
         out,
         "\nfastest possible: {fastest} ticks per second\n\
-         rooms: {} active of {}\nconnections: {} of the game, {} of tools\n\
+         rooms: {} active of {}\nconnections: {} of the game and the web page, {} of tools\n\
          load: {load} on {} CPUs\nmemory: server {} MiB, available {} MiB\n\
          database: {} MiB, disk has {} MiB free, last save took {save}\n\n{}",
         p.active_rooms,
