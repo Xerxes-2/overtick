@@ -2930,6 +2930,34 @@ fn run_js(world: &World, user: UserId, src: &str) -> overtick_runtime_v8::V8Tick
     bot.run_tick(world, user).unwrap()
 }
 
+#[test]
+fn structures_that_are_off_room_status_and_score_reach_the_bot() {
+    let (mut world, user) = runtime_parity_world(1);
+    let home: RoomName = "W0N0".parse().unwrap();
+    let extension = |id, off| Structure {
+        id: ObjId::from_u64(id),
+        pos: Pos::new(30, id as u8 - 90).unwrap(),
+        owner: Some(user),
+        hits: 1000,
+        hits_max: 1000,
+        store: Store::with_resource_capacity(ResourceType::Energy, 50),
+        off,
+        data: StructureData::Extension,
+    };
+    let room = world.rooms.get_mut(&home).unwrap();
+    room.structures.extend([extension(120, false), extension(121, true)]);
+    world.set_room_status(home, overtick_types::RoomStatusKind::Novice, Some(9));
+    world.season12_scores.insert(user, 7);
+    let src = r"
+    module.exports.loop = function() {
+      const { status, timestamp } = Game.map.getRoomStatus('W0N0');
+      console.log(Game.rooms.W0N0.energyCapacityAvailable, status, timestamp, Game.season12.score);
+    };
+    ";
+    let res = run_js(&world, user, src);
+    assert_eq!(res.output.logs, ["350 novice 9 7"]);
+}
+
 /// A bot can replace `JSON`, so what the shim sends is not what it meant to send.
 #[test]
 fn a_position_off_the_room_is_refused_however_it_is_sent() {

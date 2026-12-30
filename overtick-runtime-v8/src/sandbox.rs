@@ -182,7 +182,6 @@ impl V8BotInstance {
             )));
         }
         let input = TickInput {
-            snapshot_json: simd_json::to_string(&snapshot)?,
             snapshot,
             console: console_commands.to_vec(),
             raw_memory,

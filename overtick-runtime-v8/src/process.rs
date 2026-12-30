@@ -278,13 +278,11 @@ fn decode_start(bytes: &[u8]) -> Result<(BTreeMap<String, JsModule>, V8SandboxCo
 }
 
 fn encode_input(input: &TickInput, with_terrains: bool) -> Result<Vec<u8>, V8Error> {
-    // For the checks of the host, which would take much longer to read the JSON.
     let snapshot = postcard::to_allocvec(&input.snapshot).map_err(unreadable)?;
-    let len = snapshot.len() + input.snapshot_json.len() + input.raw_memory.len() + 4096;
+    let len = snapshot.len() + input.raw_memory.len() + 4096;
     let mut buf = Vec::with_capacity(len);
     let mut w = Writer::new(&mut buf);
     w.bytes(&snapshot);
-    w.str(&input.snapshot_json);
     write_strings(&mut w, &input.console);
     w.bytes(&input.raw_memory);
     w.opt_str(input.inter_shard_memory.as_deref());
@@ -322,7 +320,6 @@ fn decode_input(
     let read_rest = || {
         Ok(TickInput {
             snapshot,
-            snapshot_json: r.string()?,
             console: r.vec(Reader::string)?,
             raw_memory: r.bytes()?.to_vec(),
             inter_shard_memory: r.opt(Reader::string)?,
@@ -580,7 +577,6 @@ mod tests {
             sum_price_milli_sq: 25_000_000_000_000_000_000,
         });
         let input = TickInput {
-            snapshot_json: simd_json::to_string(&snapshot).unwrap(),
             snapshot,
             console: Vec::new(),
             raw_memory: Vec::new(),

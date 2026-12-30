@@ -13,6 +13,7 @@ mod memory;
 mod process;
 mod protocol;
 pub mod sandbox;
+mod snapshot_json;
 mod watchdog;
 
 pub use config::{

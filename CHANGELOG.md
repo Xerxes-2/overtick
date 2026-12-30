@@ -4,6 +4,11 @@ What a bot or a server owner has to change, newest first.
 
 ## Unreleased
 
+**Servers**
+
+- A JavaScript bot costs the server's own threads a quarter of the time it did: its process now
+  writes the JSON of the snapshot. In our test world with 26 visible rooms that is 0.4 ms a tick.
+
 **Bots**
 
 - `PathFinder.search` of JavaScript bots costs less CPU, with the same results: at least

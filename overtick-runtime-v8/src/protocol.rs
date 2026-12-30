@@ -8,8 +8,6 @@ use crate::config::V8TickOutcome;
 
 pub(crate) struct TickInput {
     pub snapshot: TickSnapshot,
-    /// `snapshot` as the shim reads it.
-    pub snapshot_json: String,
     pub console: Vec<String>,
     pub raw_memory: Vec<u8>,
     pub inter_shard_memory: Option<String>,

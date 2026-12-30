@@ -15,6 +15,7 @@ use crate::{
     intents::IntentQueue,
     memory::{WASM_PAGE_BYTES, buffer_allocator, check_memory},
     protocol::{TickInput, TickReport},
+    snapshot_json::snapshot_json,
     watchdog::Watchdog,
 };
 
@@ -86,6 +87,7 @@ impl BotIsolate {
     }
 
     pub(crate) fn run(&mut self, input: TickInput) -> Result<TickReport, V8Error> {
+        let snapshot_json = snapshot_json(&input.snapshot)?;
         let console_json = simd_json::to_string(&input.console)?;
         let tick_limit = cpu_tick_limit(input.cpu_bucket, self.config.cpu_limit);
         let wall_ms = self.config.timeout_ms;
@@ -112,7 +114,7 @@ impl BotIsolate {
         let heap = HeapGuard::enter(&self.isolate);
         let outcome = run_guarded(self, cpu_loop_timeout_ms(tick_limit), wall_ms, |st| {
             let run_tick = st.run_tick.clone();
-            invoke_shim(st, &run_tick, &[&input.snapshot_json, &console_json])
+            invoke_shim(st, &run_tick, &[&snapshot_json, &console_json])
         });
         let halted = self
             .isolate
