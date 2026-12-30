@@ -41,12 +41,18 @@ fn locked() {
     assert_eq!(Command::new(exe).spawn().unwrap_err().kind(), refused);
     assert_eq!(thread::Builder::new().spawn(|| ()).unwrap_err().kind(), refused);
     assert!(rustix::process::kill_process(getpid(), Signal::KILL).is_err());
-    assert!(Vec::<u8>::new().try_reserve_exact(3 << 30).is_err());
-    for uncounted in [libc::MAP_SHARED, libc::MAP_PRIVATE | libc::MAP_GROWSDOWN] {
-        let flags = uncounted | libc::MAP_ANONYMOUS;
+    // Not through `malloc`: the one that may come with V8 ends the process instead of failing.
+    // `Resource::Data` does not count the last two.
+    for (mapping, len, error) in [
+        (libc::MAP_PRIVATE, 3 << 30, ErrorKind::OutOfMemory),
+        (libc::MAP_SHARED, 4096, refused),
+        (libc::MAP_PRIVATE | libc::MAP_GROWSDOWN, 4096, refused),
+    ] {
+        let flags = mapping | libc::MAP_ANONYMOUS;
         // SAFETY: the kernel picks an address that nothing uses.
-        let page = unsafe { libc::mmap(ptr::null_mut(), 4096, 3, flags, -1, 0) };
-        assert_eq!(page, libc::MAP_FAILED);
+        let memory = unsafe { libc::mmap(ptr::null_mut(), len, 3, flags, -1, 0) };
+        assert_eq!(memory, libc::MAP_FAILED);
+        assert_eq!(io::Error::last_os_error().kind(), error);
     }
     // SAFETY: refused, and there is no memory at zero.
     assert_eq!(unsafe { libc::madvise(ptr::null_mut(), 4096, libc::MADV_HWPOISON) }, -1);

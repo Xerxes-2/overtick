@@ -21,6 +21,10 @@ thiserror.workspace = true
 v8.workspace = true
 wasmparser.workspace = true
 
+# Where `rusty_v8` publishes such a build. A source build of V8 takes hours.
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))'.dependencies]
+v8 = { workspace = true, features = ["v8_enable_pointer_compression"] }
+
 [target.'cfg(unix)'.dependencies]
 postcard.workspace = true
 signal-hook.workspace = true

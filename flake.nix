@@ -133,17 +133,20 @@
           target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
           lock = pkgs.lib.importTOML ./Cargo.lock;
           version = (pkgs.lib.findFirst (p: p.name == "v8") null lock.package).version;
+          # As in `overtick-runtime-v8/Cargo.toml`.
+          suffix = if target == "aarch64-unknown-linux-gnu" then "" else "_ptrcomp";
+          file = "librusty_v8${suffix}_release_${target}.a.gz";
         in
         pkgs.fetchurl {
           # With the version in its name, a stale hash fails instead of reusing the old file.
-          name = "v8-${version}-${target}.a.gz";
-          url = "https://github.com/denoland/rusty_v8/releases/download/v${version}/librusty_v8_release_${target}.a.gz";
+          name = "v8-${version}-${file}";
+          url = "https://github.com/denoland/rusty_v8/releases/download/v${version}/${file}";
           hash =
             {
-              x86_64-unknown-linux-gnu = "sha256-xRgrabVTDaF9CGqZ3rWVUJr0OcwmzDYScTCH69dbeJQ=";
+              x86_64-unknown-linux-gnu = "sha256-njN4erpj35q+LiWrh5sRCGGrtY39BjIosqvopiGJc3U=";
               aarch64-unknown-linux-gnu = "sha256-y6CEKDhcvNf2Lg69R2RqZWVjctbnYjVvchLLDV36++c=";
-              x86_64-apple-darwin = "sha256-ffg5fR5RYjKw13M2jDRvnR4kK8aBmhMEOR0+VlcI5gM=";
-              aarch64-apple-darwin = "sha256-8SLcEKcAftL3Rzw/mavvGNco94sSu8EQ6/MlS9XSGYU=";
+              x86_64-apple-darwin = "sha256-J+6JO12ilvlbEVJlYhBaGDYkdqn2/yMweH5ldoEsEVk=";
+              aarch64-apple-darwin = "sha256-tBUY3/ls1YpMHkukZxqOBcvfjiNUUY05sLLu8bJzTqs=";
             }
             .${target};
         };

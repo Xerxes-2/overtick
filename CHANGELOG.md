@@ -2,6 +2,26 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- On macOS and x86-64 Linux with glibc, JavaScript bots run on a V8 with compressed pointers. The
+  JavaScript of a mid-size [Hivemind](https://github.com/Mirroar/hivemind) takes about 14% less CPU
+  there, that of a Wasm bot behind `bridge.js` about 5% less. No heap can grow over 4 GB: with
+  `--heap-mb` from about 4000, a bot that fills it loses its process, and starts afresh.
+- If you set `RUSTY_V8_ARCHIVE` to build a server for one of those systems, it must now be the
+  `ptrcomp` archive.
+
+**Tests and simulators**
+
+- On the same systems, without `ServerConfig::js_process`, the heaps of all JavaScript bots in your
+  process share 4 GB, and V8 ends the process when they are full.
+- There the C `malloc` of your process is now the one of V8. It ends the process at an allocation
+  over about 2 GB, or about 16 GB in all; a bot can cause that with an `ArrayBuffer`. Another
+  `#[global_allocator]`, such as mimalloc, avoids it.
+- A workspace that builds for another system needs Cargo's `resolver = "2"` or later.
+
 ## 0.2.24 — 2026-12-31
 
 **Servers**
