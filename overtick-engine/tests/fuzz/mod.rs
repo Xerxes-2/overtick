@@ -1795,6 +1795,9 @@ fn pair_spawning(room: &mut RoomState) {
 
 /// A randomly generated scenario run against both engines.
 pub(crate) trait FuzzCase: Clone + Send {
+    /// How many seeds a test runs by default.
+    const CASES: u64 = 64;
+
     fn generate(seed: u64) -> Self;
     fn check(&self) -> Option<String>;
     /// Variants with one thing removed, smallest first.
@@ -1845,7 +1848,7 @@ pub(crate) fn run_fuzz<C: FuzzCase>() {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let first = env_u64("OVERTICK_FUZZ_SEED", 1);
-    let count = env_u64("OVERTICK_FUZZ_CASES", 64);
+    let count = env_u64("OVERTICK_FUZZ_CASES", C::CASES);
     let workers =
         std::thread::available_parallelism().map_or(4, |n| n.get() as u64).min(count.max(1));
     let next = std::sync::atomic::AtomicU64::new(first);
@@ -3262,6 +3265,8 @@ mod pathfinding {
     }
 
     impl FuzzCase for PathCase {
+        const CASES: u64 = 512;
+
         fn generate(seed: u64) -> Self {
             Self::generate(seed)
         }

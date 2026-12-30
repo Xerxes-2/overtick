@@ -9,9 +9,9 @@ inside the bot's own wasm by `overtick-pathfinder` instead of the game's native
   PathFinder: checked against the official native module by differential fuzzing,
   and against the runtime's `PathFinder` by a `screeps-game-api` bot on
   `overtick-server` (`tests/server_e2e.rs`).
-- **Faster.** On real shard terrain, under Node 26, searches took 1.5–2.3× less
-  time than the official `PathFinder.search`; only searches of a few ops break
-  even.
+- **Faster.** On real shard terrain, under Node 26, the search itself is 2.7–3.6×
+  as fast as the game's native one, and 3.3–3.8× in a bot built with
+  `-C target-feature=+simd128`.
 - **Fewer trips to JS.** Terrain is read from the game once per room and kept for
   the life of the wasm instance; room callbacks and cost matrices stay in Rust.
 

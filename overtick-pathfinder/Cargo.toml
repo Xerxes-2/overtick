@@ -10,5 +10,8 @@ repository.workspace = true
 overtick-types.workspace = true
 rustc-hash.workspace = true
 
+[target.'cfg(any(not(target_arch = "wasm32"), target_feature = "simd128"))'.dependencies]
+wide.workspace = true
+
 [lints]
 workspace = true

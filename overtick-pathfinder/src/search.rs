@@ -4,16 +4,11 @@ use overtick_types::{Pos, ROOM_SIZE, RoomName, Terrain};
 use rustc_hash::FxHashMap;
 
 use crate::{
-    coords::{
-        MAX_ROOMS_HARD_CAP, OBSTACLE, TILE_COUNT, WALL, WPos, is_border_pos, room_name_from_plane,
-        tile_cost,
-    },
-    cost_matrix::{CostMatrix, RoomDecision, quads, tile_costs},
-    heap::{Heap, OpenClosed},
-    jps::{
-        ALL_OBSTACLE, JumpGoal, JumpRoom, border_neighbors, heuristic, is_blocked_edge_step,
-        jump_in_room,
-    },
+    coords::{MAX_ROOMS_HARD_CAP, NODES_PER_ROOM, WALL, WPos, room_name_from_plane},
+    cost_matrix::{Quads, RoomDecision},
+    grid::{Grid, tile},
+    heap::Open,
+    jps::{JumpGoal, border_neighbors, heuristic, is_blocked_edge_step},
 };
 
 const BLOCKED_ROOM: u8 = u8::MAX;
@@ -134,12 +129,10 @@ struct Buffers {
     // Lookup-only map (never iterated) so room allocation order remains strictly deterministic.
     room_map: FxHashMap<(u32, u32), u8>,
     rooms: Vec<RoomBase>,
-    costs: Vec<[u8; TILE_COUNT]>,
-    parents: Vec<u32>,
-    open_closed: OpenClosed,
-    heap: Heap,
+    grids: Vec<Grid>,
+    open: Open,
     /// Each terrain byte's four tile costs under the `look_table` they were made for.
-    quads: ([u8; 4], Vec<[u8; 4]>),
+    quads: ([u8; 4], Quads),
 }
 
 /// `search` and `search_checked` with their memory kept: one per thread that searches often.
@@ -199,16 +192,188 @@ struct RoomBase {
     base_y: u32,
 }
 
-struct StepCtx {
-    around: Option<[[u32; 3]; 3]>,
-    pos: WPos,
-    index: u32,
+impl RoomBase {
+    #[inline]
+    const fn pos(self, tile: u32) -> WPos {
+        WPos { x: (tile & 63) + self.base_x, y: (tile >> 6 & 63) + self.base_y }
+    }
+}
+
+/// What makes the priority of a node.
+struct Aim {
+    goals: Vec<JumpGoal>,
+    flee: bool,
+    weight: f64,
+}
+
+impl Aim {
+    #[inline]
+    fn heuristic(&self, pos: WPos) -> u32 {
+        heuristic(&self.goals, self.flee, pos)
+    }
+
+    /// Official `heuristic * weight` as an integer.
+    #[inline]
+    fn weighted(&self, h: u32) -> u32 {
+        (f64::from(h) * self.weight) as i64 as u32
+    }
+
+    /// Official `push_node`.
+    #[inline(always)]
+    fn push(&self, open: &mut Open, parent: u32, node: u32, pos: WPos, g_cost: u32) {
+        open.push(node, parent, g_cost, || self.weighted(self.heuristic(pos)));
+    }
+}
+
+/// One step of official `path_finder_t::jps`, away from a tile reached along `(dx, dy)`.
+trait Expand {
+    fn look(&mut self, dx: i32, dy: i32) -> u8;
+    /// Which way the border is, if the tile is next to one.
+    fn border(&self) -> (i32, i32);
+    /// Opens the neighbor.
+    fn step(&mut self, dx: i32, dy: i32);
+    /// Official `jump_neighbor`: opens the neighbor, or where a jump over it ends.
+    fn straight(&mut self, dx: i32, dy: i32);
+    fn diagonal(&mut self, dx: i32, dy: i32, cost: u8);
+
+    #[inline]
+    fn expand(&mut self, dx: i32, dy: i32) {
+        let cost = self.look(0, 0);
+        let (border_dx, border_dy) = self.border();
+        if dx != 0 {
+            self.along(dx, 0, border_dy != 0);
+        }
+        if dy != 0 {
+            self.along(0, dy, border_dx != 0);
+        }
+        if dx == 0 {
+            for side in [1, -1] {
+                self.turn((side, 0), (side, dy), border_dx == side, cost);
+            }
+        } else if dy == 0 {
+            for side in [1, -1] {
+                self.turn((0, side), (dx, side), border_dy == side, cost);
+            }
+        } else {
+            self.diagonal(dx, dy, cost);
+            self.turn((-dx, 0), (-dx, dy), false, cost);
+            self.turn((0, -dy), (dx, -dy), false, cost);
+        }
+    }
+
+    /// Along a border official jumps no further than the neighbor.
+    #[inline]
+    fn along(&mut self, dx: i32, dy: i32, is_beside_border: bool) {
+        if is_beside_border { self.step(dx, dy) } else { self.straight(dx, dy) }
+    }
+
+    /// Goes `to` a side past `beside`, if the way there does not lead over tiles like this one.
+    #[inline]
+    fn turn(&mut self, beside: (i32, i32), to: (i32, i32), is_border: bool, cost: u8) {
+        if is_border || self.look(beside.0, beside.1) != cost {
+            self.diagonal(to.0, to.1, cost);
+        }
+    }
+}
+
+/// From a tile inside a room, where nothing leads out of it.
+struct Inside<'a> {
+    open: &'a mut Open,
+    aim: &'a Aim,
+    grid: &'a mut Grid,
+    base: RoomBase,
+    node: u32,
+    x: u32,
+    y: u32,
     g_cost: u32,
-    cost: u32,
+}
+
+impl Inside<'_> {
+    /// Opens the tile `steps` away, over tiles that cost `cost`.
+    // Copies of this in every caller cost more than the calls, natively and in V8.
+    #[inline(never)]
+    fn open(&mut self, dx: i32, dy: i32, steps: u32, cost: u8) {
+        let x = self.x.wrapping_add_signed(dx * steps as i32);
+        let y = self.y.wrapping_add_signed(dy * steps as i32);
+        let g_cost = u32::from(cost)
+            .wrapping_mul(steps - 1)
+            .wrapping_add(u32::from(self.grid.at(x, y)))
+            .wrapping_add(self.g_cost);
+        let node = self.node & !(NODES_PER_ROOM as u32 - 1) | tile(x, y);
+        let pos = WPos { x: x + self.base.base_x, y: y + self.base.base_y };
+        self.aim.push(self.open, self.node, node, pos, g_cost);
+    }
+}
+
+impl Expand for Inside<'_> {
+    #[inline]
+    fn look(&mut self, dx: i32, dy: i32) -> u8 {
+        self.grid.at(self.x.wrapping_add_signed(dx), self.y.wrapping_add_signed(dy))
+    }
+
+    #[inline]
+    fn border(&self) -> (i32, i32) {
+        (border_delta(self.x), border_delta(self.y))
+    }
+
+    #[inline]
+    fn step(&mut self, dx: i32, dy: i32) {
+        if self.look(dx, dy) != WALL {
+            self.open(dx, dy, 1, 0);
+        }
+    }
+
+    #[inline]
+    fn straight(&mut self, dx: i32, dy: i32) {
+        if let Some(steps) = self.grid.straight((self.x, self.y), (dx, dy)) {
+            let cost = self.look(0, 0);
+            self.open(dx, dy, steps, cost);
+        }
+    }
+
+    #[inline(never)]
+    fn diagonal(&mut self, dx: i32, dy: i32, cost: u8) {
+        if let Some(steps) = self.grid.diagonal((self.x, self.y), (dx, dy), cost) {
+            self.open(dx, dy, steps, cost);
+        }
+    }
+}
+
+/// From a tile on a border, where a look may bring in another room. No jump gets past the first
+/// tile here: it is on a border or next to one.
+struct OnBorder<'s, 'a, 'm, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> {
+    search: &'s mut SearchState<'a, 'm, T, F>,
+    node: u32,
+    pos: WPos,
+    g_cost: u32,
+}
+
+impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> Expand
+    for OnBorder<'_, '_, 'm, T, F>
+{
+    fn look(&mut self, dx: i32, dy: i32) -> u8 {
+        self.search.look(self.pos.add(dx, dy))
+    }
+
+    fn border(&self) -> (i32, i32) {
+        (border_delta(self.pos.x % 50), border_delta(self.pos.y % 50))
+    }
+
+    fn step(&mut self, dx: i32, dy: i32) {
+        self.search.step(self.node, self.pos.add(dx, dy), self.g_cost);
+    }
+
+    fn straight(&mut self, dx: i32, dy: i32) {
+        self.step(dx, dy);
+    }
+
+    fn diagonal(&mut self, dx: i32, dy: i32, _: u8) {
+        self.step(dx, dy);
+    }
 }
 
 struct SearchState<'a, 'm, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> {
-    goals: Vec<JumpGoal>,
+    aim: Aim,
     opts: SearchOpts,
     look_table: [u8; 4],
     terrains: &'a T,
@@ -231,11 +396,11 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> SearchState
     }
 
     fn run(mut self, origin: WorldPos) -> Result<SearchResult, SearchAbort> {
-        if self.goals.is_empty() {
+        if self.aim.goals.is_empty() {
             return Ok(SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: false });
         }
         let origin = WPos::from_world(origin);
-        if heuristic(&self.goals, self.opts.flee, origin) == 0 {
+        if self.aim.heuristic(origin) == 0 {
             return Ok(SearchResult { path: Vec::new(), ops: 0, cost: 0, incomplete: false });
         }
         let Some(origin_idx) = self.prepare_origin(origin)? else {
@@ -254,12 +419,10 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> SearchState
         }
 
         while ops_remaining > 0
-            && let Some((index, f_cost)) = self.buf.heap.pop()
+            && let Some((index, g_cost)) = self.buf.open.pop()
         {
-            self.buf.open_closed.close(index as usize);
             let pos = self.pos_from_index(index);
-            let h_cost = heuristic(&self.goals, self.opts.flee, pos);
-            let g_cost = f_cost.wrapping_sub(self.weighted(h_cost));
+            let h_cost = self.aim.heuristic(pos);
 
             if h_cost == 0 || h_cost < min_node_h {
                 min_node = index;
@@ -290,18 +453,13 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> SearchState
     }
 
     #[inline]
-    fn weighted(&self, h: u32) -> u32 {
-        (f64::from(h) * self.opts.heuristic_weight) as i64 as u32
-    }
-
-    #[inline]
-    fn tile(&mut self, p: WPos) -> (usize, usize) {
+    fn tile(&mut self, p: WPos) -> (usize, u32, u32) {
         let x = p.x.wrapping_sub(self.hot.0);
         let y = p.y.wrapping_sub(self.hot.1);
         if x < 50 && y < 50 {
-            return (self.hot.2, (x * 50 + y) as usize);
+            return (self.hot.2, x, y);
         }
-        (self.room_index(p), ((p.x % 50) * 50 + (p.y % 50)) as usize)
+        (self.room_index(p), p.x % 50, p.y % 50)
     }
 
     fn room_index(&mut self, p: WPos) -> usize {
@@ -348,83 +506,47 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> SearchState
         };
 
         let idx = self.buf.rooms.len();
-        if self.buf.costs.len() == idx {
-            self.buf.costs.push([0u8; TILE_COUNT]);
+        if self.buf.quads.0 != self.look_table {
+            self.buf.quads = (self.look_table, Quads::new(self.look_table));
         }
-        self.fill_room_costs(idx, &terrain, matrix.as_deref());
-        self.buf.rooms.push(RoomBase { base_x: rx * 50, base_y: ry * 50 });
-        if self.buf.parents.len() < (idx + 1) * TILE_COUNT {
-            self.buf.parents.resize((idx + 1) * TILE_COUNT, 0);
+        if self.buf.grids.len() == idx {
+            self.buf.grids.push(Grid::new());
         }
-        self.buf.open_closed.room(idx);
-        self.buf.heap.room(idx);
+        let (base_x, base_y) = (rx * 50, ry * 50);
+        let costs = self.buf.quads.1.tile_costs(&terrain, matrix.as_deref());
+        self.buf.grids[idx].fill(&costs, &self.aim.goals, self.aim.flee, (base_x, base_y));
+        self.buf.rooms.push(RoomBase { base_x, base_y });
+        self.buf.open.room(idx);
 
         let room_id = self.buf.rooms.len();
         self.buf.room_map.insert((rx, ry), room_id as u8);
         room_id
     }
 
-    fn fill_room_costs(&mut self, idx: usize, terrain: &Terrain, matrix: Option<&CostMatrix>) {
-        if self.buf.quads.0 != self.look_table {
-            self.buf.quads = (self.look_table, quads(self.look_table));
-        }
-        let rows = tile_costs(terrain, matrix, &self.buf.quads.1);
-        // `costs` is column-major: x outermost writes it in order.
-        for (x, column) in self.buf.costs[idx].as_chunks_mut::<50>().0.iter_mut().enumerate() {
-            for (y, c) in column.iter_mut().enumerate() {
-                *c = rows[y * 50 + x];
-            }
-        }
-    }
-
     #[inline]
     fn index_from_pos(&mut self, p: WPos) -> Option<u32> {
-        let (room, i) = self.tile(p);
-        if room == 0 {
-            return None;
-        }
-        Some(((room - 1) * TILE_COUNT + i) as u32)
+        let (room, x, y) = self.tile(p);
+        (room != 0).then(|| ((room - 1) * NODES_PER_ROOM) as u32 | tile(x, y))
     }
 
     #[inline]
     fn pos_from_index(&self, index: u32) -> WPos {
-        let room = self.buf.rooms[(index as usize) / TILE_COUNT];
-        let coord = index % (TILE_COUNT as u32);
-        WPos { x: coord / 50 + room.base_x, y: coord % 50 + room.base_y }
+        self.buf.rooms[index as usize / NODES_PER_ROOM].pos(index)
     }
 
     #[inline]
-    fn look(&mut self, p: WPos) -> u32 {
-        let (room, i) = self.tile(p);
-        if room == 0 {
-            return OBSTACLE;
-        }
-        tile_cost(self.buf.costs[room - 1][i])
+    fn look(&mut self, p: WPos) -> u8 {
+        let (room, x, y) = self.tile(p);
+        if room == 0 { WALL } else { self.buf.grids[room - 1].at(x, y) }
     }
 
-    fn push_node(&mut self, parent_index: u32, node: WPos, g_cost: u32) {
-        if let Some(index) = self.index_from_pos(node) {
-            self.push_index(parent_index, index, node, g_cost);
-        }
-    }
-
-    #[inline]
-    fn push_index(&mut self, parent_index: u32, index: u32, node: WPos, g_cost: u32) {
-        if self.buf.open_closed.is_closed(index as usize) {
-            return;
-        }
-        let h_cost = self.weighted(heuristic(&self.goals, self.opts.flee, node));
-        let f_cost = h_cost.wrapping_add(g_cost);
-
-        if self.buf.open_closed.is_open(index as usize) {
-            if self.buf.heap.priority(index) > f_cost {
-                self.buf.heap.update(index, f_cost);
-                self.buf.parents[index as usize] = parent_index;
-            }
-        } else {
-            self.buf.heap.insert(index, f_cost);
-            self.buf.open_closed.open(index as usize);
-            self.buf.parents[index as usize] = parent_index;
+    fn step(&mut self, parent_index: u32, to: WPos, g_cost: u32) {
+        let cost = self.look(to);
+        if cost != WALL
+            && let Some(index) = self.index_from_pos(to)
+        {
+            let g_cost = g_cost.wrapping_add(u32::from(cost));
+            self.aim.push(&mut self.buf.open, parent_index, index, to, g_cost);
         }
     }
 
@@ -437,157 +559,31 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> SearchState
             if is_blocked_edge_step(pos, n) {
                 continue;
             }
-            let n_cost = self.look(n);
-            if n_cost != OBSTACLE {
-                self.push_node(index, n, g_cost.wrapping_add(n_cost));
-            }
+            self.step(index, n, g_cost);
         }
-    }
-
-    fn costs_around(&self, index: u32) -> Option<[[u32; 3]; 3]> {
-        let i = (index as usize) % TILE_COUNT;
-        if !(1..49).contains(&(i / 50)) || !(1..49).contains(&(i % 50)) {
-            return None;
-        }
-        let room = &self.buf.costs[(index as usize) / TILE_COUNT];
-        let mut out = [[0; 3]; 3];
-        for (x, col) in out.iter_mut().enumerate() {
-            for (y, c) in col.iter_mut().enumerate() {
-                *c = tile_cost(room[i + x * 50 + y - 51]);
-            }
-        }
-        Some(out)
     }
 
     fn jps(&mut self, index: u32, pos: WPos, g_cost: u32) {
-        let parent = self.pos_from_index(self.buf.parents[index as usize]);
+        let parent = self.pos_from_index(self.buf.open.parent(index));
         let dx = sign_diff(pos.x, parent.x);
         let dy = sign_diff(pos.y, parent.y);
 
-        if let Some((neighbors, count)) = border_neighbors(pos, dx, dy).filter(|(_, c)| *c != 0) {
+        let (x, y) = (index & 63, index >> 6 & 63);
+        if (1..49).contains(&x) && (1..49).contains(&y) {
+            let room = index as usize / NODES_PER_ROOM;
+            let base = self.buf.rooms[room];
+            let Buffers { grids, open, .. } = &mut *self.buf;
+            let grid = &mut grids[room];
+            Inside { open, aim: &self.aim, grid, base, node: index, x, y, g_cost }.expand(dx, dy);
+        } else if let Some((neighbors, count)) =
+            border_neighbors(pos, dx, dy).filter(|(_, c)| *c != 0)
+        {
             for &n in &neighbors[..count] {
-                let n_cost = self.look(n);
-                if n_cost != OBSTACLE {
-                    self.push_node(index, n, g_cost.wrapping_add(n_cost));
-                }
+                self.step(index, n, g_cost);
             }
-            return;
-        }
-
-        let around = self.costs_around(index);
-        let border_dx = border_delta(pos.x);
-        let border_dy = border_delta(pos.y);
-        let cost = self.near(&around, pos, 0, 0);
-        let ctx = StepCtx { around, pos, index, g_cost, cost };
-
-        if dx != 0 {
-            self.expand_axis(&ctx, dx, 0, border_dy);
-        }
-        if dy != 0 {
-            self.expand_axis(&ctx, 0, dy, border_dx);
-        }
-        self.expand_forced(&ctx, dx, dy, border_dx, border_dy);
-    }
-
-    fn expand_axis(&mut self, ctx: &StepCtx, dx: i32, dy: i32, perp_border: i32) {
-        let n_cost = self.near(&ctx.around, ctx.pos, dx, dy);
-        if n_cost == OBSTACLE {
-            return;
-        }
-        let next = ctx.pos.add(dx, dy);
-        if perp_border == 0 {
-            self.jump_neighbor(ctx, next, n_cost);
         } else {
-            self.push_node(ctx.index, next, ctx.g_cost.wrapping_add(n_cost));
+            OnBorder { search: self, node: index, pos, g_cost }.expand(dx, dy);
         }
-    }
-
-    fn expand_forced(&mut self, ctx: &StepCtx, dx: i32, dy: i32, border_dx: i32, border_dy: i32) {
-        if dx != 0 && dy != 0 {
-            self.expand_forced_diag(ctx, dx, dy);
-        } else if dx != 0 {
-            self.expand_forced_straight(ctx, (dx, 0), (0, 1), border_dy);
-        } else {
-            self.expand_forced_straight(ctx, (0, dy), (1, 0), border_dx);
-        }
-    }
-
-    fn expand_forced_diag(&mut self, ctx: &StepCtx, dx: i32, dy: i32) {
-        let n_cost = self.near(&ctx.around, ctx.pos, dx, dy);
-        if n_cost != OBSTACLE {
-            self.jump_neighbor(ctx, ctx.pos.add(dx, dy), n_cost);
-        }
-        if self.near(&ctx.around, ctx.pos, -dx, 0) != ctx.cost {
-            self.forced(ctx, -dx, dy);
-        }
-        if self.near(&ctx.around, ctx.pos, 0, -dy) != ctx.cost {
-            self.forced(ctx, dx, -dy);
-        }
-    }
-
-    /// `side` points along the axis perpendicular to the move `(dx, dy)`.
-    #[inline]
-    fn expand_forced_straight(
-        &mut self,
-        ctx: &StepCtx,
-        (dx, dy): (i32, i32),
-        side: (i32, i32),
-        side_border: i32,
-    ) {
-        for sign in [1, -1] {
-            let (sx, sy) = (side.0 * sign, side.1 * sign);
-            if side_border == sign || self.near(&ctx.around, ctx.pos, sx, sy) != ctx.cost {
-                self.forced(ctx, dx + sx, dy + sy);
-            }
-        }
-    }
-
-    #[inline]
-    fn near(&mut self, around: &Option<[[u32; 3]; 3]>, pos: WPos, dx: i32, dy: i32) -> u32 {
-        match around {
-            Some(a) => a[(dx + 1) as usize][(dy + 1) as usize],
-            None => self.look(pos.add(dx, dy)),
-        }
-    }
-
-    #[inline]
-    fn forced(&mut self, ctx: &StepCtx, dx: i32, dy: i32) {
-        let n_cost = self.near(&ctx.around, ctx.pos, dx, dy);
-        self.jump_neighbor(ctx, ctx.pos.add(dx, dy), n_cost);
-    }
-
-    fn jump_neighbor(&mut self, ctx: &StepCtx, neighbor: WPos, n_cost: u32) {
-        if n_cost != ctx.cost || is_border_pos(neighbor.x) || is_border_pos(neighbor.y) {
-            if n_cost != OBSTACLE {
-                self.push_node(ctx.index, neighbor, ctx.g_cost.wrapping_add(n_cost));
-            }
-            return;
-        }
-        let dx = neighbor.x.wrapping_sub(ctx.pos.x) as i32;
-        let dy = neighbor.y.wrapping_sub(ctx.pos.y) as i32;
-        let Some((end, end_index, end_cost)) = self.jump(n_cost, neighbor, dx, dy) else {
-            return;
-        };
-        let skipped = n_cost.wrapping_mul(ctx.pos.range_to(end).wrapping_sub(1));
-        let next_g = ctx.g_cost.wrapping_add(skipped.wrapping_add(end_cost));
-        self.push_index(ctx.index, end_index, end, next_g);
-    }
-
-    fn jump(&mut self, cost: u32, pos: WPos, dx: i32, dy: i32) -> Option<(WPos, u32, u32)> {
-        let cost_byte = if cost == OBSTACLE { WALL } else { cost as u8 };
-        let room = self.tile(pos).0;
-        let r = if room == 0 {
-            JumpRoom { costs: &ALL_OBSTACLE, base_x: (pos.x / 50) * 50, base_y: (pos.y / 50) * 50 }
-        } else {
-            let base = self.buf.rooms[room - 1];
-            JumpRoom { costs: &self.buf.costs[room - 1], base_x: base.base_x, base_y: base.base_y }
-        };
-        let end = jump_in_room(&r, &self.goals, self.opts.flee, cost_byte, pos, dx, dy);
-        if end.is_null() || room == 0 {
-            return None;
-        }
-        let i = r.index(end);
-        Some((end, ((room - 1) * TILE_COUNT + i) as u32, tile_cost(r.costs[i])))
     }
 
     fn reconstruct(&self, origin: WPos, end_node: u32) -> Vec<WorldPos> {
@@ -598,7 +594,7 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> SearchState
             if let Some(wp) = pos.to_world() {
                 path.push(wp);
             }
-            index = self.buf.parents[index as usize];
+            index = self.buf.open.parent(index);
             let next = self.pos_from_index(index);
             if next.range_to(pos) > 1 {
                 push_interpolated(&mut path, pos, next);
@@ -635,7 +631,7 @@ fn sign_diff(a: u32, b: u32) -> i32 {
 
 #[inline]
 fn border_delta(v: u32) -> i32 {
-    match v % 50 {
+    match v {
         1 => -1,
         48 => 1,
         _ => 0,
@@ -657,13 +653,14 @@ where
 {
     let clamped_opts = opts.clamped();
     let (plain_cost, swamp_cost) = (clamped_opts.plain_cost, clamped_opts.swamp_cost);
-    let jump_goals =
+    let goals =
         goals.iter().map(|g| JumpGoal { pos: WPos::from_world(g.pos), range: g.range }).collect();
+    let aim = Aim { goals, flee: opts.flee, weight: clamped_opts.heuristic_weight };
     buf.room_map.clear();
     buf.rooms.clear();
-    buf.heap.clear();
+    buf.open.clear();
     let state = SearchState {
-        goals: jump_goals,
+        aim,
         opts: clamped_opts,
         look_table: [plain_cost, WALL, swamp_cost, WALL],
         terrains,
@@ -1138,5 +1135,28 @@ mod tests {
         );
         assert_eq!(res, Err(super::SearchAbort::MissingTerrain(room("E1N0"))));
         assert_eq!(calls, [r]);
+    }
+
+    /// Golden from the official module.
+    #[test]
+    fn flee_priorities_wrap_around_as_official() {
+        let mut terrain = Terrain::from_screeps_str(&"1".repeat(2500)).unwrap();
+        for (x, y) in (20..28).flat_map(|x| (20..28).map(move |y| (x, y))) {
+            terrain.set(pos(x, y), TileTerrain::Plain);
+        }
+        terrain.set(pos(22, 24), TileTerrain::Swamp);
+        let r = room("W1N1");
+        let goal = Goal { pos: WorldPos::new(r, pos(22, 25)), range: i32::MAX as u32 };
+        let opts = SearchOpts {
+            flee: true,
+            heuristic_weight: 2.0,
+            max_rooms: 1,
+            max_ops: 2000,
+            ..SearchOpts::default()
+        };
+        let terrains = BTreeMap::from([(r, terrain)]);
+        let origin = WorldPos::new(r, pos(24, 21));
+        let res = search(origin, &[goal], &opts, &terrains, |_| RoomDecision::Default);
+        assert_eq!(res.ops, 12);
     }
 }

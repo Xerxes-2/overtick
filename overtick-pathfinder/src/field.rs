@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     coords::{TILE_COUNT, WALL, WPos, room_name_from_plane},
-    cost_matrix::{RoomDecision, quads, tile_costs},
+    cost_matrix::{Quads, RoomDecision},
     jps::is_blocked_edge_step,
     search::{Goal, SearchOpts, TerrainProvider, WorldPos},
 };
@@ -91,7 +91,7 @@ impl std::fmt::Debug for DistanceField {
 
 struct Flood<'a, 'm, T, F: FnMut(RoomName) -> RoomDecision<'m>> {
     field: DistanceField,
-    quads: Vec<[u8; 4]>,
+    quads: Quads,
     max_rooms: usize,
     open_rooms: usize,
     terrains: &'a T,
@@ -116,7 +116,7 @@ impl DistanceField {
         };
         let mut flood = Flood {
             field,
-            quads: quads([opts.plain_cost, WALL, opts.swamp_cost, WALL]),
+            quads: Quads::new([opts.plain_cost, WALL, opts.swamp_cost, WALL]),
             max_rooms: opts.max_rooms,
             open_rooms: 0,
             terrains,
@@ -237,7 +237,7 @@ impl<'m, T: TerrainProvider, F: FnMut(RoomName) -> RoomDecision<'m>> Flood<'_, '
             RoomDecision::Default => None,
             RoomDecision::Matrix(m) => Some(m),
         };
-        let costs = tile_costs(&terrain, matrix.as_deref(), &self.quads);
+        let costs = self.quads.tile_costs(&terrain, matrix.as_deref());
         let dist = Box::new([[UNREACHED; 2]; TILE_COUNT]);
         self.field.rooms.push(FieldRoom { base: (rx, ry), is_open: false, costs, dist });
         u32::try_from(self.field.rooms.len() - 1).ok()

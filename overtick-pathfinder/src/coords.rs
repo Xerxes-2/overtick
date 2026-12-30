@@ -4,8 +4,9 @@ use crate::search::WorldPos;
 
 pub(crate) const MAX_ROOMS_HARD_CAP: usize = 64;
 pub(crate) const TILE_COUNT: usize = 2500;
+/// A node is `room << 12 | y << 6 | x`.
+pub(crate) const NODES_PER_ROOM: usize = 64 * 64;
 pub(crate) const WALL: u8 = 255;
-pub(crate) const OBSTACLE: u32 = u32::MAX;
 
 // Shifts signed `i16` room coordinates onto a positive `u32` plane so `(0, 0)` never collides
 // with any real tile and `±1` room offsets never underflow.
@@ -20,11 +21,6 @@ pub(crate) struct WPos {
 impl WPos {
     // `(0, 0)` is a border tile, which jumps never return, so it doubles as a null sentinel.
     pub(crate) const NULL: Self = Self { x: 0, y: 0 };
-
-    #[inline]
-    pub(crate) const fn is_null(self) -> bool {
-        self.x == 0 && self.y == 0
-    }
 
     #[inline]
     pub(crate) const fn from_world(wp: WorldPos) -> Self {
@@ -58,19 +54,4 @@ pub(crate) fn room_name_from_plane(rx: u32, ry: u32) -> Option<RoomName> {
     let wx = i16::try_from(i64::from(rx) - ROOM_OFFSET).ok()?;
     let wy = i16::try_from(i64::from(ry) - ROOM_OFFSET).ok()?;
     Some(RoomName::from_coords(wx, wy))
-}
-
-#[inline]
-pub(crate) const fn is_border_pos(v: u32) -> bool {
-    v.wrapping_add(1) % 50 < 2
-}
-
-#[inline]
-pub(crate) const fn is_near_border_pos(v: u32) -> bool {
-    v.wrapping_add(2) % 50 < 4
-}
-
-#[inline]
-pub(crate) const fn tile_cost(c: u8) -> u32 {
-    if c == WALL { OBSTACLE } else { c as u32 }
 }

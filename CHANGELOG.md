@@ -13,6 +13,8 @@ What a bot or a server owner has to change, newest first.
 
 - The full reservation of an invader core now has 4,900 to 4,999 ticks left: it runs down and is
   then filled at once. It used to stay at 4,998 or 4,999, as on the official server.
+- `PathFinder` searches take a third less time, with the same results. A bot built with
+  `-C target-feature=+simd128` gains a little more, most of all in short searches.
 
 ## 0.2.20 — 2026-12-30
 

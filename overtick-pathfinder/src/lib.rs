@@ -4,6 +4,7 @@ mod coords;
 mod cost_matrix;
 mod driver;
 mod field;
+mod grid;
 mod heap;
 mod jps;
 mod search;

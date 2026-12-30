@@ -18,7 +18,7 @@ Write your Screeps bot in Rust, test it in milliseconds, and ship the same
 
 **Already have a `screeps-game-api` bot?** You can take just the pathfinder:
 [`overtick-screeps`](overtick-screeps/README.md) replaces `screeps::pathfinder`
-with the same results in 1.5–2.3× less time.
+with the same results, 2.7–3.8× as fast.
 
 ## Write a bot
 

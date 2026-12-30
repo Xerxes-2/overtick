@@ -2,7 +2,7 @@ use overtick_types::Terrain;
 
 use crate::{
     coords::WALL,
-    cost_matrix::{CostMatrix, quads, tile_costs},
+    cost_matrix::{CostMatrix, Quads},
 };
 
 /// Each tile's Chebyshev distance to the nearest tile [`search`](crate::search) cannot enter (a
@@ -10,7 +10,7 @@ use crate::{
 /// clear square `2d - 1` wide.
 #[must_use]
 pub fn distance_transform(terrain: &Terrain, matrix: Option<&CostMatrix>) -> CostMatrix {
-    let costs = tile_costs(terrain, matrix, &quads([1, WALL, 1, WALL]));
+    let costs = Quads::new([1, WALL, 1, WALL]).tile_costs(terrain, matrix);
     let mut out = CostMatrix::new();
     let d = out.raw_mut();
     let at = |d: &[u8; 2500], x: i32, y: i32| {
