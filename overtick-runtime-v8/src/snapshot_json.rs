@@ -1,12 +1,12 @@
 //! What `shim.js` reads of a snapshot. The rest it asks for: terrain, segments, terminals.
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{collections::BTreeMap, fmt::Write, ops::Not};
 
 use overtick_types::{
     ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, MarketHistoryEntry,
-    MarketOrder, MarketTransaction, Mineral, Nuke, ObjId, PowerCreep, PowerCreepAccount, RoomEvent,
-    RoomName, RoomState, RoomStatusInfo, Ruin, Source, Structure, TickSnapshot, Tombstone, UserId,
-    UserState,
+    MarketOrder, MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep, PowerCreepAccount,
+    RoomEvent, RoomName, RoomState, RoomStatusInfo, Ruin, Source, Store, Structure, StructureData,
+    TickSnapshot, Tombstone, UserId, UserState,
 };
 use serde::Serialize;
 use smallvec::SmallVec;
@@ -34,7 +34,7 @@ struct Snapshot<'a> {
 struct Room<'a> {
     creeps: &'a [Creep],
     power_creeps: &'a [PowerCreep],
-    structures: &'a [Structure],
+    structures: Vec<RoomStructure<'a>>,
     sources: &'a [Source],
     minerals: &'a [Mineral],
     deposits: &'a [Deposit],
@@ -53,7 +53,7 @@ impl<'a> From<&'a RoomState> for Room<'a> {
         Self {
             creeps: &room.creeps,
             power_creeps: &room.power_creeps,
-            structures: &room.structures,
+            structures: room.structures.iter().map(Into::into).collect(),
             sources: &room.sources,
             minerals: &room.minerals,
             deposits: &room.deposits,
@@ -66,6 +66,41 @@ impl<'a> From<&'a RoomState> for Room<'a> {
             power_enabled: room.power_enabled,
             events: &room.events,
         }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum RoomStructure<'a> {
+    /// Its id, tile, hits, most hits and next decay: roads are most of a snapshot.
+    Road(ObjId, Pos, u32, u32, u32),
+    Other(OtherStructure<'a>),
+}
+
+/// Leaves out what most structures do not have.
+#[derive(Serialize)]
+struct OtherStructure<'a> {
+    id: ObjId,
+    pos: Pos,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<UserId>,
+    hits: u32,
+    hits_max: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<&'a Store>,
+    #[serde(skip_serializing_if = "Not::not")]
+    off: bool,
+    data: &'a StructureData,
+}
+
+impl<'a> From<&'a Structure> for RoomStructure<'a> {
+    fn from(structure: &'a Structure) -> Self {
+        let &Structure { id, pos, owner, hits, hits_max, ref store, off, ref data } = structure;
+        if let StructureData::Road { next_decay_time } = *data {
+            return Self::Road(id, pos, hits, hits_max, next_decay_time);
+        }
+        let store = Some(store).filter(|store| **store != Store::default());
+        Self::Other(OtherStructure { id, pos, owner, hits, hits_max, store, off, data })
     }
 }
 

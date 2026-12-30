@@ -1327,6 +1327,23 @@ function structureTypeFromData(data) {
   return STRUCTURE_TYPE_NAMES[name] || name.toLowerCase();
 }
 
+function wrapRoad([id, pos, hits, hitsMax, nextDecayTime], room, rawEffects) {
+  const s = Object.assign(Object.create(StructureRoad.prototype), {
+    id,
+    structureType: 'road',
+    my: undefined,
+    owner: undefined,
+    pos: posFromPacked(pos, room.name),
+    room,
+    hits,
+    hitsMax,
+  });
+  const eff = hydrateEffects(rawEffects, id);
+  if (eff) s.effects = eff;
+  s.ticksToDecay = nextDecayTime - globalThis.Game.time;
+  return s;
+}
+
 function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
   const stype = structureTypeFromData(raw.data);
   const s = Object.create(STRUCTURE_PROTOTYPES[stype] || Structure.prototype);
@@ -1389,8 +1406,6 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
   } else if (raw.data && raw.data.Rampart) {
     s.isPublic = raw.data.Rampart.is_public;
     s.ticksToDecay = raw.data.Rampart.next_decay_time - now;
-  } else if (raw.data && raw.data.Road) {
-    s.ticksToDecay = raw.data.Road.next_decay_time - now;
   } else if (raw.data && raw.data.Container) {
     s.ticksToDecay = raw.data.Container.next_decay_time - now;
     s.storeCapacity = store.getCapacity() || 0;
@@ -1596,7 +1611,9 @@ function hydrateRoom(roomName, raw, myUserId, objById) {
     return o;
   });
   const structures = (raw.structures || []).map((st) => {
-    const o = wrapStructure(st, room, myUserId, rawEffects, raw.power_enabled);
+    const o = Array.isArray(st)
+      ? wrapRoad(st, room, rawEffects)
+      : wrapStructure(st, room, myUserId, rawEffects, raw.power_enabled);
     objById[o.id] = o;
     if (o.structureType === 'controller') room.controller = o;
     if (o.structureType === 'storage') room.storage = o;
