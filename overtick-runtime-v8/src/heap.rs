@@ -10,6 +10,7 @@ const UNWIND_HEADROOM_BYTES: usize = 4 << 30;
 thread_local! {
     static RUNNING: RefCell<Option<v8::IsolateHandle>> = const { RefCell::new(None) };
     static EXHAUSTED: Cell<bool> = const { Cell::new(false) };
+    static RAISED_FROM: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// While alive, an isolate reaching its heap limit is terminated instead of aborting the process.
@@ -42,11 +43,21 @@ pub(crate) fn exhaust() {
     });
 }
 
+/// Takes the headroom of [`near_heap_limit`] back from an isolate that lives on: V8 would collect its
+/// garbage too late, and `check_memory` then has to within a tick.
+pub(crate) fn restore_limit(isolate: &mut v8::Isolate) {
+    if let Some(limit) = RAISED_FROM.take() {
+        isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
+        isolate.add_near_heap_limit_callback(near_heap_limit, std::ptr::null_mut());
+    }
+}
+
 pub(crate) extern "C" fn near_heap_limit(
     _data: *mut c_void,
     current_limit: usize,
-    _initial_limit: usize,
+    initial_limit: usize,
 ) -> usize {
     exhaust();
+    RAISED_FROM.set(Some(initial_limit));
     current_limit.saturating_add(UNWIND_HEADROOM_BYTES)
 }

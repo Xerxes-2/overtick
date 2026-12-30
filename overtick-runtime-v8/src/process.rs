@@ -119,7 +119,8 @@ impl BotProcess {
     }
 
     /// What the last tick took beyond the `charged` CPU: the time that it held up the server, and
-    /// CPU since the tick before that not even all threads of an honest bot use in that time.
+    /// CPU since the tick before that not even all threads of an honest bot use in that time, apart
+    /// from `collect_garbage`.
     pub(crate) fn unbilled(&mut self, charged: Duration) -> Duration {
         self.count_cpu();
         let used = self.cpu - mem::replace(&mut self.counted_cpu, self.cpu);
@@ -505,6 +506,8 @@ pub fn serve_bot() -> Result<(), V8Error> {
     };
     let (modules, config) = decode_start(&start).map_err(malformed)?;
     drop(start);
+    // A tick seldom fills this much, so its garbage waits until the server has its report.
+    v8::V8::set_flags_from_string("--min-semi-space-size=16 --no-freeze-flags-after-init");
     init_v8_platform(config.max_heap_bytes, V8_THREADS);
     // The first clock of a process looks for the vDSO in `/proc`.
     let _ = ThreadClock::start();
@@ -517,10 +520,13 @@ pub fn serve_bot() -> Result<(), V8Error> {
     Writer::new(&mut reply).opt_str(error.as_deref());
     write_frame(&mut stream, &reply).map_err(lost)?;
     let mut isolate = started?;
+    // Only now, or the bot would see a global `gc`.
+    v8::V8::set_flags_from_string("--expose-gc");
     let mut terrains = Arc::default();
     while let Some(frame) = read_frame(&mut stream, usize::MAX).map_err(lost)? {
         let report = isolate.run(decode_input(&frame, &mut terrains)?)?;
         write_frame(&mut stream, &encode_report(report)).map_err(lost)?;
+        isolate.collect_garbage();
     }
     Ok(())
 }

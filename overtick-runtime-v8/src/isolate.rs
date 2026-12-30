@@ -11,7 +11,7 @@ use crate::{
     callbacks::{ActiveV8Tick, V8HostSlot, capped_error, install_host_callbacks},
     config::{JsModule, V8Error, V8SandboxConfig, V8TickOutcome},
     constants_bridge::screeps_constants_json,
-    heap::{HeapGuard, near_heap_limit},
+    heap::{HeapGuard, near_heap_limit, restore_limit},
     intents::IntentQueue,
     memory::{WASM_PAGE_BYTES, buffer_allocator, check_memory},
     protocol::{TickInput, TickReport},
@@ -58,6 +58,12 @@ impl Drop for BotIsolate {
 }
 
 impl BotIsolate {
+    /// Runs no code of the bot, for which no limit of time holds between ticks. Needs `--expose-gc`.
+    pub(crate) fn collect_garbage(&mut self) {
+        self.isolate.request_garbage_collection_for_testing(v8::GarbageCollectionType::Minor);
+        restore_limit(&mut self.isolate);
+    }
+
     pub(crate) fn new(
         modules: &BTreeMap<String, JsModule>,
         config: V8SandboxConfig,

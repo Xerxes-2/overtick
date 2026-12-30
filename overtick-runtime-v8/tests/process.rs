@@ -92,6 +92,7 @@ const BUSY_BOT: &str = r#"
     module.exports.loop = function() {
       const seen = [Memory.ticks, RawMemory.segments[3], InterShardMemory.getLocal()];
       console.log(Game.time, ++global.age, JSON.stringify(seen), Game.cpu.bucket > 9000);
+      console.log(Object.getOwnPropertyNames(globalThis).length);
       Memory.ticks = (Memory.ticks || 0) + 1;
       RawMemory.setActiveSegments([3]);
       RawMemory.segments[3] = '能量' + Game.time;
@@ -130,6 +131,36 @@ fn a_bot_does_the_same_in_its_own_process() {
         assert_eq!(text_of(run(&mut apart)), text_of(expected.clone()), "tick {time}");
         assert!(!expected.output.logs.is_empty());
         memory = expected.output.raw_memory.unwrap_or(memory);
+    }
+}
+
+#[test]
+fn garbage_of_a_tick_is_gone_in_the_next() {
+    let main =
+        "module.exports.loop = () => { console.log(Game.cpu.getHeapStatistics().used_heap_size);
+        for (let i = 0; i < 100; i++) Array.from({ length: 1000 }, (_, k) => k + 0.5); };";
+    let world = world();
+    let mut bot = bot(main, V8SandboxConfig::default(), Some(command()));
+    let used = [(); 8].map(|()| {
+        let logs = bot.run_tick(&world, USER).unwrap().output.logs;
+        logs[0].parse::<f64>().unwrap()
+    });
+    assert!(used.iter().all(|&later| later < used[0] + 1e6), "{used:?}");
+}
+
+#[test]
+fn a_heap_that_fills_up_between_ticks_keeps_its_limit() {
+    let main = "global.kept = []; module.exports.loop = () => {
+        for (let i = 0; i < 10000; i++) kept.push({ i, at: [Game.time, i] });
+        console.log(Game.cpu.getHeapStatistics().heap_size_limit); };";
+    let (world, mut bot) = (world(), bot(main, V8SandboxConfig::default(), Some(command())));
+    for tick in 0.. {
+        let result = bot.run_tick(&world, USER).unwrap();
+        if let V8TickOutcome::Exception(error) = result.outcome {
+            assert!(tick > 100 && error.contains("memory limit"), "{tick}: {error}");
+            break;
+        }
+        assert_eq!(result.output.logs, ["268435456"], "{tick}");
     }
 }
 

@@ -398,6 +398,8 @@ fn cb_heap_stats(
     mut rv: v8::ReturnValue<'_>,
 ) {
     let external = scope.get_heap_statistics().external_memory() + wasm_bytes(scope);
+    // What `check_memory` enforces: V8's own can be higher after `restore_limit`.
+    let limit = scope.get_slot::<V8HostSlot>().map_or(0, |slot| slot.config.max_heap_bytes);
     let stats = scope.get_heap_statistics();
     let json = format!(
         r#"{{"total_heap_size":{},"total_heap_size_executable":{},"total_physical_size":{},"total_available_size":{},"used_heap_size":{},"heap_size_limit":{},"malloced_memory":{},"peak_malloced_memory":{},"does_zap_garbage":{},"external_memory":{},"externally_allocated_size":{}}}"#,
@@ -406,7 +408,7 @@ fn cb_heap_stats(
         stats.total_physical_size(),
         stats.total_available_size(),
         stats.used_heap_size(),
-        stats.heap_size_limit(),
+        limit,
         stats.malloced_memory(),
         stats.peak_malloced_memory(),
         stats.does_zap_garbage(),
