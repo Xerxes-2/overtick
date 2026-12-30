@@ -3614,6 +3614,25 @@ fn bots_outside_v8_overlap() {
     assert_eq!(met.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
+#[test]
+fn js_bots_see_the_terrain_of_a_new_world() {
+    let user = UserId(1);
+    let (world, room, ..) = make_server_world(user);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let source = "module.exports.loop = () => RawMemory.set(
+        RawMemory.get() + Game.map.getRoomTerrain(Object.keys(Game.rooms)[0]).get(3, 4));";
+    state.upload_user_js(user, &[("main".to_owned(), source.to_owned())].into()).unwrap();
+    state.step_once();
+    state.step_once();
+    let mut world = state.world_clone();
+    let mut walled = world.rooms[&room].clone();
+    walled.terrain.set(Pos::new(3, 4).unwrap(), overtick_types::TileTerrain::Wall);
+    world.insert_room(walled);
+    state.sync_world_snapshot(world);
+    state.step_once();
+    assert_eq!(String::from_utf8(state.raw_memory(user)).unwrap(), "001");
+}
+
 /// Tells from when to when it ran, in ms since 1970 as `Date.now()`.
 struct Napping(std::sync::Arc<std::sync::Mutex<[f64; 2]>>);
 

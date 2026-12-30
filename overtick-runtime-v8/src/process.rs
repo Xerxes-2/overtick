@@ -109,10 +109,9 @@ impl BotProcess {
     }
 
     fn run_until(&mut self, until: Instant, input: &TickInput) -> Result<TickReport, V8Error> {
-        let is_new = *input.terrains != *self.terrains;
-        if is_new {
-            self.terrains = Arc::clone(&input.terrains);
-        }
+        // `Arc`s of one map compare as pointers.
+        let is_new = input.terrains != self.terrains;
+        self.terrains = Arc::clone(&input.terrains);
         let reply = self.ask(&encode_input(input, is_new)?, until)?;
         let (report, batch) = decode_report(&reply).map_err(malformed)?;
         checked(report, batch, &input.snapshot, &self.config, until)

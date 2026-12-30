@@ -2242,7 +2242,7 @@ impl ServerState {
     }
 
     fn run_seated_bots(&self, bots: &mut BTreeMap<UserId, SeatedBot>, batch: &mut BotTickBatch) {
-        let Ok(world) = self.inner.world.now() else {
+        let Ok((world, terrains)) = self.inner.world.now_with_terrains() else {
             return;
         };
         let rules = overtick_types::ServerRules {
@@ -2254,7 +2254,6 @@ impl ServerState {
         let mut local = Vec::new();
         let local_count = bots.values().filter(|b| !matches!(b, SeatedBot::V8(_))).count();
         let mut v8_bots = V8Bots::beside(local_count);
-        let mut terrains = None;
         let mut in_sight = world.rooms_in_sight();
         for (&user, seated) in bots.iter_mut() {
             let in_sight = in_sight.remove(&user).unwrap_or_default();
@@ -2277,9 +2276,7 @@ impl ServerState {
             let input = V8TickInput {
                 user,
                 tick_snap: snapshot.to_tick_snapshot(),
-                terrains: Arc::clone(
-                    terrains.get_or_insert_with(|| Arc::new(snapshot.all_terrains())),
-                ),
+                terrains: Arc::clone(terrains.get_or_init(|| Arc::new(snapshot.all_terrains()))),
                 cmds: self.take_console_queue(user),
                 foreign: self.resolve_foreign_segment(&world, user),
                 mem,
