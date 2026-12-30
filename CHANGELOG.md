@@ -6,7 +6,13 @@ What a bot or a server owner has to change, newest first.
 
 **Servers**
 
-- Ticks took about a fifth less time in our two test worlds.
+- Ticks took about a fifth less time in our two test worlds, and no longer wait for the disk when
+  the world is saved.
+
+**Tests and simulators**
+
+- `ServerState::step_once` returns before its periodic save is on the disk. Call `flush_snapshot`
+  before you exit or open the file again.
 
 ## 0.2.17 — 2026-12-30
 

@@ -2,6 +2,7 @@ mod admin;
 mod code_queue;
 mod hubs;
 mod js_rests;
+mod saving;
 mod segments;
 mod shared_world;
 mod tokens;
@@ -44,6 +45,7 @@ use overtick_types::{
 };
 use overtick_wire::record::KEYFRAME_EXPRESSION;
 use rayon::prelude::*;
+use saving::PeriodicSave;
 use segments::{SegmentCalls, Segments};
 use shared_world::SharedWorld;
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
@@ -59,9 +61,7 @@ use crate::{
     history::{HISTORY_CHUNK_SIZE, RoomHistory},
     history_archive::HistoryConfig,
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
-    persistence::{
-        NewAccount, PersistedUserExtras, StorageError, UserCodeBranches, WorldSave, WorldStore,
-    },
+    persistence::{NewAccount, PersistedUserExtras, StorageError, UserCodeBranches, WorldStore},
     steam::SteamConfig,
 };
 
@@ -539,7 +539,7 @@ struct ServerInner {
     last_tick_ms: AtomicU64,
     last_tick_at: Mutex<Option<Instant>>,
     persisted_once: AtomicBool,
-    save_failing: AtomicBool,
+    periodic_save: PeriodicSave,
     registration_open: AtomicBool,
     paused: AtomicBool,
     next_seed: Mutex<Option<u64>>,
@@ -660,7 +660,7 @@ impl ServerState {
                 last_tick_ms: AtomicU64::new(200),
                 last_tick_at: Mutex::new(None),
                 persisted_once: AtomicBool::new(loaded_from_db),
-                save_failing: AtomicBool::new(false),
+                periodic_save: PeriodicSave::default(),
                 store: store.map(Mutex::new),
             }),
         })
@@ -2056,109 +2056,15 @@ impl ServerState {
         }
     }
 
-    pub fn flush_snapshot(&self) -> Result<(), StorageError> {
-        let Some(ref db_lock) = self.inner.store else {
-            return Ok(());
-        };
-        let mut db = db_lock.lock().map_err(|_| StorageError::LockPoisoned)?;
-        self.save_or_reopen(&mut db, None)
-    }
-
-    fn save_or_reopen(
-        &self,
-        db: &mut WorldStore,
-        account: Option<&NewAccount<'_>>,
-    ) -> Result<(), StorageError> {
-        if self.save_dirty(db, account).is_ok() {
-            return Ok(());
-        }
-        db.reopen()?;
-        self.save_dirty(db, account)
-    }
-
-    fn save_dirty(
-        &self,
-        db: &WorldStore,
-        account: Option<&NewAccount<'_>>,
-    ) -> Result<(), StorageError> {
-        let already_persisted = self.inner.persisted_once.load(Ordering::Relaxed);
-        // The copy and the marks of what to save from it are taken under one lock: a change in
-        // between would count as saved without being in the copy.
-        let (world, rooms, mems, segs, extras_dirty, memories, segments) = {
-            let world = self.inner.world.hold().map_err(|_| StorageError::LockPoisoned)?;
-            let rooms = take_set(&self.inner.dirty_rooms);
-            let mems = take_set(&self.inner.dirty_memories);
-            let extras_dirty = self.inner.extras_dirty.swap(false, Ordering::Relaxed);
-            let memories = self.collect_memories_to_write(already_persisted, &mems);
-            let segments = &self.inner.segments;
-            let segs = segments.write().map_or_default(|mut s| s.take_unsaved(!already_persisted));
-            // Locked for one player at a time: requests go on while many are copied.
-            let copy = |&user| Some((user, segments.read().ok()?.of(user)?.clone()));
-            let segments: BTreeMap<_, _> = segs.iter().filter_map(copy).collect();
-            (Arc::clone(&world), rooms, mems, segs, extras_dirty, memories, segments)
-        };
-        let extras = (extras_dirty || !already_persisted).then(|| self.snapshot_extras());
-
-        let saved = db.save_atomic(&WorldSave {
-            world: &world,
-            dirty_rooms: already_persisted.then_some(&rooms),
-            memories: &memories,
-            segments: &segments,
-            extras: extras.as_ref(),
-            account,
-        });
-        if saved.is_err() {
-            extend_set(&self.inner.dirty_rooms, rooms);
-            extend_set(&self.inner.dirty_memories, mems);
-            if let Ok(mut unsaved) = self.inner.segments.write() {
-                unsaved.mark_unsaved(segs);
-            }
-            self.inner.extras_dirty.fetch_or(extras_dirty, Ordering::Relaxed);
-            return saved;
-        }
-        self.inner.persisted_once.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
     /// Also for what every save writes, users and flags: a world standing still is only saved
     /// when something says it changed.
     fn mark_unsaved(&self) {
         self.inner.extras_dirty.store(true, Ordering::Relaxed);
     }
 
-    fn snapshot_extras(&self) -> PersistedUserExtras {
-        let encode_all = |lock: &RwLock<BTreeMap<UserId, Value>>| {
-            lock.read().map_or_default(|m| m.iter().map(|(&u, v)| (u, v.encode())).collect())
-        };
-        PersistedUserExtras {
-            badges: encode_all(&self.inner.user_badges),
-            notify_prefs: encode_all(&self.inner.user_notify_prefs),
-            branch_timestamps: self
-                .inner
-                .branch_timestamps
-                .read()
-                .map_or_default(|m| m.iter().map(|((u, b), &t)| (*u, b.clone(), t)).collect()),
-            messages: self.inner.messages.lock().map_or_default(|m| m.clone()),
-            next_message_seq: self.inner.next_message_seq.load(Ordering::Relaxed),
-        }
-    }
-
-    fn collect_memories_to_write(
-        &self,
-        already_persisted: bool,
-        dirty: &BTreeSet<UserId>,
-    ) -> BTreeMap<UserId, Vec<u8>> {
-        self.inner.user_memories.read().map_or_default(|m| {
-            if already_persisted {
-                dirty.iter().filter_map(|uid| m.get(uid).map(|v| (*uid, v.clone()))).collect()
-            } else {
-                m.clone()
-            }
-        })
-    }
-
     /// Advances the simulation by one tick, runs all seated bots, pushes diffs ONLY for
-    /// observed rooms, and persists periodic snapshots. Returns the new `world.time`.
+    /// observed rooms, and starts the periodic save, which [`Self::flush_snapshot`] waits for.
+    /// Returns the new `world.time`.
     pub fn step_once(&self) -> u32 {
         self.record_tick_interval();
         let edit_errors = self.apply_pending_memory_edits();
@@ -2197,10 +2103,7 @@ impl ServerState {
         self.publish_state(&self.inner.hubs.tools);
         self.catch_up_the_game();
 
-        let interval = self.inner.config.snapshot_interval;
-        if interval > 0 && new_time.is_multiple_of(interval) {
-            self.save_periodically(new_time);
-        }
+        self.save_on_tick(new_time);
         new_time
     }
 
@@ -2210,12 +2113,11 @@ impl ServerState {
 
     /// Shows and saves what players change while the world stands still, as no tick does it.
     pub(crate) fn refresh_frozen(&self) {
-        let time = self.time();
         self.settle_memory_edits();
         self.publish_observed_room_diffs(&self.inner.hubs.tools);
         self.publish_to_game();
         if self.has_unsaved_changes() {
-            self.save_periodically(time);
+            self.save_in_background();
         }
     }
 
@@ -2239,19 +2141,6 @@ impl ServerState {
             || self.inner.dirty_rooms.lock().is_ok_and(|d| !d.is_empty())
             || self.inner.dirty_memories.lock().is_ok_and(|d| !d.is_empty())
             || self.inner.segments.read().is_ok_and(|s| s.has_unsaved())
-    }
-
-    /// Reports the first failure and the recovery; what a failed save left out stays queued.
-    fn save_periodically(&self, time: u32) {
-        let result = self.flush_snapshot();
-        let was_failing = self.inner.save_failing.swap(result.is_err(), Ordering::Relaxed);
-        match result {
-            Err(e) if !was_failing => eprintln!(
-                "SAVE FAILED at tick {time}: {e}. Progress since the last save is lost if the server stops; retrying."
-            ),
-            Ok(()) if was_failing => eprintln!("Saving works again at tick {time}."),
-            _ => {}
-        }
     }
 
     fn record_tick_interval(&self) {

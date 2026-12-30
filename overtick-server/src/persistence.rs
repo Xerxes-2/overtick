@@ -13,6 +13,7 @@ use overtick_types::{
     Flag, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount, RoomName, RoomStatusInfo,
     UserId, UserState,
 };
+use rayon::prelude::*;
 use redb::{
     Database, Key, ReadableDatabase, ReadableTable, TableDefinition, Value as RedbValue,
     WriteTransaction,
@@ -89,10 +90,48 @@ pub(crate) struct WorldSave<'a> {
     pub world: &'a World,
     /// `None` writes every room, and forgets what memories and segments there were.
     pub dirty_rooms: Option<&'a BTreeSet<RoomName>>,
-    pub memories: &'a BTreeMap<UserId, Vec<u8>>,
-    pub segments: &'a BTreeMap<UserId, PersistedUserSegments>,
+    pub memories: BTreeMap<UserId, Vec<u8>>,
+    /// Encoded [`PersistedUserSegments`].
+    pub segments: Vec<(UserId, Vec<u8>)>,
     pub extras: Option<&'a PersistedUserExtras>,
-    pub account: Option<&'a NewAccount<'a>>,
+}
+
+/// A [`WorldSave`] ready to write, which needs the world no more.
+pub(crate) struct EncodedSave {
+    meta: Vec<u8>,
+    rooms: Vec<(i32, Vec<u8>)>,
+    gone_rooms: Vec<i32>,
+    is_whole: bool,
+    memories: BTreeMap<UserId, Vec<u8>>,
+    segments: Vec<(UserId, Vec<u8>)>,
+    extras: Option<Vec<u8>>,
+}
+
+impl WorldSave<'_> {
+    pub(crate) fn encode(self) -> Result<EncodedSave, StorageError> {
+        let world = self.world;
+        let mut gone_rooms = Vec::new();
+        let rooms: Vec<&Room> = match self.dirty_rooms {
+            Some(dirty) => {
+                let gone = dirty.iter().filter(|r| !world.rooms.contains_key(r));
+                gone_rooms.extend(gone.map(|&r| pack_room_key(r)));
+                dirty.iter().filter_map(|r| world.rooms.get(r)).collect()
+            }
+            None => world.rooms.values().collect(),
+        };
+        let rooms = rooms
+            .into_par_iter()
+            .map(|room| postcard::to_allocvec(room).map(|bytes| (pack_room_key(room.name), bytes)));
+        Ok(EncodedSave {
+            meta: encode_world_meta(world)?,
+            rooms: rooms.collect::<Result<_, _>>()?,
+            gone_rooms,
+            is_whole: self.dirty_rooms.is_none(),
+            memories: self.memories,
+            segments: self.segments,
+            extras: self.extras.map(simd_json::serde::to_vec).transpose()?,
+        })
+    }
 }
 
 /// Backend `users` / `users.messages` / `users.code` fields outside the world.
@@ -210,49 +249,39 @@ impl WorldStore {
     }
 
     /// Writes `save` in a single transaction, so a crash never splits what belongs together.
-    pub(crate) fn save_atomic(&self, save: &WorldSave<'_>) -> Result<(), StorageError> {
-        let world = save.world;
-        let meta_bytes = encode_world_meta(world)?;
-        let rooms = match save.dirty_rooms {
-            Some(dirty) => encode_selected_rooms(world, dirty.iter().copied())?,
-            None => encode_selected_rooms(world, world.rooms.keys().copied())?,
-        };
-        let segments: Vec<(UserId, Vec<u8>)> = save
-            .segments
-            .iter()
-            .map(|(&uid, seg)| postcard::to_allocvec(seg).map(|b| (uid, b)))
-            .collect::<Result<_, _>>()?;
-        let extras = save.extras.map(simd_json::serde::to_vec).transpose()?;
-
+    pub(crate) fn save_atomic(
+        &self,
+        save: &EncodedSave,
+        account: Option<&NewAccount<'_>>,
+    ) -> Result<(), StorageError> {
         let tx = self.db()?.begin_write()?;
-        tx.open_table(META_TABLE)?.insert(META_KEY, meta_bytes.as_slice())?;
+        tx.open_table(META_TABLE)?.insert(META_KEY, save.meta.as_slice())?;
         {
             let mut rtbl = tx.open_table(ROOMS_TABLE)?;
-            if let Some(dirty) = save.dirty_rooms {
-                for &gone in dirty.iter().filter(|r| !world.rooms.contains_key(r)) {
-                    rtbl.remove(pack_room_key(gone))?;
-                }
-            } else {
+            if save.is_whole {
                 rtbl.retain(|_, _| false)?;
                 tx.open_table(MEMORY_TABLE)?.retain(|_, _| false)?;
                 tx.open_table(SEGMENTS_TABLE)?.retain(|_, _| false)?;
             }
-            for (key, bytes) in &rooms {
+            for &gone in &save.gone_rooms {
+                rtbl.remove(gone)?;
+            }
+            for (key, bytes) in &save.rooms {
                 rtbl.insert(*key, bytes.as_slice())?;
             }
             let mut mem_tbl = tx.open_table(MEMORY_TABLE)?;
-            for (&uid, bytes) in save.memories {
+            for (&uid, bytes) in &save.memories {
                 mem_tbl.insert(uid.0, bytes.as_slice())?;
             }
             let mut seg_tbl = tx.open_table(SEGMENTS_TABLE)?;
-            for (uid, bytes) in &segments {
+            for (uid, bytes) in &save.segments {
                 seg_tbl.insert(uid.0, bytes.as_slice())?;
             }
         }
-        if let Some(bytes) = &extras {
+        if let Some(bytes) = &save.extras {
             tx.open_table(USER_EXTRAS_TABLE)?.insert(META_KEY, bytes.as_slice())?;
         }
-        if let Some(account) = save.account {
+        if let Some(account) = account {
             insert_account(&tx, account)?;
         }
         tx.commit()?;
@@ -529,14 +558,14 @@ impl WorldStore {
 
     /// The accounts and their code stay.
     pub(crate) fn replace_world(&self, world: &World) -> Result<(), StorageError> {
-        self.save_atomic(&WorldSave {
+        let save = WorldSave {
             world,
             dirty_rooms: None,
-            memories: &BTreeMap::new(),
-            segments: &BTreeMap::new(),
+            memories: BTreeMap::new(),
+            segments: Vec::new(),
             extras: None,
-            account: None,
-        })
+        };
+        self.save_atomic(&save.encode()?, None)
     }
 
     /// Copies the file. Every write needs the `WorldStore`, so the caller holding it means none
@@ -652,20 +681,6 @@ fn encode_world_meta(world: &World) -> Result<Vec<u8>, StorageError> {
     Ok(postcard::to_allocvec(&meta)?)
 }
 
-fn encode_selected_rooms(
-    world: &World,
-    names: impl Iterator<Item = RoomName>,
-) -> Result<Vec<(i32, Vec<u8>)>, StorageError> {
-    let mut out = Vec::new();
-    for name in names {
-        if let Some(room) = world.rooms.get(&name) {
-            let bytes = postcard::to_allocvec(room)?;
-            out.push((pack_room_key(name), bytes));
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,12 +720,7 @@ mod tests {
         world.insert_room(RoomState::empty(plain, Terrain::plain()));
         world.insert_room(RoomState::empty(walled, terrain));
         let awake_after_loading = |world: &World| {
-            let meta = encode_world_meta(world).unwrap();
-            store.put_entry(META_TABLE, META_KEY, meta.as_slice()).unwrap();
-            for (key, bytes) in &encode_selected_rooms(world, [plain, walled].into_iter()).unwrap()
-            {
-                store.put_entry(ROOMS_TABLE, *key, bytes.as_slice()).unwrap();
-            }
+            store.replace_world(world).unwrap();
             store.load_world().unwrap().unwrap().active_rooms
         };
         world.active_rooms.clear();

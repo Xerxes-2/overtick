@@ -216,7 +216,7 @@ impl ServerState {
     /// Whether the last save failed, so that stopping now would lose progress.
     #[must_use]
     pub fn is_save_failing(&self) -> bool {
-        self.inner.save_failing.load(Ordering::Relaxed)
+        self.inner.periodic_save.is_failing.load(Ordering::Relaxed)
     }
 
     /// How long to wait before asking again whether the world still stands still.
