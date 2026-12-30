@@ -86,6 +86,7 @@ pub fn decode_tick_frame_cached(
     if let Some(c) = cache {
         // Pooled rooms are taken by name: those left over are out of sight.
         pool.clear();
+        c.last.retain(|name, _| rooms.contains_key(name));
         if header.time % 64 == 0 {
             c.bodies
                 .retain(|id, _| rooms.values().any(|rm| rm.creeps.iter().any(|cr| cr.id == *id)));

@@ -207,8 +207,21 @@ impl<'a> Reader<'a> {
 
     /// The part not read yet.
     #[must_use]
-    pub fn rest(self) -> &'a [u8] {
+    pub fn rest(&self) -> &'a [u8] {
         &self.data[self.pos..]
+    }
+
+    /// Passes `bytes` if they come next.
+    #[inline]
+    pub(crate) fn skip(&mut self, bytes: &[u8]) -> bool {
+        // In WASM `==` of slices goes byte by byte.
+        let is_next = self.rest().get(..bytes.len()).is_some_and(|next| {
+            let ((a, a_end), (b, b_end)) = (next.as_chunks::<8>(), bytes.as_chunks::<8>());
+            a.iter().zip(b).all(|(a, b)| u64::from_le_bytes(*a) == u64::from_le_bytes(*b))
+                && a_end.iter().zip(b_end).all(|(a, b)| a == b)
+        });
+        self.pos += if is_next { bytes.len() } else { 0 };
+        is_next
     }
 
     #[inline]
@@ -502,5 +515,28 @@ impl<'a> Reader<'a> {
             map.insert(pid, PowerState { level, cooldown_time });
         }
         Ok(map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_passes_only_the_same_bytes() {
+        let data: Vec<u8> = (0..24).collect();
+        for len in 0..data.len() {
+            let mut r = Reader::new(&data);
+            assert!(r.skip(&data[..len]));
+            assert_eq!(r.rest(), &data[len..]);
+            for at in 0..len {
+                let mut other = data[..len].to_vec();
+                other[at] ^= 1;
+                let mut r = Reader::new(&data);
+                assert!(!r.skip(&other), "{len} {at}");
+                assert_eq!(r.rest(), data);
+            }
+        }
+        assert!(!Reader::new(&data[1..]).skip(&data[1..].repeat(2)));
     }
 }

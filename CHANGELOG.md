@@ -9,6 +9,11 @@ What a bot or a server owner has to change, newest first.
 - JavaScript bots run at the same time as the others, no longer after them, if there is a CPU for
   each: with two Wasm bots and a JavaScript bot, a tick of our test world takes a quarter less time.
 
+**Bots**
+
+- A Wasm bot built with this SDK skips nearly all structures that did not change since the last
+  tick when it reads the world: with 26 rooms in sight that saves about 30 µs.
+
 ## 0.2.23 — 2026-12-30
 
 **Servers**
