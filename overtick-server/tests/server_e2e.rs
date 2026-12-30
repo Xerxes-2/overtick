@@ -4149,12 +4149,13 @@ async fn the_console_shows_html_only_where_the_bot_asks_for_it() {
     let (tx, mut rx) = client_channel();
     state.subscribe_console(1, alice, tx);
     state.step_once();
-    let mut frames = drain_frames(&mut rx).into_iter().filter(|f| f[1].get("messages").is_some());
-    let frame = frames.next().unwrap();
+    let frames = drain_frames(&mut rx);
+    let [lines, failure] = &frames[..] else { panic!("{frames:?}") };
     let shown =
         ["&lt;i&gt;log&lt;/i&gt; &quot;&#39;&amp;", "<i>unsafe</i>", "&lt;i&gt;warn&lt;/i&gt;"];
-    assert_eq!(frame[1]["messages"]["log"], json!(shown));
-    let error = frame[1]["error"].as_str().unwrap();
+    assert_eq!(lines[1]["messages"]["log"], json!(shown));
+    assert!(lines[1].get("error").is_none(), "the client would show nothing but the error");
+    let error = failure[1]["error"].as_str().unwrap();
     assert!(error.contains("&lt;i&gt;error") && !error.contains('<'), "{error}");
     let plain = state.recent_logs(alice);
     assert!(plain.iter().any(|line| line.starts_with("<i>log</i>")), "{plain:?}");

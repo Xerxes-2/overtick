@@ -18,6 +18,7 @@ What a bot or a server owner has to change, newest first.
   stays HTML, as on the official server: do not type one that returns what other players wrote.
 - Tools that read the console from `/socket/websocket`, `overtick-blackbox` among them, get the
   escaped text, such as `&lt;` for `<`.
+- When a bot fails, the game shows what it logged before too, not only the error.
 - The "Terminal nodes" view of the world map in the official client shows the nodes and their links.
 
 **Bots**

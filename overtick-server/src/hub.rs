@@ -517,18 +517,21 @@ impl SubscriptionHub {
         results: &[String],
         errors: &[String],
     ) {
-        let is_silent = logs.is_empty() && results.is_empty() && errors.is_empty();
-        if is_silent || !self.console_subs.contains_key(&user) {
+        if !self.console_subs.contains_key(&user) {
             return;
         }
-        let mut payload =
-            json!({ "messages": { "log": logs, "results": results }, "shard": "shard0" });
-        if !errors.is_empty() {
-            let _ = payload.insert("error", errors.join("\n"));
-        }
         let channel = format!("user:{}/console", format_user_id(user));
-        let msg = json!([channel, payload]).encode();
-        broadcast_user_sub(&mut self.console_subs, user, &msg);
+        let mut send = |payload| {
+            let msg = json!([channel.as_str(), payload]).encode();
+            broadcast_user_sub(&mut self.console_subs, user, &msg);
+        };
+        if !logs.is_empty() || !results.is_empty() {
+            send(json!({ "messages": { "log": logs, "results": results }, "shard": "shard0" }));
+        }
+        // In a frame of its own: the client shows nothing else of one with an error.
+        if !errors.is_empty() {
+            send(json!({ "error": errors.join("\n"), "shard": "shard0" }));
+        }
     }
 
     pub(crate) fn publish_cpu_of_all(&mut self, users: &BTreeMap<UserId, (Option<f64>, usize)>) {
