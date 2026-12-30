@@ -2385,6 +2385,59 @@ async fn leaderboards_rank_who_has_scored() {
 }
 
 #[compio::test]
+async fn season12_ranks_who_sold_commodities() {
+    let mut world = World::new(1);
+    for (id, name, score) in
+        [(10, "alice", 419), (11, "bob", 6295), (12, "Bobby", 1000), (13, "dave", 0)]
+    {
+        world.register_user(UserId(id), name);
+        world.season12_scores.insert(UserId(id), score);
+    }
+    let config = ServerConfig { enable_season12: true, ..ServerConfig::default() };
+    let state = ServerState::new(world.clone(), None, config).unwrap();
+    let token = state.issue_token(UserId(12)).unwrap();
+    let app = build_router(state);
+
+    let board = |query: &'static str| {
+        let app = app.clone();
+        async move {
+            let page = get_json(&app, &format!("/api/scoreboard/list?{query}")).await;
+            let row = |u: &Value| {
+                let name = u["username"].as_str().unwrap().to_owned();
+                (u["rank"].as_u64().unwrap(), name, u["score"].as_u64().unwrap())
+            };
+            let users: Vec<_> = page["users"].as_array().unwrap().iter().map(row).collect();
+            (page["meta"]["length"].as_u64().unwrap(), users)
+        }
+    };
+    let is = |rank, name: &str, score| (rank, name.to_owned(), score);
+    let [bob, bobby, alice] = [is(1, "bob", 6295), is(2, "Bobby", 1000), is(3, "alice", 419)];
+    assert_eq!(
+        board("limit=10&offset=0&search=").await,
+        (3, vec![bob.clone(), bobby.clone(), alice])
+    );
+    assert_eq!(board("limit=1&offset=1&search=").await, (3, vec![bobby.clone()]));
+    assert_eq!(board("search=BOB").await, (2, vec![bob, bobby]));
+
+    let season = Request::builder().uri("/api/seasons/current").header("x-token", &token);
+    let (_, season) = http_call(app.clone(), season.body(Body::empty()).unwrap()).await;
+    assert_eq!(season["rank"], 2);
+    assert!(get_json(&app, "/api/seasons/current").await["rank"].is_null());
+    let list = get_json(&app, "/api/leaderboard/list?mode=season").await;
+    assert_eq!((list["count"].as_u64(), &list["list"][0]["score"]), (Some(3), &json!(6295)));
+    let old = get_json(&app, "/api/season12/scoreboard").await;
+    assert_eq!(old["scoreboard"][2]["username"], "alice");
+
+    let classic = build_router(ServerState::new(world, None, ServerConfig::default()).unwrap());
+    for (app, season12) in [(app, true), (classic, false)] {
+        let features = &get_json(&app, "/api/version").await["serverData"]["features"];
+        assert_eq!(features.as_array().is_some_and(|f| f.len() == 3), season12);
+        let list = Request::head("/api/scoreboard/list").body(Body::empty()).unwrap();
+        assert_eq!(http_call(app, list).await.0.is_success(), season12);
+    }
+}
+
+#[compio::test]
 async fn power_creep_invader_notify_and_global_intent_endpoints() {
     let alice = UserId(10);
     let (mut world, r1, _) = make_server_world(alice);

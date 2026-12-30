@@ -9,6 +9,8 @@ What a bot or a server owner has to change, newest first.
 - The game client no longer shows a white page for a room with a power bank. The API now has the
   power in `store.power`, as the official one does, not in `power`. Replays that `--history-dir`
   kept from before still show the white page.
+- With `--season12`, the season score has a leaderboard: at `http://HOST:21025/`, and in the game
+  under "Season score" in the menu on the left.
 
 ## 0.2.16 — 2026-12-30
 

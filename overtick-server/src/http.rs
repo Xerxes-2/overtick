@@ -26,6 +26,7 @@ use crate::{
     http_game::{blocking, code_change, respond, respond_blocking},
     http_tokens::mount_token_routes,
     hub::{ClientTx, client_channel},
+    leaderboard::{mount_leaderboard_routes, rank, season_features, season_score},
     runtime::{CodeTurn, FRAME_INTERVAL, MemoryEdit, ServerError, ServerState},
 };
 
@@ -131,7 +132,7 @@ pub fn build_router(state: ServerState) -> Router {
         .expose_headers([HeaderName::from_static("x-token")]);
     let router =
         crate::http_game::mount_game_routes(mount_token_routes(mount_extra_routes(router)));
-    let router = crate::leaderboard::mount_leaderboard_routes(router);
+    let router = mount_leaderboard_routes(router, state.config().enable_season12);
     crate::map_tiles::mount_map_tile_routes(router)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), token_middleware))
@@ -206,6 +207,7 @@ async fn api_version(State(state): State<ServerState>) -> Json<Value> {
             "historyChunkSize": crate::history::HISTORY_CHUNK_SIZE,
             "socketUpdateThrottle": FRAME_INTERVAL.as_millis() as u64,
             "shards": ["shard0"],
+            "features": state.config().enable_season12.then(season_features),
         }
     }))
 }
@@ -733,23 +735,11 @@ async fn api_room_status(
 
 async fn api_season12_scoreboard(State(state): State<ServerState>) -> Json<Value> {
     let world = state.world();
-    let mut rows: Vec<(u64, String, String)> = world
-        .season12_scores
-        .iter()
-        .map(|(&uid, &score)| {
-            let username = world
-                .users
-                .get(&uid)
-                .map_or_else(|| format_user_id(uid), |u| u.username.to_string());
-            (score, format_user_id(uid), username)
-        })
-        .collect();
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let list: Vec<Value> = rows
+    let list: Vec<Value> = rank(&world, season_score)
         .into_iter()
-        .map(
-            |(score, user, username)| json!({ "user": user, "username": username, "score": score }),
-        )
+        .map(|(score, u)| {
+            json!({ "user": format_user_id(u.id), "username": u.username, "score": score })
+        })
         .collect();
     Json(json!({ "ok": 1, "scoreboard": list }))
 }

@@ -235,6 +235,9 @@ otherwise.
 points and the power they have. The game has these pages too: enter `overtick`
 in the console of a room and click one in the answer.
 
+With `--season12` there is also the season score, the credits you got for
+commodities sold to NPC orders. In the game it is in the menu on the left.
+
 ### If you cannot sign in
 
 | Message | Cause |
