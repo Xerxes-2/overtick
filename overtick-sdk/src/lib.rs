@@ -31,7 +31,7 @@ pub mod rules {
 }
 
 /// Tri-target Rust bot trait: write once, run zero-copy on Native `SimRunner`,
-/// inside `overtick-server` (Wasmtime), or on Official Screeps (`overtick-bridge-js`).
+/// inside `overtick-server` (Wasmtime), or on Official Screeps (`bridge.js`).
 pub trait ScreepsBot {
     fn tick(&mut self, world: &WorldView<'_>, out: &mut TickOut<'_>);
 

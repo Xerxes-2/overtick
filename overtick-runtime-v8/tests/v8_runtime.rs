@@ -517,12 +517,12 @@ fn mixed_native_wasm_and_js_bots_coexist_in_one_world() {
 
 const BRIDGE_MAIN: &str = "const { createBridge } = require('bridge');\nconst loop = createBridge(require('bot'));\nmodule.exports.loop = loop;\n";
 
-/// colony-bot's wasm behind overtick-bridge-js, with `main_src` as the bundle's entry module.
+/// colony-bot's wasm behind bridge.js, with `main_src` as the bundle's entry module.
 fn bridge_bot(main_src: &str, config: V8SandboxConfig) -> V8BotInstance {
     use base64::Engine as _;
     use overtick_runtime_v8::JsModule;
 
-    let bridge_src = include_str!("../../overtick-bridge-js/bridge.js");
+    let bridge_src = include_str!("../../overtick-sdk/bridge.js");
     let mut bundle = BTreeMap::new();
     bundle.insert("main".to_owned(), JsModule::Text(main_src.to_owned()));
     bundle.insert("bridge".to_owned(), JsModule::Text(bridge_src.to_owned()));
@@ -572,7 +572,7 @@ fn tri_target_same_wasm_runs_on_native_wasmtime_and_official_js_bridge() {
     assert!(gcl_wasm > 200, "wasmtime bot should upgrade past RCL2, got gcl={gcl_wasm}");
     assert_eq!(
         gcl_bridge, gcl_wasm,
-        "EXACT SAME colony_bot.wasm must achieve identical GCL via overtick-bridge-js ({gcl_bridge}) and Wasmtime ({gcl_wasm})"
+        "EXACT SAME colony_bot.wasm must achieve identical GCL via bridge.js ({gcl_bridge}) and Wasmtime ({gcl_wasm})"
     );
     for (label, rn) in [("wasmtime", r_wasm), ("bridge-js", r_bridge)] {
         let ctrl = runner.world().rooms[&rn].controller().unwrap();
@@ -3495,7 +3495,7 @@ fn bridge_js_reads_by_id_what_official_properties_say() {
         "users": [{ "_id": "u1", "username": "alice" }, { "_id": "u2", "username": "bob" }],
         "rooms": [{ "name": "W0N0", "terrain": "0".repeat(2500), "objects": objects }]
     });
-    let source = json!(include_str!("../../overtick-bridge-js/bridge.js")).encode();
+    let source = json!(include_str!("../../overtick-sdk/bridge.js")).encode();
     let probe = BRIDGE_BY_ID_PROBE.replace("__BRIDGE__", &source);
     let report = oracle_report(&scenario, "u1", &probe);
     for (way, alike) in report["alike"].as_object().unwrap() {
@@ -3602,7 +3602,7 @@ fn bridge_js_survives_driver_limits_and_rereads_what_changes() {
     };
     let mut bytes = Vec::new();
     encode_tick_batch(&mut Writer::new(&mut bytes), &batch);
-    let source = json!(include_str!("../../overtick-bridge-js/bridge.js")).encode();
+    let source = json!(include_str!("../../overtick-sdk/bridge.js")).encode();
     let probe = BRIDGE_LIMITS_PROBE
         .replace("__BRIDGE__", &source)
         .replace("__BATCH__", &format!("{bytes:?}"))

@@ -125,7 +125,7 @@ impl ActiveTick {
     }
 }
 
-/// When a recorded bot's tick must stand on its own, as in `overtick-bridge-js`.
+/// When a recorded bot's tick must stand on its own, as in `bridge.js`.
 #[derive(Default)]
 struct Keyframes {
     every: u32,

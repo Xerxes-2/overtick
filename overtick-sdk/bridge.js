@@ -1,4 +1,4 @@
-// overtick-bridge-js: zero-wasm-bindgen Official Screeps JS runtime for unified overtick-wire .wasm bots.
+// Zero-wasm-bindgen Official Screeps JS runtime for unified overtick-wire .wasm bots.
 "use strict";
 
 const WIRE_MAGIC = 0x4f545708;

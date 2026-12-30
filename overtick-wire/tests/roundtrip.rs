@@ -392,7 +392,7 @@ fn decode_refusals_rejects_ok_and_unknown_codes_and_bridge_js_tables_match_types
     assert!(validate_segment_write(10, "eleventh", loaded).is_err());
 
     // Parity check: bridge.js enum tables match overtick-types wire indices exactly.
-    let js = include_str!("../../overtick-bridge-js/bridge.js");
+    let js = include_str!("../../overtick-sdk/bridge.js");
     let extract = |decl: &str| -> Vec<String> {
         let start = js.find(decl).expect("table decl in bridge.js") + decl.len();
         let body = &js[start..];

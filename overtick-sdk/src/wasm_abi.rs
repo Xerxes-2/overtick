@@ -985,7 +985,7 @@ pub(crate) mod guest {
 pub use guest::{wasm_alloc, wasm_begin_tick, wasm_run_tick};
 
 /// Exports a `ScreepsBot + Default` as a unified `overtick-wire` guest module on `wasm32`,
-/// runnable natively in `overtick-server` (Wasmtime) AND on Official Screeps via `overtick-bridge-js`.
+/// runnable natively in `overtick-server` (Wasmtime) AND on Official Screeps via `bridge.js`.
 #[macro_export]
 macro_rules! export_bot {
     ($bot_ty:ty) => {

@@ -137,9 +137,9 @@ ordering:
 | `create-flag` empty name | Stores a flag named `""` | Generates `FlagN` | `overtick-server/src/runtime.rs` |
 | Console | `console.log` only; command errors abort output | Also `console.warn`/`console.error`; command errors reported separately | `overtick-runtime-v8/src/shim.js` |
 | Over-limit segment save or visual (Rust SDK / Wasmtime) | `RawMemory.segments` past 10 (loaded active segments included) or a visual past 500 KB room / 1000 KB map throws, failing the tick | Only that write is refused (`ERR_FULL`); the tick's other output stands | `overtick-types/src/constants.rs` |
-| Wasm bots on official servers (`bridge.js`) | Room status `timestamp`, `PowerCreep.spawnCooldownTime`/`deleteTime` are epoch ms | Converted to ticks with the observed tick rate; expired values read as the current tick | `overtick-bridge-js/bridge.js` |
+| Wasm bots on official servers (`bridge.js`) | Room status `timestamp`, `PowerCreep.spawnCooldownTime`/`deleteTime` are epoch ms | Converted to ticks with the observed tick rate; expired values read as the current tick | `overtick-sdk/bridge.js` |
 | Hostile creeps still in a spawn (Rust SDK) | No `find` shows them, so neither does `bridge.js` | In `RoomState.creeps` with `spawning` set; `RoomView::hostile_creeps` leaves them out | `overtick-sdk/src/view.rs` |
-| Portals to another shard (`bridge.js`) | `destination` is `{ shard, room }` | Left out: a destination has no shard | `overtick-bridge-js/bridge.js` |
+| Portals to another shard (`bridge.js`) | `destination` is `{ shard, room }` | Left out: a destination has no shard | `overtick-sdk/bridge.js` |
 | JS memory limit | V8 heap plus fixed-size `ArrayBuffer`s; a buffer over it throws `RangeError` | Heap, every `ArrayBuffer` and WASM memory; over it the bot loses the tick and its global | `overtick-runtime-v8/src/memory.rs` |
 | `SharedArrayBuffer`, shared WASM memory, WASM modules that do not export their memory | Available | Refused: their size cannot be counted | `overtick-runtime-v8/src/memory.rs` |
 | Console output | Unbounded per tick | Capped at 64 lines × 1024 bytes per tick | `overtick-runtime-v8/src/config.rs`, `overtick-runtime-wasm/src/config.rs` |

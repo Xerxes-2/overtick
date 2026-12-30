@@ -5,7 +5,7 @@ deterministic, strongly-typed engine.
 It serves three targets from one `ScreepsBot` trait and one `.wasm` artifact:
 a microsecond-level headless simulator for Native Rust bots, a multi-user
 private server (Wasmtime for Rust bots, V8 for JS bots), and the official live
-Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
+Screeps server via `overtick-sdk/bridge.js` (zero `wasm-bindgen`).
 
 ## 1. Crate Layout (flat workspace root)
 
@@ -32,7 +32,7 @@ Screeps server via `overtick-bridge-js` (zero `wasm-bindgen`).
   build of the official game objects over the shared validation. `serve` runs
   each bot in a process of its own, locked with seccomp on Linux, and checks what
   it sends as it does the calls of a `.wasm` bot.
-- `overtick-bridge-js/` — Zero-`wasm-bindgen` Official Screeps JS runtime
+- `overtick-sdk/bridge.js` — Zero-`wasm-bindgen` Official Screeps JS runtime
   hosting unified `overtick-wire` `.wasm` bots directly on V8.
 - `overtick-server` — Official HTTP/SockJS client protocol, on-demand JSON room
   diffs for observed rooms only, ACID `redb` per-room snapshots (dirty rooms only).

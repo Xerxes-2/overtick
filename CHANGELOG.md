@@ -2,6 +2,13 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Bots**
+
+- `bridge.js` moved from `overtick-bridge-js/` to `overtick-sdk/`, and comes with the crate on
+  crates.io too: a build script that takes it by path finds it next to the SDK's `Cargo.toml`.
+
 ## 0.2.21 — 2026-12-30
 
 **Servers**

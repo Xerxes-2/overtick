@@ -8,7 +8,7 @@ Write your Screeps bot in Rust, test it in milliseconds, and ship the same
 - **The real rules.** The engine is a Rust port checked against the official
   `@screeps/engine` 4.4.4 by differential tests and fuzzing. The same world and
   bot always give the same result, and every intentional difference is
-  [documented](docs/DIVERGENCES.md).
+  [documented](/docs/DIVERGENCES.md).
 - **One bot, three places.** The same code runs in the simulator, on your own
   server and on Official Screeps, without `wasm-bindgen`.
 - **Replay what happened live.** Record your bot on the official server, re-run
@@ -17,7 +17,7 @@ Write your Screeps bot in Rust, test it in milliseconds, and ship the same
   runs JavaScript and Rust bots side by side, and loads an official `db.json`.
 
 **Already have a `screeps-game-api` bot?** You can take just the pathfinder:
-[`overtick-screeps`](overtick-screeps/README.md) replaces `screeps::pathfinder`
+[`overtick-screeps`](/overtick-screeps/README.md) replaces `screeps::pathfinder`
 with the same results, 2.7–3.8× as fast.
 
 ## Write a bot
@@ -53,7 +53,7 @@ impl ScreepsBot for MyBot {
 overtick_sdk::export_bot!(MyBot);
 ```
 
-[`colony-bot`](overtick-runtime-wasm/fixtures/colony-bot) is a fuller example.
+[`colony-bot`](/overtick-runtime-wasm/fixtures/colony-bot) is a fuller example.
 
 `overtick-sdk` is the only crate a bot needs: game types are in its root and in
 `types`, path search in `pathfinder`. A panic is logged and costs the tick and
@@ -109,15 +109,21 @@ cargo build --release --target wasm32-unknown-unknown
 ```
 
 Upload the `.wasm` as a binary module (here `my_bot`) next to
-[`bridge.js`](overtick-bridge-js/bridge.js), with this as `main`:
+[`bridge.js`](/overtick-sdk/bridge.js), with this as `main`:
 
 ```js
 const { createBridge } = require("bridge");
 module.exports.loop = createBridge(require("my_bot"));
 ```
 
-Build the bot and take `bridge.js` from the same overtick release: the two share
-a binary format that is versioned together.
+The bot and `bridge.js` must be of the same overtick release: they share a binary
+format that is versioned together. The one that fits comes with `overtick-sdk`,
+next to its `Cargo.toml`:
+
+```bash
+cp "$(cargo metadata --format-version 1 | jq -r '.packages[]
+  | select(.name == "overtick-sdk").manifest_path | rtrimstr("Cargo.toml")')bridge.js" .
+```
 
 ## Run your own server
 
@@ -132,7 +138,7 @@ cargo run --release -p overtick -- serve --load db.json \
     --load-user me --load-password secret --load-code ./dist
 ```
 
-[Running and joining a server](docs/SERVER.md) covers Steam sign-in, uploading
+[Running and joining a server](/docs/SERVER.md) covers Steam sign-in, uploading
 code, backups and the NixOS module.
 
 ## Record and replay live games
@@ -167,8 +173,8 @@ cargo run --release -p overtick-blackbox --features replay -- diff \
 
 ---
 
-[CHANGELOG.md](CHANGELOG.md) says what to change when you upgrade.
+[CHANGELOG.md](/CHANGELOG.md) says what to change when you upgrade.
 
-Contributing: [ARCHITECTURE.md](ARCHITECTURE.md) has the design, and
-[AGENTS.md](AGENTS.md#shipping-a-change) how a change is reviewed, checked and
+Contributing: [ARCHITECTURE.md](/ARCHITECTURE.md) has the design, and
+[AGENTS.md](/AGENTS.md#shipping-a-change) how a change is reviewed, checked and
 sent, with git or jj. MIT licensed.
