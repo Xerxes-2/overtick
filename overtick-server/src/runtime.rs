@@ -2217,10 +2217,7 @@ impl ServerState {
             return batch;
         };
 
-        let v8_inputs = self.collect_bot_inputs(&mut bots, &mut batch);
-
-        run_v8_bots(&bots, v8_inputs, &mut batch);
-
+        self.run_seated_bots(&mut bots, &mut batch);
         self.drain_unseated_console(&bots, &mut batch);
         if let Ok(mut rests) = self.inner.js_rests.lock() {
             for &(user, unbilled) in &batch.unbilled {
@@ -2244,14 +2241,9 @@ impl ServerState {
         true
     }
 
-    fn collect_bot_inputs(
-        &self,
-        bots: &mut BTreeMap<UserId, SeatedBot>,
-        batch: &mut BotTickBatch,
-    ) -> Vec<V8TickInput> {
-        let mut v8_inputs = Vec::new();
+    fn run_seated_bots(&self, bots: &mut BTreeMap<UserId, SeatedBot>, batch: &mut BotTickBatch) {
         let Ok(world) = self.inner.world.now() else {
-            return v8_inputs;
+            return;
         };
         let rules = overtick_types::ServerRules {
             world_size: RoomName::world_size(world.rooms.keys().copied()).unwrap_or(0),
@@ -2260,6 +2252,8 @@ impl ServerState {
         };
         let unsynced = self.inner.segments.write().map_or_default(|mut s| s.take_unsynced());
         let mut local = Vec::new();
+        let local_count = bots.values().filter(|b| !matches!(b, SeatedBot::V8(_))).count();
+        let mut v8_bots = V8Bots::beside(local_count);
         let mut terrains = None;
         let mut in_sight = world.rooms_in_sight();
         for (&user, seated) in bots.iter_mut() {
@@ -2280,7 +2274,7 @@ impl ServerState {
             let mem = self.raw_memory(user);
             let snapshot =
                 WorldSnapshot::for_user_seeing(&world, user, &mem, in_sight).with_rules(&rules);
-            v8_inputs.push(V8TickInput {
+            let input = V8TickInput {
                 user,
                 tick_snap: snapshot.to_tick_snapshot(),
                 terrains: Arc::clone(
@@ -2289,7 +2283,8 @@ impl ServerState {
                 cmds: self.take_console_queue(user),
                 foreign: self.resolve_foreign_segment(&world, user),
                 mem,
-            });
+            };
+            v8_bots.start(worker, input);
         }
         // Collected in user order, whichever bot finishes first.
         let outcomes: Vec<_> = local
@@ -2301,7 +2296,7 @@ impl ServerState {
         for (user, (mem_len, outcome)) in outcomes {
             record_metered_outcome(batch, user, mem_len, outcome);
         }
-        v8_inputs
+        v8_bots.finish(batch);
     }
 
     /// Runs a Wasm or native bot; also returns the length of its `Memory` afterwards.
@@ -3370,31 +3365,49 @@ struct RunningV8Bot {
     tick: Result<RunningTick, V8Error>,
 }
 
-/// Runs at most one bot per CPU at a time, as their CPU is billed by wall clock. Results
-/// are recorded in user order, whichever bot finishes first.
-fn run_v8_bots(
-    bots: &BTreeMap<UserId, SeatedBot>,
-    inputs: Vec<V8TickInput>,
-    batch: &mut BotTickBatch,
-) {
-    let limit = thread::available_parallelism().map_or(1, usize::from);
-    let mut inputs = inputs.into_iter();
-    let mut running = VecDeque::new();
-    loop {
-        let free = limit - running.len();
-        running.extend(inputs.by_ref().take(free).filter_map(|input| start_v8_bot(bots, input)));
-        let Some(bot) = running.pop_front() else {
-            return;
-        };
-        finish_v8_bot(bot, batch);
+/// Leaves a CPU to every bot, as Windows bills them by wall clock and [`JsRests`] counts the time
+/// that they wait for one. Results are recorded in user order, whichever bot finishes first.
+struct V8Bots<'a> {
+    cpus: usize,
+    running: VecDeque<RunningV8Bot>,
+    waiting: VecDeque<(&'a V8BotWorker, V8TickInput)>,
+}
+
+impl<'a> V8Bots<'a> {
+    fn beside(others: usize) -> Self {
+        Self {
+            cpus: rayon::current_num_threads().saturating_sub(others),
+            running: VecDeque::new(),
+            waiting: VecDeque::new(),
+        }
+    }
+
+    fn start(&mut self, worker: &'a V8BotWorker, input: V8TickInput) {
+        self.waiting.push_back((worker, input));
+        self.fill();
+    }
+
+    fn fill(&mut self) {
+        while self.running.len() < self.cpus
+            && let Some((worker, input)) = self.waiting.pop_front()
+        {
+            self.running.push_back(start_v8_bot(worker, input));
+        }
+    }
+
+    /// The others are done.
+    fn finish(mut self, batch: &mut BotTickBatch) {
+        self.cpus = rayon::current_num_threads();
+        self.fill();
+        while let Some(bot) = self.running.pop_front() {
+            finish_v8_bot(bot, batch);
+            self.fill();
+        }
     }
 }
 
-fn start_v8_bot(bots: &BTreeMap<UserId, SeatedBot>, input: V8TickInput) -> Option<RunningV8Bot> {
-    let Some(SeatedBot::V8(worker)) = bots.get(&input.user) else {
-        return None;
-    };
-    Some(RunningV8Bot {
+fn start_v8_bot(worker: &V8BotWorker, input: V8TickInput) -> RunningV8Bot {
+    RunningV8Bot {
         user: input.user,
         mem_len_before: input.mem.len(),
         tick: worker.start_owned_snapshot(
@@ -3404,7 +3417,7 @@ fn start_v8_bot(bots: &BTreeMap<UserId, SeatedBot>, input: V8TickInput) -> Optio
             input.cmds,
             input.foreign,
         ),
-    })
+    }
 }
 
 /// The worker applies official bucket accounting (`cpu_bucket_after_run`/`_after_skip`);

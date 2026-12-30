@@ -3614,6 +3614,45 @@ fn bots_outside_v8_overlap() {
     assert_eq!(met.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
+/// Tells from when to when it ran, in ms since 1970 as `Date.now()`.
+struct Napping(std::sync::Arc<std::sync::Mutex<[f64; 2]>>);
+
+impl overtick_engine::Bot for Napping {
+    fn tick(
+        &mut self,
+        _: &overtick_engine::WorldSnapshot<'_>,
+        _: &mut overtick_engine::IntentSink<'_>,
+    ) {
+        let now = || SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs_f64() * 1e3;
+        let start = now();
+        std::thread::sleep(Duration::from_millis(300));
+        *self.0.lock().unwrap() = [start, now()];
+    }
+}
+
+#[test]
+fn js_bots_overlap_the_others_if_each_has_a_cpu() {
+    let js_user = UserId(1);
+    let (world, ..) = make_server_world(js_user);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let source = "module.exports.loop = () => {
+        const start = Date.now(); let now; while ((now = Date.now()) < start + 50);
+        RawMemory.set(start + ' ' + now); };";
+    state.upload_user_js(js_user, &[("main".to_owned(), source.to_owned())].into()).unwrap();
+    let other = std::sync::Arc::default();
+    state.seat_native_bot(UserId(11), "bob", Box::new(Napping(std::sync::Arc::clone(&other))));
+    for (cpus, overlap) in [(1, false), (2, true)] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(cpus).build().unwrap();
+        pool.install(|| state.step_once());
+        let memory = String::from_utf8(state.raw_memory(js_user)).unwrap();
+        let (start, end) = memory.split_once(' ').unwrap();
+        let [start, end] = [start, end].map(|ms| ms.parse::<f64>().unwrap());
+        let [other_start, other_end] = *other.lock().unwrap();
+        let times = format!("{memory} {other_start} {other_end}");
+        assert_eq!(start + 1.0 < other_end && other_start < end, overlap, "{times}");
+    }
+}
+
 #[test]
 fn a_player_changes_the_world_while_a_bot_runs() {
     let user = UserId(1);

@@ -2,6 +2,13 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- JavaScript bots run at the same time as the others, no longer after them, if there is a CPU for
+  each: with two Wasm bots and a JavaScript bot, a tick of our test world takes a quarter less time.
+
 ## 0.2.23 — 2026-12-30
 
 **Servers**
