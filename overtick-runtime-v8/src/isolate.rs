@@ -112,6 +112,7 @@ impl BotIsolate {
                 cpu_bucket: input.cpu_bucket.max(0.0),
                 tick_limit,
                 halt_requested: false,
+                html_log_indices: Vec::new(),
                 console_results: Vec::new(),
                 console_error: None,
                 clock: ThreadClock::start(),
@@ -157,6 +158,7 @@ impl BotIsolate {
             global_intents: active.queue.global_accepted,
             output: active.out,
             inter_shard_memory: active.updated_inter_shard_memory,
+            html_log_indices: active.html_log_indices,
             console_results: active.console_results,
             console_error: active.console_error,
         })

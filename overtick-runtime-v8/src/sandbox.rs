@@ -258,6 +258,7 @@ impl V8BotInstance {
             return V8TickResult {
                 cpu_used: report.cpu_used,
                 output: BotOutput { logs: report.output.logs, ..BotOutput::default() },
+                html_log_indices: report.html_log_indices,
                 console_results: report.console_results,
                 console_error: report.console_error,
                 ..self.empty_result(outcome)
@@ -280,6 +281,7 @@ impl V8BotInstance {
             intents: report.intents,
             global_intents: report.global_intents,
             output: report.output,
+            html_log_indices: report.html_log_indices,
             console_results: report.console_results,
             console_error: report.console_error,
             unbilled: Duration::ZERO,
@@ -295,6 +297,7 @@ impl V8BotInstance {
             intents: BTreeMap::new(),
             global_intents: Vec::new(),
             output: BotOutput::default(),
+            html_log_indices: Vec::new(),
             console_results: Vec::new(),
             console_error: None,
             unbilled: Duration::ZERO,

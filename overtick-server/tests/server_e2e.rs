@@ -4132,3 +4132,30 @@ async fn the_server_answers_the_overtick_command() {
     let frames = json!(drain_frames(&mut rx)).encode();
     assert!(frames.contains("#!/account/auth-tokens"), "{frames}");
 }
+
+#[compio::test]
+async fn the_console_shows_html_only_where_the_bot_asks_for_it() {
+    let alice = UserId(1);
+    let (world, ..) = make_server_world(alice);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let token = state.issue_token(alice).unwrap();
+    let app = build_router(state.clone());
+    let main = "module.exports.loop = () => {
+        console.log('<i>log</i>', `\"'&`); console.logUnsafe('<i>unsafe</i>'); console.warn('<i>warn</i>');
+        throw new Error('<i>error</i>');
+    };";
+    let code = json!({ "branch": "default", "modules": { "main": main } });
+    assert_eq!(post_json(&app, &token, "/api/user/code", &code).await["ok"], 1);
+    let (tx, mut rx) = client_channel();
+    state.subscribe_console(1, alice, tx);
+    state.step_once();
+    let mut frames = drain_frames(&mut rx).into_iter().filter(|f| f[1].get("messages").is_some());
+    let frame = frames.next().unwrap();
+    let shown =
+        ["&lt;i&gt;log&lt;/i&gt; &quot;&#39;&amp;", "<i>unsafe</i>", "&lt;i&gt;warn&lt;/i&gt;"];
+    assert_eq!(frame[1]["messages"]["log"], json!(shown));
+    let error = frame[1]["error"].as_str().unwrap();
+    assert!(error.contains("&lt;i&gt;error") && !error.contains('<'), "{error}");
+    let plain = state.recent_logs(alice);
+    assert!(plain.iter().any(|line| line.starts_with("<i>log</i>")), "{plain:?}");
+}

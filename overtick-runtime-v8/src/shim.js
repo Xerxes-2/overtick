@@ -2190,7 +2190,7 @@ function formatConsoleArg(a) {
 
 globalThis.console = {
   log(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
-  logUnsafe(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
+  logUnsafe(...args) { host.log_html(args.map(formatConsoleArg).join(' ')); },
   warn(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
   error(...args) { host.log(args.map(formatConsoleArg).join(' ')); },
   // How code that bypasses `RoomVisual` draws, `bridge.js` among it.

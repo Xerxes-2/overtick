@@ -54,6 +54,7 @@ use tokens::AuthToken;
 
 use crate::{
     auth,
+    badge::escape,
     diff::{
         collect_room_users_with_badges, serialize_room_flags_for_user, serialize_room_map2,
         serialize_room_objects_for_viewer, serialize_terminal_grid,
@@ -268,6 +269,28 @@ impl std::fmt::Debug for ServerState {
 
 #[derive(Default)]
 struct UserTickLogs {
+    logs: Vec<String>,
+    html_log_indices: Vec<u32>,
+    results: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl UserTickLogs {
+    /// The game shows this in a page that can run programs, and a line may quote another player.
+    /// Results stay HTML as on the official server: players print tables with them.
+    fn into_html(self) -> ConsoleHtml {
+        let is_html = |i| self.html_log_indices.contains(&i);
+        let line = |(i, line): (u32, String)| if is_html(i) { line } else { escape(&line) };
+        ConsoleHtml {
+            logs: (0..).zip(self.logs).map(line).collect(),
+            results: self.results,
+            errors: self.errors.iter().map(|error| escape(error)).collect(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConsoleHtml {
     logs: Vec<String>,
     results: Vec<String>,
     errors: Vec<String>,
@@ -2413,6 +2436,7 @@ impl ServerState {
                     logs: res.output.logs,
                     ..BotOutput::default()
                 },
+                html_log_indices: res.html_log_indices,
                 console_results: res.console_results,
                 errors,
                 cpu_used: res.cpu_used,
@@ -2714,7 +2738,7 @@ impl ServerState {
                     entry.drain(..drain);
                 }
             }
-            self.inner.hubs.publish_logs(user, batch);
+            self.inner.hubs.publish_logs(user, batch.into_html());
         }
     }
 
@@ -3168,6 +3192,7 @@ struct BotRunOutcome {
     intents: RoomIntentsMap,
     globals: GlobalIntentsVec,
     output: BotOutput,
+    html_log_indices: Vec<u32>,
     console_results: Vec<String>,
     errors: Vec<String>,
     cpu_used: f64,
@@ -3289,7 +3314,12 @@ fn record_bot_outcome(batch: &mut BotTickBatch, user: UserId, mut outcome: BotRu
     if !logs.is_empty() || !outcome.console_results.is_empty() || !outcome.errors.is_empty() {
         batch.logs_by_user.insert(
             user,
-            UserTickLogs { logs, results: outcome.console_results, errors: outcome.errors },
+            UserTickLogs {
+                logs,
+                html_log_indices: outcome.html_log_indices,
+                results: outcome.console_results,
+                errors: outcome.errors,
+            },
         );
     }
     record_bot_output(batch, user, outcome.output);
@@ -3484,6 +3514,7 @@ fn v8_result_to_outcome(result: Result<V8TickResult, V8Error>) -> BotRunOutcome 
                 intents: res.intents,
                 globals: res.global_intents,
                 output: res.output,
+                html_log_indices: res.html_log_indices,
                 console_results: res.console_results,
                 errors,
                 cpu_used: res.cpu_used,

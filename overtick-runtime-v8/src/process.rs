@@ -381,6 +381,10 @@ fn encode_report(report: TickReport) -> Vec<u8> {
     w.u64(report.cpu_used.to_bits());
     w.u32(report.accepted_intents);
     w.opt(report.inter_shard_memory.as_ref(), |w, memory| w.opt_str(memory.as_deref()));
+    w.u32(report.html_log_indices.len() as u32);
+    for &line in &report.html_log_indices {
+        w.u32(line);
+    }
     write_strings(&mut w, &report.console_results);
     w.opt_str(report.console_error.as_deref());
     let out = report.output;
@@ -417,6 +421,7 @@ fn decode_report(bytes: &[u8]) -> Result<(TickReport, TickBatch), WireError> {
         cpu_used: f64::from_bits(r.u64()?),
         accepted_intents: r.u32()?,
         inter_shard_memory: r.opt(|r| r.opt(Reader::string))?,
+        html_log_indices: r.vec(Reader::u32)?,
         console_results: r.vec(Reader::string)?,
         console_error: r.opt(Reader::string)?,
         intents: BTreeMap::new(),
@@ -461,6 +466,7 @@ fn checked(
     };
     // A script may delete the loaded segments to save ten others.
     add_bot_output(&mut report.output, &BTreeMap::new(), out);
+    report.html_log_indices.truncate(config.max_logs_per_tick);
     report.console_results = capped_messages(report.console_results, config);
     report.console_error = report.console_error.map(capped_error);
     report.outcome = capped_outcome(report.outcome);
@@ -607,6 +613,7 @@ mod tests {
             global_intents: Vec::new(),
             output: BotOutput::default(),
             inter_shard_memory: None,
+            html_log_indices: Vec::new(),
             console_results: Vec::new(),
             console_error: None,
         }
@@ -623,6 +630,7 @@ mod tests {
             cpu_used: f64::NAN,
             accepted_intents: 9,
             inter_shard_memory: Some(Some("x".repeat(INTER_SHARD_MEMORY_MAX_LENGTH + 1))),
+            html_log_indices: vec![0; 1 << 20],
             console_results: vec!["x".repeat(1 << 20); 1000],
             ..report()
         };
@@ -643,6 +651,7 @@ mod tests {
         assert_eq!(result.output.raw_memory, None);
         assert_eq!(result.output.segments, BTreeMap::from([(1, "kept".to_owned())]));
         assert_eq!(result.inter_shard_memory, None);
+        assert!(result.html_log_indices.len() <= config.max_logs_per_tick);
         for lines in [&result.console_results, &result.output.logs] {
             assert!(lines.len() <= config.max_logs_per_tick);
             assert!(lines.iter().all(|line| line.len() <= config.max_log_bytes + 100));

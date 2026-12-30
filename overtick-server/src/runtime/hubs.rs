@@ -8,7 +8,7 @@ use std::{
 
 use overtick_types::UserId;
 
-use super::{CpuByUser, UserTickLogs};
+use super::{ConsoleHtml, CpuByUser};
 use crate::hub::{FIRST_GAME_CLIENT, SubscriptionHub};
 
 /// Official `socketUpdateThrottle`. The game's page takes in all it is sent, however far behind it
@@ -28,7 +28,7 @@ pub(super) struct Hubs {
 struct Held {
     next_frames: Option<Instant>,
     is_behind: bool,
-    logs: BTreeMap<UserId, UserTickLogs>,
+    logs: BTreeMap<UserId, ConsoleHtml>,
     cpu: CpuByUser,
 }
 
@@ -55,7 +55,7 @@ impl Hubs {
         self.tools.is_poisoned() || self.game.is_poisoned()
     }
 
-    pub(super) fn publish_logs(&self, user: UserId, new: UserTickLogs) {
+    pub(super) fn publish_logs(&self, user: UserId, new: ConsoleHtml) {
         if let Ok(mut hub) = self.tools.lock() {
             hub.publish_console(user, &new.logs, &new.results, &new.errors);
         }

@@ -30,6 +30,7 @@ pub(crate) struct TickReport {
     pub global_intents: Vec<(UserId, GlobalIntent)>,
     pub output: BotOutput,
     pub inter_shard_memory: Option<Option<String>>,
+    pub html_log_indices: Vec<u32>,
     pub console_results: Vec<String>,
     pub console_error: Option<String>,
 }

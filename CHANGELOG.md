@@ -12,7 +12,18 @@ What a bot or a server owner has to change, newest first.
   `--heap-mb` from about 4000, a bot that fills it loses its process, and starts afresh.
 - If you set `RUSTY_V8_ARCHIVE` to build a server for one of those systems, it must now be the
   `ptrcomp` archive.
+- **Security, update before you let strangers in:** `console.log` no longer shows HTML in the game,
+  nor do errors. The client runs what is in such HTML, so a creep with the right name could take over
+  the computer of a player whose bot logs that name. The result of a command typed in the console
+  stays HTML, as on the official server: do not type one that returns what other players wrote.
+- Tools that read the console from `/socket/websocket`, `overtick-blackbox` among them, get the
+  escaped text, such as `&lt;` for `<`.
 - The "Terminal nodes" view of the world map in the official client shows the nodes and their links.
+
+**Bots**
+
+- To show HTML in the console, call `console.logUnsafe`, as on the official server. Escape in it what
+  other players wrote. A bot uploaded as a raw `.wasm` can only log text.
 
 **Tests and simulators**
 

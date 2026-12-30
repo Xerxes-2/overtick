@@ -92,7 +92,7 @@ const BUSY_BOT: &str = r#"
     module.exports.loop = function() {
       const seen = [Memory.ticks, RawMemory.segments[3], InterShardMemory.getLocal()];
       console.log(Game.time, ++global.age, JSON.stringify(seen), Game.cpu.bucket > 9000);
-      console.log(Object.getOwnPropertyNames(globalThis).length);
+      console.logUnsafe(Object.getOwnPropertyNames(globalThis).length);
       Memory.ticks = (Memory.ticks || 0) + 1;
       RawMemory.setActiveSegments([3]);
       RawMemory.segments[3] = '能量' + Game.time;

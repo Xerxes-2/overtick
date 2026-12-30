@@ -81,6 +81,8 @@ pub struct V8TickResult {
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     pub global_intents: Vec<(UserId, GlobalIntent)>,
     pub output: BotOutput,
+    /// Into `output.logs`: the lines of `console.logUnsafe`.
+    pub html_log_indices: Vec<u32>,
     pub console_results: Vec<String>,
     pub console_error: Option<String>,
     /// What its process took beyond the CPU it lost, in time that the tick waited or in CPU.

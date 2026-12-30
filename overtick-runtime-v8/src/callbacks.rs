@@ -35,6 +35,7 @@ pub(crate) struct ActiveV8Tick {
     pub cpu_bucket: f64,
     pub tick_limit: f64,
     pub halt_requested: bool,
+    pub html_log_indices: Vec<u32>,
     pub console_results: Vec<String>,
     pub console_error: Option<String>,
     pub clock: ThreadClock,
@@ -98,6 +99,7 @@ pub(crate) fn install_host_callbacks(
     bind_fn(scope, host, "heap_stats", cb_heap_stats);
     bind_fn(scope, host, "cpu_halt", cb_cpu_halt);
     bind_fn(scope, host, "log", cb_log);
+    bind_fn(scope, host, "log_html", cb_log_html);
     bind_fn(scope, host, "console_result", cb_console_result);
     bind_fn(scope, host, "console_error", cb_console_error);
     bind_fn(scope, host, "visual_max_length", cb_visual_max_length);
@@ -766,7 +768,15 @@ fn cb_log(
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
-    push_capped_message(scope, args.get(0).to_rust_string_lossy(scope), false);
+    push_capped_message(scope, args.get(0).to_rust_string_lossy(scope), Message::Log);
+}
+
+fn cb_log_html(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    push_capped_message(scope, args.get(0).to_rust_string_lossy(scope), Message::HtmlLog);
 }
 
 fn cb_console_result(
@@ -774,7 +784,13 @@ fn cb_console_result(
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
-    push_capped_message(scope, args.get(0).to_rust_string_lossy(scope), true);
+    push_capped_message(scope, args.get(0).to_rust_string_lossy(scope), Message::Result);
+}
+
+enum Message {
+    Log,
+    HtmlLog,
+    Result,
 }
 
 pub(crate) fn capped_message(mut text: String, max_bytes: usize) -> String {
@@ -782,7 +798,7 @@ pub(crate) fn capped_message(mut text: String, max_bytes: usize) -> String {
     text
 }
 
-fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, msg: String, is_result: bool) {
+fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, msg: String, kind: Message) {
     let Some(slot) = scope.get_slot_mut::<V8HostSlot>() else {
         return;
     };
@@ -791,9 +807,15 @@ fn push_capped_message(scope: &mut v8::PinScope<'_, '_>, msg: String, is_result:
     let Some(active) = slot.active.as_mut() else {
         return;
     };
-    let dest = if is_result { &mut active.console_results } else { &mut active.out.logs };
+    let dest = match kind {
+        Message::Result => &mut active.console_results,
+        Message::Log | Message::HtmlLog => &mut active.out.logs,
+    };
     if dest.len() >= max_logs {
         return;
+    }
+    if matches!(kind, Message::HtmlLog) {
+        active.html_log_indices.push(dest.len() as u32);
     }
     dest.push(capped_message(msg, max_bytes));
 }

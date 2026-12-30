@@ -176,7 +176,7 @@ fn hsl2rgb(h: f64, s: f64, l: f64) -> String {
 }
 
 /// lodash `_.escape`.
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

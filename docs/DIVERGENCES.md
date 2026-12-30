@@ -135,6 +135,7 @@ ordering:
 | `/api/version` `users` | `active != 0`, `cpu > 0`, not a bot | Accounts with seated JS/Wasm code (native bots excluded) | `overtick-server/src/runtime.rs` |
 | Message index | Grouped by `message.user` (always the viewer: one entry) | One entry per respondent, newest conversation first | `overtick-server/src/http_extra.rs` |
 | `create-flag` empty name | Stores a flag named `""` | Generates `FlagN` | `overtick-server/src/runtime.rs` |
+| HTML in the console | Escaped in `console.log`; of an error with a stack only `<`, of another nothing | Errors are escaped like `console.log` | `overtick-server/src/runtime.rs` |
 | Console | `console.log` only; command errors abort output | Also `console.warn`/`console.error`; command errors reported separately | `overtick-runtime-v8/src/shim.js` |
 | Over-limit segment save or visual (Rust SDK / Wasmtime) | `RawMemory.segments` past 10 (loaded active segments included) or a visual past 500 KB room / 1000 KB map throws, failing the tick | Only that write is refused (`ERR_FULL`); the tick's other output stands | `overtick-types/src/constants.rs` |
 | Wasm bots on official servers (`bridge.js`) | Room status `timestamp`, `PowerCreep.spawnCooldownTime`/`deleteTime` are epoch ms | Converted to ticks with the observed tick rate; expired values read as the current tick | `overtick-sdk/bridge.js` |
