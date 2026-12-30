@@ -253,6 +253,12 @@ impl<'a> WorldSnapshot<'a> {
     /// `Game.constructionSites` keep across rooms.
     #[must_use]
     pub fn own_order(&self) -> Vec<ObjId> {
+        let sites = self.world.rooms.values().flat_map(|r| &r.sites);
+        self.own_order_with(sites.filter(|s| s.owner == self.user).map(|s| s.id))
+    }
+
+    /// `sites`: all of the user's, as they grant no vision.
+    fn own_order_with(&self, sites: impl Iterator<Item = ObjId>) -> Vec<ObjId> {
         let user = self.user;
         let mut ids: Vec<ObjId> = self
             .visible_rooms
@@ -262,14 +268,7 @@ impl<'a> WorldSnapshot<'a> {
                 let structures = r.structures.iter().filter(|s| s.owner == Some(user));
                 creeps.chain(structures.map(|s| s.id))
             })
-            .chain(
-                // They grant no vision.
-                self.world
-                    .rooms
-                    .values()
-                    .flat_map(|r| &r.sites)
-                    .filter_map(|s| (s.owner == user).then_some(s.id)),
-            )
+            .chain(sites)
             .collect();
         ids.sort_unstable_by_key(|&id| creation_order(id));
         ids
@@ -325,7 +324,7 @@ impl<'a> WorldSnapshot<'a> {
         }
         let my_construction_sites = self.my_construction_sites();
         let user_site_count = my_construction_sites.len();
-        let own_order = self.own_order();
+        let own_order = self.own_order_with(my_construction_sites.iter().map(|(_, s)| s.id));
         TickSnapshot {
             time: self.world.time,
             user: self.user,
