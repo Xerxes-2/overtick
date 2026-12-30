@@ -2,6 +2,18 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- The token that the game gets when a player connects expires after a day without use. Tokens made
+  on the page of auth tokens or by `admin token` do not. Those from before 0.2.14 do: a tool that
+  still uses one needs a new one.
+- A player who joined over plain HTTP through a proxy, such as a Cloudflare Tunnel, can make no
+  tokens, as others may read them. [How to join over HTTPS](docs/SERVER.md#4-let-your-friends-in).
+  If your server took such players before, run `overtick admin revoke NAME` for each after the
+  update: a token that leaked by then could still make others.
+
 ## 0.2.25 — 2026-12-31
 
 **Servers**

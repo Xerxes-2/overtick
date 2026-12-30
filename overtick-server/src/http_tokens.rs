@@ -12,7 +12,7 @@ use simd_json::{OwnedValue as Value, json};
 use crate::{
     http::Json,
     http_game::{ApiResult, respond, respond_blocking},
-    runtime::{ServerError, ServerState},
+    runtime::{ListedToken, ServerError, ServerState, is_exposed},
 };
 
 pub(crate) fn mount_token_routes(router: Router<ServerState>) -> Router<ServerState> {
@@ -23,10 +23,28 @@ pub(crate) fn mount_token_routes(router: Router<ServerState>) -> Router<ServerSt
 
 type Answer = (StatusCode, Json<Value>);
 
+/// Whether a proxy in front took this request over plain HTTP. Of a direct one we cannot tell if it
+/// came through a private network.
+pub(crate) fn is_plain_http(headers: &HeaderMap) -> bool {
+    let protos = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok());
+    // Of several proxies, the first is the one that the player reached.
+    let first = protos.and_then(|protos| protos.split(',').next());
+    first.is_some_and(|proto| proto.trim().eq_ignore_ascii_case("http"))
+}
+
 async fn api_list_tokens(State(state): State<ServerState>, headers: HeaderMap) -> Answer {
     let listed = |current: &str| -> ApiResult {
-        let tokens = state
-            .own_tokens(current)?
+        let mut tokens = state.own_tokens(current)?;
+        // The page shows no error when it gets no token.
+        if is_exposed(current) || is_plain_http(&headers) {
+            tokens.push(ListedToken {
+                id: String::new(),
+                title: "No new tokens here".to_owned(),
+                note: "Others may read this connection: use HTTPS or ask the server's owner"
+                    .to_owned(),
+            });
+        }
+        let tokens = tokens
             .into_iter()
             .map(|t| json!({ "_id": t.id, "token": t.title, "description": t.note, "full": true }));
         Ok(json!({ "tokens": tokens.collect::<Vec<_>>() }))
@@ -51,6 +69,9 @@ async fn api_make_token(
     };
     if req.kind.as_deref() != Some("full") {
         return respond(Err(ServerError::Rejected("this server has only tokens with full access")));
+    }
+    if is_plain_http(&headers) {
+        return respond(Err(ServerError::Rejected("others may read this connection: use HTTPS")));
     }
     respond_blocking(move || {
         let note = req.description.unwrap_or_default();

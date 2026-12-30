@@ -50,7 +50,8 @@ use segments::{SegmentCalls, Segments};
 use shared_world::SharedWorld;
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
 use thiserror::Error;
-use tokens::AuthToken;
+use tokens::{AuthToken, EXPOSED};
+pub(crate) use tokens::{ListedToken, is_exposed};
 
 use crate::{
     auth,
@@ -538,6 +539,8 @@ struct ServerInner {
     room_visuals: RwLock<BTreeMap<UserId, BTreeMap<String, String>>>,
     map_visuals: RwLock<BTreeMap<UserId, String>>,
     tokens: RwLock<BTreeMap<String, AuthToken>>,
+    /// Newest first.
+    seen_tickets: Mutex<VecDeque<String>>,
     passwords: RwLock<BTreeMap<UserId, [u8; 48]>>,
     emails: RwLock<BTreeMap<String, UserId>>,
     steam_ids: RwLock<BTreeMap<u64, UserId>>,
@@ -605,7 +608,7 @@ impl ServerState {
             let mut notes: BTreeMap<_, _> = db.load_token_notes()?.into_iter().collect();
             for (token, user) in db.load_tokens()? {
                 let note = notes.remove(&token);
-                tokens.insert(token, AuthToken { user, note });
+                tokens.insert(token, AuthToken::new(user, note));
             }
             for (uid, rec) in db.list_passwords()? {
                 passwords.insert(uid, rec);
@@ -658,6 +661,7 @@ impl ServerState {
                 room_visuals: RwLock::new(BTreeMap::new()),
                 map_visuals: RwLock::new(BTreeMap::new()),
                 tokens: RwLock::new(tokens),
+                seen_tickets: Mutex::default(),
                 passwords: RwLock::new(passwords),
                 emails: RwLock::new(emails),
                 steam_ids: RwLock::new(steam_ids),
@@ -1103,14 +1107,15 @@ impl ServerState {
 
     pub fn issue_token(&self, user_id: UserId) -> Result<String, ServerError> {
         let token = auth::generate_token()?;
-        self.grant_token(&token, user_id)?;
+        let _accounts = self.lock_accounts()?;
+        self.save_token(&token, user_id, None)?;
         Ok(token)
     }
 
     /// Makes `token` sign in as `user_id`: a tool seating its own world can hand a viewer a fixed one.
     pub fn grant_token(&self, token: &str, user_id: UserId) -> Result<(), ServerError> {
         let _accounts = self.lock_accounts()?;
-        self.save_token(token, user_id, None)
+        self.save_token(token, user_id, Some("Fixed by the server"))
     }
 
     fn lock_accounts(&self) -> Result<MutexGuard<'_, ()>, ServerError> {
@@ -1119,12 +1124,13 @@ impl ServerState {
 
     /// The caller has locked the accounts.
     fn save_token(&self, token: &str, user: UserId, note: Option<&str>) -> Result<(), ServerError> {
+        self.forget_expired_tokens(Instant::now())?;
         self.with_store(|db| db.save_noted_token(token, user, note))?;
         self.inner
             .tokens
             .write()
             .map_err(|_| ServerError::LockPoisoned)?
-            .insert(token.to_owned(), AuthToken { user, note: note.map(str::to_owned) });
+            .insert(token.to_owned(), AuthToken::new(user, note.map(str::to_owned)));
         Ok(())
     }
 
@@ -1212,7 +1218,7 @@ impl ServerState {
             steam_ids.insert(id, user);
         }
         if let Ok(mut tokens) = self.inner.tokens.write() {
-            tokens.insert(account.token.to_owned(), AuthToken { user, note: None });
+            tokens.insert(account.token.to_owned(), AuthToken::new(user, None));
         }
     }
 
@@ -1234,8 +1240,15 @@ impl ServerState {
     }
 
     /// Signs in the account of a verified Steam id, creating it without a name on first use.
-    pub fn signin_with_steam(&self, steam_id: u64) -> Result<String, ServerError> {
-        let token = auth::generate_token()?;
+    pub fn signin_with_steam(
+        &self,
+        steam_id: u64,
+        is_plain_http: bool,
+    ) -> Result<String, ServerError> {
+        let mut token = auth::generate_token()?;
+        if is_plain_http {
+            token.push_str(EXPOSED);
+        }
         let _accounts = self.lock_accounts()?;
         let known = self.inner.steam_ids.read().ok().and_then(|ids| ids.get(&steam_id).copied());
         if let Some(user) = known {
@@ -1336,11 +1349,6 @@ impl ServerState {
             token: &token,
         })?;
         Ok((user_id, token))
-    }
-
-    #[must_use]
-    pub fn authenticate(&self, token: &str) -> Option<UserId> {
-        self.inner.tokens.read().ok()?.get(token).map(|t| t.user)
     }
 
     #[must_use]

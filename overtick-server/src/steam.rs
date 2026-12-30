@@ -43,17 +43,19 @@ struct TicketParams {
     steamid: String,
 }
 
+pub(crate) const REJECTED: &str = "could not authenticate";
+
+pub(crate) fn is_ticket(ticket: &str) -> bool {
+    !ticket.is_empty()
+        && ticket.len() <= MAX_TICKET_HEX
+        && ticket.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The Steam id that `ticket` proves, or the error to show the client.
 pub(crate) async fn verify_ticket(
     config: SteamConfig,
     ticket: String,
 ) -> Result<u64, &'static str> {
-    if ticket.is_empty()
-        || ticket.len() > MAX_TICKET_HEX
-        || !ticket.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err("could not authenticate");
-    }
     // axum wants a `Send` future, which a compio client's is not.
     let (tx, rx) = futures_channel::oneshot::channel();
     compio::runtime::spawn(async move {
@@ -61,7 +63,7 @@ pub(crate) async fn verify_ticket(
     })
     .detach();
     match rx.await {
-        Ok(Ok(Ok(reply))) => steam_id(reply).ok_or("could not authenticate"),
+        Ok(Ok(Ok(reply))) => steam_id(reply).ok_or(REJECTED),
         Ok(Ok(Err(e))) => {
             eprintln!("Steam Web API: {e}");
             Err("could not reach Steam")

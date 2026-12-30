@@ -3484,7 +3484,7 @@ async fn fake_steam() -> String {
         }
         let params = |id| json!({ "response": { "params": { "result": "OK", "steamid": id } } });
         let body = match query.rsplit_once("ticket=").map(|(_, t)| t) {
-            Some("aa") => params("76561198000000001"),
+            Some("aa" | "a1" | "a2" | "a3") => params("76561198000000001"),
             Some("bb") => params("76561198000000002"),
             _ => json!({ "response": { "error": { "errorcode": 101 } } }),
         };
@@ -3520,7 +3520,7 @@ async fn steam_ticket_creates_an_account_once_and_survives_a_restart() {
         assert_eq!(sign_in(&state, bad).await["error"], "could not authenticate", "{bad}");
     }
     state.set_registration_open(false);
-    assert_eq!(sign_in(&state, "aa").await["error"], "registration is closed");
+    assert_eq!(sign_in(&state, "a1").await["error"], "registration is closed");
     assert_eq!(state.with_world(|w| w.users.len()), Some(0));
 
     state.set_registration_open(true);
@@ -3554,6 +3554,38 @@ async fn steam_ticket_creates_an_account_once_and_survives_a_restart() {
     assert_eq!(me["username"], "alice");
     assert_eq!(state.with_world(|w| w.users.len()), Some(2));
     drop(state);
+
+    let state = start("secret");
+    let app = build_router(state.clone());
+    let through = async |proto: &str, token: &str, uri: &str, body: &Value| {
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-forwarded-proto", proto)
+            .header("x-token", token)
+            .body(Body::from(body.encode()))
+            .unwrap();
+        http_call(app.clone(), request).await.1
+    };
+    let full = json!({ "type": "full" });
+    let mut tokens = Vec::new();
+    for (proto, ticket) in [("HTTP, https", "a2"), ("https", "a3")] {
+        let ticket = json!({ "ticket": ticket });
+        let signed_in = through(proto, "", "/api/auth/steam-ticket", &ticket).await;
+        tokens.push(signed_in["token"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(sign_in(&state, "A2").await["error"], "could not authenticate", "used before");
+    drop((app, state));
+    // Whoever read the first one could use it over HTTPS, and after a restart.
+    let state = start("secret");
+    let app = build_router(state.clone());
+    let make = async |token: &str| post_json(&app, token, "/api/user/auth-token", &full).await;
+    let [exposed, private] = &tokens[..] else { panic!("{tokens:?}") };
+    assert!(make(exposed).await["error"].is_str() && make(private).await["token"].is_str());
+    let listed = get_json_auth(&app, exposed, "/api/user/auth-token").await;
+    assert!(listed.encode().contains("No new tokens here"), "{listed}");
+    drop((app, state));
 
     assert_eq!(sign_in(&start("wrong"), "aa").await["error"], "could not reach Steam");
     let _ = std::fs::remove_dir_all(&dir);
@@ -4110,10 +4142,13 @@ async fn players_manage_their_own_tokens() {
     let state = start();
     assert!([&made, &older].iter().all(|token| state.authenticate(token).is_none()));
     state.issue_noted_token(alice, "from the owner").unwrap();
+    state.issue_token(alice).unwrap();
     state.grant_token(&made, alice).unwrap();
     let app = build_router(state);
     let listed = get_json_auth(&app, &game, "/api/user/auth-token").await.encode();
-    assert!(listed.contains("from the owner") && listed.contains("Other sign-ins: 1"), "{listed}");
+    for shown in ["from the owner", "Fixed by the server", "Other sign-ins: 1"] {
+        assert!(listed.contains(shown), "{listed}");
+    }
     std::fs::remove_file(&db).unwrap();
 }
 

@@ -20,8 +20,9 @@ use crate::{
         parse_interior_pos, parse_room_name, tick_to_epoch_ms,
     },
     http_game::{authed, respond_blocking},
+    http_tokens::is_plain_http,
     runtime::ServerState,
-    steam::verify_ticket,
+    steam::{REJECTED, is_ticket, verify_ticket},
 };
 
 pub(crate) fn mount_extra_routes(router: Router<ServerState>) -> Router<ServerState> {
@@ -102,18 +103,26 @@ struct SteamTicketReq {
 
 async fn api_auth_steam_ticket(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Json(req): Json<SteamTicketReq>,
 ) -> Json<Value> {
     let config = state.config().steam.clone().filter(|_| req.use_native_auth != Some(true));
     let Some(config) = config else {
         return Json(json!({ "error": "authentication method is not supported" }));
     };
-    let steam_id = match verify_ticket(config, req.ticket.unwrap_or_default()).await {
+    let ticket = req.ticket.unwrap_or_default().to_ascii_lowercase();
+    let claim = if is_ticket(&ticket) { state.claim_ticket(&ticket) } else { None };
+    let Some(mut claim) = claim else {
+        return Json(json!({ "error": REJECTED }));
+    };
+    let steam_id = match verify_ticket(config, ticket).await {
         Ok(id) => id,
         Err(e) => return Json(json!({ "error": e })),
     };
+    claim.is_spent = true;
+    let is_plain_http = is_plain_http(&headers);
     let (_, body) = respond_blocking(move || {
-        let token = state.signin_with_steam(steam_id)?;
+        let token = state.signin_with_steam(steam_id, is_plain_http)?;
         Ok(json!({ "token": token, "steamid": steam_id.to_string() }))
     })
     .await;

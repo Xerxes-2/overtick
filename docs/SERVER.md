@@ -110,9 +110,22 @@ NixOS use one under `/var/lib/overtick`, such as
 
 ### 4. Let your friends in
 
-The connection is not encrypted, so do not open the port to the internet. Share
-a local network, or a private one such as [Tailscale](https://tailscale.com),
-and give your friends your address there and the port, 21025.
+The connection is not encrypted, so do not open the port to the internet. It is best
+to share a local network, or a private one such as
+[Tailscale](https://tailscale.com), and give your friends your address there and
+the port, 21025.
+
+For strangers you need a proxy, such as a Cloudflare Tunnel. It has to accept
+plain HTTP: the official client speaks nothing else. Whoever can read a player's
+connection then sees the token of the game and controls the account while it is
+valid; `revoke NAME` ends it. The server gives such a player no token that lasts,
+if the proxy sets `X-Forwarded-Proto`; `admin token` makes one. To encrypt it all,
+the player runs [Caddy](https://caddyserver.com) and joins `localhost`, port 21025:
+
+```bash
+caddy reverse-proxy --from http://localhost:21025 --to https://HOST \
+    --change-host-header --header-up "X-Forwarded-Proto: https"
+```
 
 Anyone who can reach the port can register. Once everybody has signed in, run
 `registration closed` as in step 5, and add `--closed-registration` so that it
@@ -168,8 +181,9 @@ overtick serve --db world-1.redb --history-dir history/world-1 \
 
 **Tokens.** A player who uploads code from outside the game needs one. They must
 have signed in once and picked a name. Send it privately: it controls the
-account and does not expire. Players can also make and remove their own, see
-"Upload your code" below. A token can make others, so if one leaks, `revoke NAME`
+account and does not expire. Those that the game gets for itself do, after a day
+without use. Players can also make and remove their own, see "Upload your code"
+below. A token can make others, so if one leaks, `revoke NAME`
 ends them all. They stop working at once, and so do the connections that use
 them. The player's bot keeps running, and they can still sign in through Steam,
 which gives the game a new token.
@@ -199,11 +213,13 @@ The in-game editor works as usual. To upload from your own tools, make a token:
 open a room, enter `overtick` in the console, click "auth tokens" in the answer,
 and generate one with full access. It is shown once. Nothing happens if you ask
 for less than full access, or have 20 already. The commands below expect the
-token in `SCREEPS_TOKEN`; replace `HOST` by the server's address.
+token in `SCREEPS_TOKEN`; replace `HOST` by the server's address, and
+`http://HOST:21025` by `https://HOST` if the server is on the internet.
 
 The same page removes tokens. If one leaks, remove it and all you do not know,
 since it could make others. "Other sign-ins" are those of the game itself, which
 gets a token each time it connects, and all tokens from before overtick 0.2.14.
+They expire after a day without use; then restart the game.
 Removing them keeps the one you use.
 
 **An overtick SDK bot**, as a raw `.wasm`:
