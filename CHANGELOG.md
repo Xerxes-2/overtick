@@ -2,7 +2,7 @@
 
 What a bot or a server owner has to change, newest first.
 
-## Unreleased
+## 0.2.27 — 2026-12-31
 
 **Servers**
 
