@@ -56,7 +56,7 @@ use crate::{
     auth,
     diff::{
         collect_room_users_with_badges, serialize_room_flags_for_user, serialize_room_map2,
-        serialize_room_objects_for_viewer,
+        serialize_room_objects_for_viewer, serialize_terminal_grid,
     },
     history::{HISTORY_CHUNK_SIZE, RoomHistory},
     history_archive::HistoryConfig,
@@ -721,6 +721,7 @@ impl ServerState {
         }
         for hub in [&self.inner.hubs.tools, &self.inner.hubs.game] {
             self.publish_observed_room_diffs(hub);
+            self.publish_terminal_grid(hub);
         }
     }
 
@@ -1901,6 +1902,29 @@ impl ServerState {
         }
     }
 
+    pub fn subscribe_terminal_grid(&self, client_id: u64, tx: ClientTx) {
+        let hub = self.inner.hubs.of(client_id);
+        if let Ok(mut hub) = hub.lock() {
+            hub.subscribe_terminal_grid(client_id, tx);
+        }
+        self.publish_terminal_grid(hub);
+    }
+
+    pub fn unsubscribe_terminal_grid(&self, client_id: u64) {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
+            hub.unsubscribe_terminal_grid(client_id);
+        }
+    }
+
+    fn publish_terminal_grid(&self, hub: &Mutex<SubscriptionHub>) {
+        if let Ok(mut hub) = hub.lock()
+            && hub.is_terminal_grid_observed()
+            && let Ok(world) = self.inner.world.now()
+        {
+            hub.publish_terminal_grid(&serialize_terminal_grid(&world.terminal_network));
+        }
+    }
+
     pub fn subscribe_console(&self, client_id: u64, user: UserId, tx: ClientTx) {
         if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_console(client_id, user, tx);
@@ -2625,6 +2649,7 @@ impl ServerState {
         self.publish_observed_memories(hub);
         self.publish_observed_room_diffs(hub);
         self.publish_observed_map_visuals(hub);
+        self.publish_terminal_grid(hub);
     }
 
     /// Between ticks too: the next one may take long.

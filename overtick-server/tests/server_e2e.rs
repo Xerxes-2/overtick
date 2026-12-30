@@ -534,6 +534,10 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ms["stats"][room_str.as_str()]["own"]["level"], 1);
+    assert!(ms["stats"][room_str.as_str()].get("terminalNode").is_none());
+    let asked = json!({ "rooms": [room_str], "statName": "terminal0" });
+    let nodes = post_json(&app, &token, "/api/game/map-stats", &asked).await;
+    assert!(nodes["stats"][room_str.as_str()].get("terminalNode").is_some());
     assert!(ms["users"][format!("u{}", uid.0).as_str()]["badge"].is_object());
 
     // 4. Write & read user memory via HTTP

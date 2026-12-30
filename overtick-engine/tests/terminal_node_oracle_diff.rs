@@ -804,3 +804,24 @@ fn diff_terminal_node_repair_activation_nuke_and_respawn() {
         "Rust respawned position failed official placement rule"
     );
 }
+
+#[test]
+fn diff_packed_terminal_grid() {
+    let mut world = World::new(100);
+    world.register_user(U1, "alice");
+    for (i, (wy, wx)) in (-1..2).flat_map(|wy| (-6..5).map(move |wx| (wy, wx))).enumerate() {
+        let mut room = RoomState::empty(RoomName::from_coords(wx, wy), terrain_with_wall_ridge());
+        if i % 3 != 1 {
+            let active = i % 5 != 0;
+            let id = 1000 + i as u64;
+            let pos = Pos::new(15, 25).unwrap();
+            room.structures.push(make_node(id, pos, TERMINAL_NODE_HITS, active));
+        }
+        world.insert_room(room);
+    }
+    let oracle = run_oracle(world_to_oracle(&world), vec![json!({})], vec![]);
+    let packed = world.terminal_network.pack_active();
+    let hex: String = packed.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(packed.len(), 5);
+    assert_eq!(oracle["ticks"][0]["packedGrid"].as_str(), Some(hex.as_str()));
+}

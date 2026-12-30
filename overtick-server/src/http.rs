@@ -25,7 +25,7 @@ use crate::{
     http_extra::mount_extra_routes,
     http_game::{blocking, code_change, respond, respond_blocking},
     http_tokens::mount_token_routes,
-    hub::{ClientTx, client_channel},
+    hub::{ClientTx, TERMINAL_GRID_CHANNEL, client_channel},
     leaderboard::{mount_leaderboard_routes, rank, season_features, season_score},
     runtime::{CodeTurn, FRAME_INTERVAL, MemoryEdit, ServerError, ServerState},
 };
@@ -799,8 +799,11 @@ async fn api_map_stats(
                     && let Some(rname) = parse_shard_room(rstr)
                     && let Some(room) = world.rooms.get(&rname)
                 {
-                    let info =
+                    let mut info =
                         build_map_stat_entry(&state, world, rname, room, tick_ms, &mut users_out);
+                    if stat_name == "terminal0" {
+                        let _ = info.insert("terminalNode", terminal_node_stat(room));
+                    }
                     rooms_out.insert(rstr.to_owned(), info);
                 }
             }
@@ -814,6 +817,19 @@ async fn api_map_stats(
         })
         .unwrap_or_else(|| json!({ "ok": 1, "stats": {}, "users": {}, "gameTime": 0 }));
     (StatusCode::OK, Json(body))
+}
+
+/// `null` for a room without a node: the client takes an absent field for "not asked".
+fn terminal_node_stat(room: &overtick_types::RoomState) -> Value {
+    room.structures
+        .iter()
+        .find_map(|s| match s.data {
+            StructureData::TerminalNode { active } => {
+                Some(json!({ "active": active, "hits": s.hits, "hitsMax": s.hits_max }))
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 fn build_map_stat_entry(
@@ -1453,6 +1469,10 @@ fn handle_unsubscribe(state: &ServerState, client_id: u64, authed_user: Option<U
         state.unsubscribe_map2(client_id, room);
         return;
     }
+    if ch == TERMINAL_GRID_CHANNEL {
+        state.unsubscribe_terminal_grid(client_id);
+        return;
+    }
     if let Some(uid) = parse_authed_map_visual(ch, authed_user) {
         state.unsubscribe_map_visual(client_id, uid);
         return;
@@ -1502,6 +1522,10 @@ fn handle_subscribe(
             state.subscribe_map2_channel(client_id, room, channel.to_owned(), tx.clone())
     {
         tx.send(json!([channel, map2]).encode());
+        return;
+    }
+    if channel == TERMINAL_GRID_CHANNEL {
+        state.subscribe_terminal_grid(client_id, tx.clone());
         return;
     }
     if let Some(uid) = parse_authed_map_visual(channel, authed_user) {
@@ -1560,6 +1584,10 @@ fn handle_subscribe_user_topic(
 
 #[cfg(test)]
 mod tests {
+    use overtick_types::{
+        ObjId, RoomState, Store, Structure, Terrain, constants::TERMINAL_NODE_HITS,
+    };
+
     use super::*;
 
     #[test]
@@ -1588,5 +1616,62 @@ mod tests {
         for bad in ["owner", "0", "own3r0x", "owner-0", "", &format!("{}0", "a".repeat(32))] {
             assert!(!valid_stat_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_terminal_grid_comes_at_once_and_then_only_when_it_changes() {
+        let world = |active: &[&str]| {
+            let mut world = overtick_engine::World::new(1);
+            for name in ["W0N0", "E0N0"] {
+                let mut room = RoomState::empty(name.parse().unwrap(), Terrain::plain());
+                if active.contains(&name) {
+                    room.structures.push(terminal_node());
+                }
+                world.insert_room(room);
+            }
+            world
+        };
+        let config = crate::ServerConfig::default();
+        let state = ServerState::new(world(&["E0N0"]), None, config).unwrap();
+        let (tx, mut rx) = client_channel();
+        let client = state.alloc_client_id();
+        let mut conn = WsConnState::default();
+        let mut send = |cmd: &str| handle_ws_command(&state, client, &mut conn, &tx, cmd);
+        let grid = |active: &str| json!(["terminalGrid", { "x": -1, "y": -1, "width": 2, "height": 1, "active": active }]);
+        let mut next = || rx.try_recv().map(|f| simd_json::to_owned_value(&mut f.into_bytes()));
+
+        send("subscribe terminalGrid");
+        assert_eq!(next(), Some(Ok(grid("Ag=="))));
+        state.step_once();
+        assert_eq!(next(), None);
+        state.sync_world_snapshot(world(&["W0N0", "E0N0"]));
+        assert_eq!(next(), Some(Ok(grid("Aw=="))));
+        send("unsubscribe terminalGrid");
+        state.sync_world_snapshot(world(&[]));
+        assert_eq!(next(), None);
+    }
+
+    fn terminal_node() -> Structure {
+        Structure {
+            id: ObjId::from_u64(7),
+            pos: Pos::new(15, 25).unwrap(),
+            owner: None,
+            hits: TERMINAL_NODE_HITS,
+            hits_max: TERMINAL_NODE_HITS,
+            store: Store::default(),
+            off: false,
+            data: StructureData::TerminalNode { active: true },
+        }
+    }
+
+    #[test]
+    fn a_room_without_a_terminal_node_says_so() {
+        let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+        assert_eq!(terminal_node_stat(&room), json!(null));
+        room.structures.push(terminal_node());
+        assert_eq!(
+            terminal_node_stat(&room),
+            json!({ "active": true, "hits": TERMINAL_NODE_HITS, "hitsMax": TERMINAL_NODE_HITS })
+        );
     }
 }

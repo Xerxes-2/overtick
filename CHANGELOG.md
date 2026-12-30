@@ -12,6 +12,7 @@ What a bot or a server owner has to change, newest first.
   `--heap-mb` from about 4000, a bot that fills it loses its process, and starts afresh.
 - If you set `RUSTY_V8_ARCHIVE` to build a server for one of those systems, it must now be the
   `ptrcomp` archive.
+- The "Terminal nodes" view of the world map in the official client shows the nodes and their links.
 
 **Tests and simulators**
 

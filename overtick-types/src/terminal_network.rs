@@ -78,6 +78,15 @@ impl TerminalNetwork {
         grid
     }
 
+    /// Official `terminalNetwork.packActive`: the active cells for the world map, one bit each.
+    #[must_use]
+    pub fn pack_active(&self) -> Vec<u8> {
+        self.ids
+            .chunks(8)
+            .map(|ids| ids.iter().rev().fold(0, |byte, &id| byte << 1 | u8::from(id != 0)))
+            .collect()
+    }
+
     fn cell_index(&self, room: RoomName) -> Option<usize> {
         let cx = i32::from(room.wx) - i32::from(self.x);
         let cy = i32::from(room.wy) - i32::from(self.y);

@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use overtick_engine::{Room, World, room_objects};
 pub use overtick_engine::{format_user_id, parse_user_id};
 use overtick_types::{
-    ObjId, Pos, ResourceType, RoomName, RoomState, Structure, StructureData, UserId,
+    ObjId, Pos, ResourceType, RoomName, RoomState, Structure, StructureData, TerminalNetwork,
+    UserId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
@@ -732,6 +734,18 @@ impl RoomMap2Buckets {
             _ => {}
         }
     }
+}
+
+/// The `terminalGrid` payload of the official client's world map.
+#[must_use]
+pub fn serialize_terminal_grid(network: &TerminalNetwork) -> Value {
+    json!({
+        "x": network.x,
+        "y": network.y,
+        "width": network.width,
+        "height": network.height,
+        "active": STANDARD.encode(network.pack_active()),
+    })
 }
 
 /// Builds official Screeps `roomMap2` minimap overlay coordinates for a room.

@@ -17,6 +17,7 @@ use crate::{diff::format_user_id, sent_frames::SentFrames};
 
 /// A client that leaves more than this unread is dropped.
 const MAX_UNREAD_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const TERMINAL_GRID_CHANNEL: &str = "terminalGrid";
 const MAX_MEMORY_SUBS_PER_CLIENT: usize = 100;
 /// The ids of game clients start here, so that an id tells which hub has the client.
 pub(crate) const FIRST_GAME_CLIENT: u64 = 1 << 63;
@@ -97,12 +98,20 @@ struct MemorySub {
     tx: ClientTx,
 }
 
+#[derive(Debug)]
+struct TerminalGridSub {
+    client_id: u64,
+    tx: ClientTx,
+    sent: Option<Value>,
+}
+
 /// Subscription hub tracking connected WebSocket/SockJS observers per room and per user channel.
 #[derive(Debug, Default)]
 pub struct SubscriptionHub {
     next_id: u64,
     room_subs: BTreeMap<RoomName, Vec<RoomSub>>,
     map2_subs: BTreeMap<RoomName, Vec<(u64, String, ClientTx)>>,
+    terminal_grid_subs: Vec<TerminalGridSub>,
     map_visual_subs: BTreeMap<UserId, Vec<(u64, String, ClientTx)>>,
     console_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
     cpu_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
@@ -312,6 +321,31 @@ impl SubscriptionHub {
         retain_subs(&mut self.map2_subs, room, |(id, ..)| *id != client_id);
     }
 
+    /// The next [`Self::publish_terminal_grid`] sends the client its first grid.
+    pub fn subscribe_terminal_grid(&mut self, client_id: u64, tx: ClientTx) {
+        self.unsubscribe_terminal_grid(client_id);
+        self.terminal_grid_subs.push(TerminalGridSub { client_id, tx, sent: None });
+    }
+
+    pub fn unsubscribe_terminal_grid(&mut self, client_id: u64) {
+        self.terminal_grid_subs.retain(|s| s.client_id != client_id);
+    }
+
+    #[must_use]
+    pub fn is_terminal_grid_observed(&self) -> bool {
+        !self.terminal_grid_subs.is_empty()
+    }
+
+    pub fn publish_terminal_grid(&mut self, grid: &Value) {
+        self.terminal_grid_subs.retain_mut(|s| {
+            if s.sent.as_ref() == Some(grid) {
+                return !s.tx.is_closed();
+            }
+            s.sent = Some(grid.clone());
+            s.tx.send(json!([TERMINAL_GRID_CHANNEL, grid]).encode())
+        });
+    }
+
     /// Updates the authenticated user on all active room subscriptions for `client_id`.
     pub fn set_client_user(&mut self, client_id: u64, user: Option<UserId>) {
         self.sent.forget_client(client_id);
@@ -335,6 +369,7 @@ impl SubscriptionHub {
             !list.is_empty()
         });
         retain_non_empty_tuple(&mut self.map2_subs, client_id);
+        self.unsubscribe_terminal_grid(client_id);
         retain_non_empty_tuple(&mut self.map_visual_subs, client_id);
         retain_non_empty_pair(&mut self.console_subs, client_id);
         retain_non_empty_pair(&mut self.cpu_subs, client_id);

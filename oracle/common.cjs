@@ -199,4 +199,6 @@ function actionLogs(objects) {
   return out;
 }
 
-module.exports = { invokeIntent, cleanObject, buildGridData, buildTerminalGrid, actionLogs };
+const packTerminalGrid = (grid) => Buffer.from(terminalNetwork.packActive(grid)).toString('hex');
+
+module.exports = { invokeIntent, cleanObject, buildGridData, buildTerminalGrid, packTerminalGrid, actionLogs };

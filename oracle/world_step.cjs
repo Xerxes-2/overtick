@@ -11,7 +11,7 @@ const { open, insert, find, usersById, runRoom, runGlobal, setTerminalConnectivi
 const engineSrc = path.join(path.dirname(require.resolve('@screeps/engine/package.json')), 'src');
 const gameMod = require(path.join(engineSrc, 'game/game'));
 const utils = require(path.join(engineSrc, 'utils'));
-const { invokeIntent, cleanObject, buildTerminalGrid } = require('./common.cjs');
+const { invokeIntent, cleanObject, buildTerminalGrid, packTerminalGrid } = require('./common.cjs');
 
 // stdout carries the result; official `deletePowerCreep` logs to the console.
 console.log = (...args) => console.error(...args);
@@ -160,6 +160,7 @@ function runQueries(ctx, queries) {
   return {
     connections: (queries.connections || []).map(([a, b]) => Game.map.hasTerminalConnection(a, b)),
     nodeActive,
+    packedGrid: packTerminalGrid(ctx.grid),
     ordersFor: (queries.ordersFor || []).map((q) =>
       buildRuntimeForUser(q.user || anyUser, ctx)
         .Game.market.getAllOrders(null, q.roomName)
