@@ -19,6 +19,18 @@ impl CostMatrix {
         Self { costs: Box::new([0; TILE_COUNT]) }
     }
 
+    /// From official `CostMatrix._bits`, which is column-major (`x * 50 + y`).
+    #[must_use]
+    pub fn from_columns(columns: &[[u8; 50]; 50]) -> Self {
+        let mut m = Self::new();
+        for (x, column) in columns.iter().enumerate() {
+            for (row, &cost) in m.costs.as_chunks_mut::<50>().0.iter_mut().zip(column) {
+                row[x] = cost;
+            }
+        }
+        m
+    }
+
     #[must_use]
     pub fn get(&self, pos: Pos) -> u8 {
         self.costs[pos.index()]

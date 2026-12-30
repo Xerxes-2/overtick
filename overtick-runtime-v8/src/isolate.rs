@@ -71,6 +71,7 @@ impl BotIsolate {
             active: None,
             wasm_memories: Vec::new(),
             uncounted_instance: false,
+            path_finder: None,
         });
         isolate.add_near_heap_limit_callback(near_heap_limit, std::ptr::null_mut());
 

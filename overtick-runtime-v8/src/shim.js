@@ -4,6 +4,8 @@
 
 const _JSON_parse = JSON.parse;
 const lodash = globalThis._;
+// Rust copies the one a search fills: a bot's own could be of any size, and counted only once.
+const { Float64Array } = globalThis;
 
 // Official Screeps/Node alias: bots store isolate caches on `global.*`
 globalThis.global = globalThis;
@@ -636,11 +638,6 @@ Object.defineProperties(RoomPosition.prototype, {
 });
 globalThis.RoomPosition = RoomPosition;
 
-// engine utils.js `getRoomNameFromXY`.
-function roomNameFromXY(x, y) {
-  return (x < 0 ? `W${-x - 1}` : `E${x}`) + (y < 0 ? `N${-y - 1}` : `S${y}`);
-}
-
 function makeStore(raw, isLab) {
   const held = {};
   if (raw && Array.isArray(raw.held)) {
@@ -695,19 +692,23 @@ class CostMatrix {
   }
 }
 
-// Driver path-finder.js option coercion: `|0` wraps values past 2^31 negative, then clamps up to 1.
-function coercePfInt(val, def) {
-  return Math.max(1, (val | 0) || def);
+const __pathRooms = new Map();
+// Driver path-finder.js `toWorldPosition`: the native world spans W127..E127.
+function pathFinderRoom(name) {
+  const m = /^([WE])([0-9]+)([NS])([0-9]+)$/.exec(name);
+  if (!m || Number(m[2]) > 127 || Number(m[4]) > 127) throw new Error('Invalid room name');
+  const corner = [(m[1] === 'W' ? -m[2] - 1 : +m[2]) * 50, (m[3] === 'N' ? -m[4] - 1 : +m[4]) * 50];
+  __pathRooms.set(m[0], corner);
+  return corner;
 }
 
-// Driver path-finder.js `toWorldPosition`: the native world spans W127..E127.
-function pathFinderWorldPos(rp) {
+function pushWorldPos(out, rp) {
   const x = rp.x | 0;
   const y = rp.y | 0;
   if (!(x >= 0 && x < 50 && y >= 0 && y < 50)) throw new Error('Invalid room position');
-  const m = /^([WE])([0-9]+)([NS])([0-9]+)$/.exec(rp.roomName);
-  if (!m || Number(m[2]) > 127 || Number(m[4]) > 127) throw new Error('Invalid room name');
-  return { room: rp.roomName, x, y };
+  const { roomName } = rp;
+  const corner = __pathRooms.get(roomName) || pathFinderRoom(roomName);
+  out.push(corner[0] + x, corner[1] + y);
 }
 
 globalThis.PathFinder = {
@@ -717,33 +718,32 @@ globalThis.PathFinder = {
     if (!goals || (Array.isArray(goals) && goals.length === 0)) {
       return { path: [], ops: 0 };
     }
-    const goalList = (Array.isArray(goals) ? goals : [goals]).map((g) => {
-      if (g.x !== undefined && g.y !== undefined && g.roomName !== undefined) {
-        return Object.assign(pathFinderWorldPos(g), { range: 0 });
-      }
-      return Object.assign(pathFinderWorldPos(g.pos), { range: Math.max(0, g.range | 0) });
-    });
-    const originPos = pathFinderWorldPos(origin);
     const o = opts || {};
-    const cleanOpts = {
-      plainCost: Math.min(254, coercePfInt(o.plainCost, 1)),
-      swampCost: Math.min(254, coercePfInt(o.swampCost, 5)),
-      flee: !!o.flee,
-      maxOps: coercePfInt(o.maxOps, 2000),
-      maxRooms: Math.min(64, coercePfInt(o.maxRooms, 16)),
-      maxCost: coercePfInt(o.maxCost, 0xffffffff),
-      heuristicWeight: Math.min(9, Math.max(1, o.heuristicWeight || 1.2)),
-    };
-    const roomCb = typeof o.roomCallback === 'function' ? o.roomCallback : undefined;
-    const req = {
-      origin: originPos,
-      goals: goalList,
-      opts: cleanOpts,
-    };
-    const rawRes = host.pathfind(JSON.stringify(req), roomCb);
-    const res = JSON.parse(rawRes);
-    res.path = res.path.map((p) => new RoomPosition(p.x, p.y, p.room));
-    return res;
+    const req = [];
+    // Rust coerces the options as the driver does.
+    req.push(+o.plainCost, +o.swampCost, o.flee ? 1 : 0, +o.maxOps, +o.maxRooms, +o.maxCost, o.heuristicWeight ? Math.max(1, o.heuristicWeight) : 0);
+    for (const g of Array.isArray(goals) ? goals : [goals]) {
+      const bare = g.x !== undefined && g.y !== undefined && g.roomName !== undefined;
+      pushWorldPos(req, bare ? g : g.pos);
+      req.push(bare ? 0 : +g.range);
+    }
+    pushWorldPos(req, origin);
+    const cb = o.roomCallback;
+    const res = host.pathfind(new Float64Array(req), typeof cb !== 'function' ? undefined : (x, y) => {
+      const ret = cb(roomNameFromXY(x, y));
+      return ret && ret._bits;
+    });
+    const path = [];
+    let room;
+    let rx;
+    let ry;
+    for (let i = 3; i < res.length; i += 2) {
+      const x = Math.floor(res[i] / 50);
+      const y = Math.floor(res[i + 1] / 50);
+      if (x !== rx || y !== ry) room = roomNameFromXY(rx = x, ry = y);
+      path.push(new RoomPosition(res[i] - x * 50, res[i + 1] - y * 50, room));
+    }
+    return { path, ops: res[0], cost: res[1], incomplete: res[2] === 1 };
   },
 };
 

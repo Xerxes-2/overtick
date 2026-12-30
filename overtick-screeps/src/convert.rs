@@ -27,15 +27,9 @@ pub fn position(pos: WorldPos) -> Option<Position> {
     Some(Position::new(coord(pos.pos.x())?, coord(pos.pos.y())?, screeps_room_name(pos.room)?))
 }
 
-/// `LocalCostMatrix` is column-major (`x * 50 + y`), as official `CostMatrix._bits` is.
 #[must_use]
 pub fn cost_matrix(local: &LocalCostMatrix) -> CostMatrix {
-    let columns = &local.as_ref().0;
-    let mut m = CostMatrix::new();
-    for (i, cost) in m.raw_mut().iter_mut().enumerate() {
-        *cost = columns[i % 50][i / 50];
-    }
-    m
+    CostMatrix::from_columns(&local.as_ref().0)
 }
 
 #[must_use]

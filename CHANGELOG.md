@@ -2,6 +2,13 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Bots**
+
+- `PathFinder.search` of JavaScript bots costs less CPU, with the same results: at least
+  2 µs less for each, more with a `CostMatrix`.
+
 ## 0.2.22 — 2026-12-30
 
 **Bots**

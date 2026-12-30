@@ -1,8 +1,9 @@
-use std::{cell::Cell, collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use overtick_engine::ThreadClock;
 use overtick_pathfinder::{
-    CostMatrix, Goal, RoomDecision, SearchAbort, SearchOpts, WorldPos, search_checked,
+    CostMatrix, DriverOpts, Goal, PathFinder, RoomDecision, SearchAbort, SearchOpts, WorldPos,
+    goal_range,
 };
 use overtick_types::{
     BotOutput, ErrorCode, GlobalIntent, Intent, ObjId, Pos, ROOM_SIZE, RoomName, RoomStatusKind,
@@ -13,7 +14,6 @@ use overtick_types::{
         ROOM_VISUAL_MAX_LENGTH, validate_foreign_segment,
     },
 };
-use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{ForeignSegment, V8SandboxConfig},
@@ -63,6 +63,7 @@ pub(crate) struct V8HostSlot {
     /// An instance whose memory is not in `wasm_memories`: it still starts, or it failed to
     /// and may live on through an imported table.
     pub uncounted_instance: bool,
+    pub path_finder: Option<PathFinder>,
 }
 
 pub(crate) fn install_host_callbacks(
@@ -233,219 +234,121 @@ fn cb_has_terminal_connection(
     rv.set_bool(connected);
 }
 
-#[derive(Deserialize)]
-struct JsPos {
-    room: RoomName,
-    x: u8,
-    y: u8,
+struct PathRequest {
+    origin: WorldPos,
+    goals: Vec<Goal>,
+    opts: SearchOpts,
 }
 
-#[derive(Deserialize)]
-struct JsGoal {
-    room: RoomName,
-    x: u8,
-    y: u8,
-    #[serde(default)]
-    range: f64,
+/// Reads what `PathFinder.search` in `shim.js` writes: seven options, `x, y, range` of each
+/// goal, then the origin's `x, y`.
+fn read_path_request(arg: v8::Local<'_, v8::Value>) -> Option<PathRequest> {
+    let view = v8::Local::<v8::Float64Array>::try_from(arg).ok()?;
+    let mut raw = vec![0; view.byte_length()];
+    view.copy_contents(&mut raw);
+    let nums: Vec<f64> = raw.as_chunks().0.iter().map(|b| f64::from_ne_bytes(*b)).collect();
+    let (&[plain, swamp, flee, max_ops, max_rooms, max_cost, weight], rest) =
+        nums.split_first_chunk()?;
+    let (goals, &[x, y]) = rest.split_last_chunk()?;
+    Some(PathRequest {
+        origin: world_pos(x, y)?,
+        goals: goals
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&[x, y, range]| Some(Goal { pos: world_pos(x, y)?, range: goal_range(range) }))
+            .collect::<Option<_>>()?,
+        opts: DriverOpts {
+            plain_cost: Some(plain),
+            swamp_cost: Some(swamp),
+            flee: Some(flee != 0.0),
+            max_ops: Some(max_ops),
+            max_rooms: Some(max_rooms),
+            max_cost: Some(max_cost),
+            heuristic_weight: Some(weight),
+        }
+        .resolve(),
+    })
 }
 
-#[derive(Deserialize, Default)]
-struct JsSearchOpts {
-    #[serde(rename = "plainCost")]
-    plain_cost: Option<f64>,
-    #[serde(rename = "swampCost")]
-    swamp_cost: Option<f64>,
-    flee: Option<bool>,
-    #[serde(rename = "maxOps")]
-    max_ops: Option<f64>,
-    #[serde(rename = "maxRooms")]
-    max_rooms: Option<f64>,
-    #[serde(rename = "maxCost")]
-    max_cost: Option<f64>,
-    #[serde(rename = "heuristicWeight")]
-    heuristic_weight: Option<f64>,
+fn world_pos(x: f64, y: f64) -> Option<WorldPos> {
+    let split = |v: f64| {
+        let (v, side) = (v as i32, i32::from(ROOM_SIZE));
+        Some((i16::try_from(v.div_euclid(side)).ok()?, v.rem_euclid(side) as u8))
+    };
+    let ((wx, x), (wy, y)) = (split(x)?, split(y)?);
+    Some(WorldPos::new(RoomName::from_coords(wx, wy), Pos::new(x, y)?))
 }
 
-#[derive(Deserialize)]
-struct JsPathReq {
-    origin: JsPos,
-    goals: Vec<JsGoal>,
-    #[serde(default)]
-    opts: JsSearchOpts,
-}
-
-#[derive(Serialize)]
-struct JsPathStep {
-    room: RoomName,
-    x: u8,
-    y: u8,
-}
-
-#[derive(Serialize)]
-struct JsPathResp {
-    path: Vec<JsPathStep>,
-    ops: u32,
-    cost: u32,
-    incomplete: bool,
-}
-
+/// Returns `[ops, cost, incomplete, x, y, x, y, ..]`.
 fn cb_pathfind(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
 ) {
-    let mut req_bytes = args.get(0).to_rust_string_lossy(scope).into_bytes();
-    let room_cb = v8::Local::<v8::Function>::try_from(args.get(1)).ok();
-    let Some(resp) = run_pathfind_request(scope, &mut req_bytes, room_cb) else {
+    let Some(req) = read_path_request(args.get(0)) else {
         return;
     };
-    let json = simd_json::to_string(&resp)
-        .unwrap_or_else(|_| r#"{"path":[],"ops":0,"cost":0,"incomplete":true}"#.to_owned());
-    if let Some(s) = v8::String::new(scope, &json) {
-        rv.set(s.into());
-    }
-}
-
-fn run_pathfind_request(
-    scope: &v8::PinScope<'_, '_>,
-    req_bytes: &mut [u8],
-    room_cb: Option<v8::Local<'_, v8::Function>>,
-) -> Option<JsPathResp> {
-    let empty = JsPathResp { path: Vec::new(), ops: 0, cost: 0, incomplete: true };
-    let Ok(req) = simd_json::from_slice::<JsPathReq>(req_bytes) else {
-        return Some(empty);
+    let room_cb = v8::Local::<v8::Function>::try_from(args.get(1)).ok();
+    // A room callback may search too: that one finds no finder here and makes its own.
+    let Some((mut finder, terrains)) = scope.get_slot_mut::<V8HostSlot>().and_then(|s| {
+        let terrains = Arc::clone(&s.active.as_ref()?.terrains);
+        Some((s.path_finder.take().unwrap_or_default(), terrains))
+    }) else {
+        return;
     };
-    let Some(origin_pos) = Pos::new(req.origin.x, req.origin.y) else {
-        return Some(empty);
-    };
-    let goals: Vec<Goal> = req
-        .goals
-        .iter()
-        .filter_map(|g| {
-            let range = if g.range.is_finite() {
-                g.range.clamp(0.0, f64::from(u32::MAX)) as u32
-            } else {
-                0
-            };
-            Pos::new(g.x, g.y).map(|pos| Goal { pos: WorldPos::new(g.room, pos), range })
+    let res = finder.search_checked(req.origin, &req.goals, &req.opts, &*terrains, |room| {
+        room_cb.map_or(RoomDecision::Default, |cb| {
+            invoke_js_room_cb(scope, cb, room).unwrap_or(RoomDecision::Abort)
         })
-        .collect();
-    let defaults = SearchOpts::default();
-    let clamp_u8 = |v: Option<f64>, def: u8| -> u8 {
-        v.filter(|x| x.is_finite() && *x != 0.0).map_or(def, |x| x.trunc().clamp(1.0, 254.0) as u8)
-    };
-    let clamp_u32 = |v: Option<f64>, def: u32| -> u32 {
-        v.filter(|x| x.is_finite() && *x != 0.0)
-            .map_or(def, |x| x.trunc().clamp(1.0, f64::from(u32::MAX)) as u32)
-    };
-    let opts = SearchOpts {
-        plain_cost: clamp_u8(req.opts.plain_cost, defaults.plain_cost),
-        swamp_cost: clamp_u8(req.opts.swamp_cost, defaults.swamp_cost),
-        flee: req.opts.flee.unwrap_or(defaults.flee),
-        max_ops: clamp_u32(req.opts.max_ops, defaults.max_ops),
-        max_rooms: req
-            .opts
-            .max_rooms
-            .filter(|x| x.is_finite() && *x != 0.0)
-            .map_or(defaults.max_rooms, |x| x.trunc().clamp(1.0, 64.0) as usize),
-        max_cost: clamp_u32(req.opts.max_cost, defaults.max_cost),
-        heuristic_weight: req
-            .opts
-            .heuristic_weight
-            .filter(|x| !x.is_nan() && *x != 0.0)
-            .map_or(defaults.heuristic_weight, |x| x.clamp(1.0, 9.0)),
-    };
-    let Some(terrains) = scope
-        .get_slot::<V8HostSlot>()
-        .and_then(|s| s.active.as_ref())
-        .map(|a| Arc::clone(&a.terrains))
-    else {
-        return Some(empty);
-    };
-    let aborted = Cell::new(false);
-    let res = match search_checked(
-        WorldPos::new(req.origin.room, origin_pos),
-        &goals,
-        &opts,
-        &*terrains,
-        |room_name| {
-            if aborted.get() {
-                return RoomDecision::Abort;
-            }
-            room_cb.map_or(RoomDecision::Default, |cb| {
-                invoke_js_room_cb(scope, cb, room_name, &aborted)
-            })
-        },
-    ) {
-        Ok(res) => res,
-        Err(SearchAbort::CallbackAborted) => return None,
+    });
+    if let Some(slot) = scope.get_slot_mut::<V8HostSlot>() {
+        slot.path_finder = Some(finder);
+    }
+    match res {
+        Ok(res) => {
+            let head = [res.ops, res.cost, res.incomplete.into()];
+            let path = res.path.iter().flat_map(|p| [p.global_x(), p.global_y()]);
+            let nums: Vec<v8::Local<'_, v8::Value>> = head
+                .into_iter()
+                .map(|n| v8::Integer::new_from_unsigned(scope, n).into())
+                .chain(path.map(|n| v8::Integer::new(scope, n).into()))
+                .collect();
+            rv.set(v8::Array::new_with_elements(scope, &nums).into());
+        }
+        Err(SearchAbort::CallbackAborted) => {}
         Err(SearchAbort::MissingTerrain(_)) => {
             if let Some(msg) = v8::String::new(scope, SearchAbort::MISSING_TERRAIN) {
                 let err = v8::Exception::error(scope, msg);
                 scope.throw_exception(err);
             }
-            return None;
         }
-    };
-    Some(JsPathResp {
-        path: res
-            .path
-            .into_iter()
-            .map(|wp| JsPathStep { room: wp.room, x: wp.pos.x(), y: wp.pos.y() })
-            .collect(),
-        ops: res.ops,
-        cost: res.cost,
-        incomplete: res.incomplete,
-    })
+    }
 }
 
+/// The callback gets the room's `x, y` and returns `false` or the matrix's `_bits`; `None` when
+/// it threw.
 fn invoke_js_room_cb(
     scope: &v8::PinScope<'_, '_>,
     cb: v8::Local<'_, v8::Function>,
-    room_name: RoomName,
-    aborted: &Cell<bool>,
-) -> RoomDecision<'static> {
-    let Some(arg) = v8::String::new(scope, &room_name.to_string()) else {
-        return RoomDecision::Default;
-    };
+    room: RoomName,
+) -> Option<RoomDecision<'static>> {
     let undef = v8::undefined(scope);
-    let Some(ret) = cb.call(scope, undef.into(), &[arg.into()]) else {
-        aborted.set(true);
-        return RoomDecision::Abort;
-    };
-    if ret.is_boolean() && !ret.boolean_value(scope) {
-        return RoomDecision::Blocked;
+    let xy = [room.wx, room.wy].map(|n| v8::Integer::new(scope, n.into()).into());
+    let ret = cb.call(scope, undef.into(), &xy)?;
+    if ret.is_false() {
+        return Some(RoomDecision::Blocked);
     }
-    let Ok(obj) = v8::Local::<v8::Object>::try_from(ret) else {
-        return RoomDecision::Default;
-    };
-    let Some(bits_key) = v8::String::new(scope, "_bits") else {
-        return RoomDecision::Default;
-    };
-    let Some(bits_val) = obj.get(scope, bits_key.into()) else {
-        aborted.set(true);
-        return RoomDecision::Abort;
-    };
-    let Ok(arr) = v8::Local::<v8::Uint8Array>::try_from(bits_val) else {
-        return RoomDecision::Default;
-    };
-    let mut raw = [0u8; 2500];
-    if arr.byte_length() != 2500 || arr.copy_contents(&mut raw) < 2500 {
-        return RoomDecision::Default;
-    }
-    // Official Screeps CostMatrix stores `_bits` column-major (`x * 50 + y`); transpose to row-major.
-    let mut cm = CostMatrix::new();
-    for x in 0..50u8 {
-        for y in 0..50u8 {
-            let cost = raw[usize::from(x) * 50 + usize::from(y)];
-            if cost != 0
-                && let Some(pos) = Pos::new(x, y)
-            {
-                cm.set(pos, cost);
-            }
+    let mut columns = [[0; 50]; 50];
+    Some(match v8::Local::<v8::Uint8Array>::try_from(ret) {
+        Ok(bits)
+            if bits.byte_length() == 2500
+                && bits.copy_contents(columns.as_flattened_mut()) == 2500 =>
+        {
+            RoomDecision::Matrix(std::borrow::Cow::Owned(CostMatrix::from_columns(&columns)))
         }
-    }
-    RoomDecision::Matrix(std::borrow::Cow::Owned(cm))
+        _ => RoomDecision::Default,
+    })
 }
 
 fn cb_cpu_used(

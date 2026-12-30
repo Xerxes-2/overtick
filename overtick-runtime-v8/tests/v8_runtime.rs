@@ -3344,6 +3344,109 @@ fn oracle_report(
     simd_json::to_owned_value(&mut oracle_bytes).unwrap()
 }
 
+/// Leaves out what the official native code does not mean to answer: a `null` callback, and a
+/// weight that is no number.
+const PATH_FINDER_PROBE: &str = r"function() {
+  let seed = 7;
+  const rnd = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  const at = () => new RoomPosition(rnd(50), rnd(50), ['W0N0', 'E0N0', 'W0S0', 'E0S0'][rnd(4)]);
+  const attempt = (f) => {
+    try {
+      const { path, ops, cost, incomplete } = f();
+      return [path.map((p) => `${p.roomName}:${p.x}:${p.y}`).join(), ops, cost, incomplete];
+    } catch (e) {
+      return e.message;
+    }
+  };
+  const costs = new PathFinder.CostMatrix();
+  for (let i = 0; i < 300; i++) costs.set(rnd(50), rnd(50), [1, 3, 9, 255][rnd(4)]);
+  const seen = [];
+  const inner = [];
+  const callbacks = [
+    undefined, 'no function',
+    () => costs,
+    (room) => { seen.push(room); return room !== 'E0N0' && costs; },
+    () => [undefined, null, 0, '', true, {}][rnd(6)],
+    (room) => {
+      if (inner.length < 40) inner.push(attempt(() => PathFinder.search(at(), at(), { maxRooms: 1 })));
+      return room === 'W0S0' ? costs : undefined;
+    },
+    () => { throw new Error('from the callback'); },
+    (room) => { if (room === 'E0S0') throw new Error('from a later room'); },
+  ];
+  const nums = [undefined, null, 0, 1, 2.9, '3', -4, 300, NaN, Infinity, 4294967297];
+  const num = () => nums[rnd(nums.length)];
+  const out = [];
+  for (let i = 0; i < 240; i++) {
+    const goal = () => rnd(3) ? { pos: at(), range: rnd(2) ? rnd(6) : num() } : at();
+    const odd = i % 3 === 0;
+    const opts = {
+      roomCallback: callbacks[i % callbacks.length],
+      flee: rnd(4) === 0,
+      plainCost: odd ? num() : 2,
+      swampCost: odd ? num() : 10,
+      maxOps: odd ? num() : 20000,
+      maxRooms: odd ? num() : 4,
+      maxCost: odd ? num() : undefined,
+      heuristicWeight: odd ? [0, 0.5, '0', 2.5, 20, NaN][rnd(6)] : undefined,
+    };
+    out.push(attempt(() => PathFinder.search(at(), rnd(2) ? goal() : [goal(), goal(), goal()], opts)));
+  }
+  const home = { x: 5, y: 5, roomName: 'W0N0' };
+  for (const bad of [
+    { x: 50, y: 5, roomName: 'W0N0' }, { x: -1, y: 5, roomName: 'W0N0' }, { x: 5, y: 5, roomName: 'sim' },
+    { x: 5, y: 5, roomName: 'W128N0' }, { x: 5, y: 5, roomName: 'E9N0' }, { x: 5.9, y: '6', roomName: 'W00N000' },
+  ]) {
+    out.push(attempt(() => PathFinder.search(bad, home)), attempt(() => PathFinder.search(home, bad)));
+  }
+  return { out, inner, seen };
+}";
+
+#[test]
+fn path_finder_answers_as_the_official_one() {
+    use simd_json::{json, prelude::*};
+
+    let mut seed = 1u32;
+    let mut terrain = || -> String {
+        (0..2500)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let (x, y) = (i % 50, i / 50);
+                let exit = (20..30).contains(&x) || (20..30).contains(&y);
+                match seed >> 16 & 7 {
+                    _ if x % 49 == 0 || y % 49 == 0 => {
+                        if exit {
+                            '0'
+                        } else {
+                            '1'
+                        }
+                    }
+                    0 | 1 => '1',
+                    2 => '2',
+                    _ => '0',
+                }
+            })
+            .collect()
+    };
+    let rooms: Vec<_> = ["W0N0", "E0N0", "W0S0", "E0S0"]
+        .map(|name| json!({ "name": name, "terrain": terrain(), "objects": [] }))
+        .into();
+    let scenario = json!({
+        "time": 1,
+        "rooms": rooms,
+        "users": [{ "_id": "1", "username": "p1", "gcl": 0, "power": 0 }],
+        "flags": [],
+    });
+    let (ours, official) = v8_and_oracle_reports(&scenario, "1", PATH_FINDER_PROBE);
+    for list in ["out", "inner", "seen"] {
+        let (ours, official) = (ours[list].as_array().unwrap(), official[list].as_array().unwrap());
+        assert_eq!(ours.len(), official.len(), "{list}");
+        for (i, (a, b)) in ours.iter().zip(official).enumerate() {
+            assert_eq!(a, b, "{list}[{i}]");
+        }
+    }
+}
+
 /// Packs one `Game` three times with a bridge that reads by id and one that may not, whose
 /// `getOwnPropertyDescriptor` hides the getters. The first pass of each only proves them.
 const BRIDGE_BY_ID_PROBE: &str = r"function() {
