@@ -11,6 +11,8 @@ What a bot or a server owner has to change, newest first.
   bring back an extractor that is already gone.
 - `--load` keeps the effects that an official world stores as an object, not a list: those of power
   creeps, and what protects a controller held by an invader core.
+- A room on the web page shows the body of each creep as a ring in the colours of the game, with lost
+  hits dim, where it looks, and what it does: strikes, shots, heals, work, transfers and deaths.
 
 **JavaScript bots**
 

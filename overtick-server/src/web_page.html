@@ -396,7 +396,7 @@ const syncUnits = () => {
 
 // ---- One room
 
-const room = { name: null, objects: {}, before: {}, users: {}, time: 0, at: 0, pace: 1000, replay: null, missedAt: -Infinity }
+const room = { name: null, objects: {}, before: {}, turns: {}, flows: [], deaths: [], users: {}, time: 0, at: 0, pace: 1000, replay: null, missedAt: -Infinity }
 const roomCanvas = $('#room canvas')
 const SPEEDS = [1, 3, 10]
 let speed = 0
@@ -415,14 +415,64 @@ const merge = (objects, changes) => {
     }
   }
 }
+const isCreep = o => o.type === 'creep' || o.type === 'powerCreep'
+const isAt = (a, b) => a.x === b.x && a.y === b.y
+/** Not across the room, to an exit on the other side. */
+const isStep = (a, b) => a && !isAt(a, b) && Math.hypot(b.x - a.x, b.y - a.y) <= 2
+/** A creep looks where it goes, else at what it works on, else where it looked. */
+const turn = (id, o) => {
+  const was = room.before[id], last = room.turns[id]?.to
+  const target = [
+    ...Object.entries(o.actionLog ?? {}).map(([name, at]) => ACTIONS[name] && at),
+    ...room.flows.map(({ from, to }) => from.id === id ? to.o : to.id === id && from.o),
+  ].find(at => at && at.x !== undefined && !isAt(o, at))
+  const [a, b] = isStep(was, o) ? [was, o] : [o, target]
+  const to = b ? Math.atan2(b.y - a.y, b.x - a.x) : last ?? -Math.PI / 2, from = last ?? to
+  const angle = to - from
+  return { from, to: from + angle - 2 * Math.PI * Math.round(angle / 2 / Math.PI) }
+}
+const isPaid = (o, log) => log.build || log.repair || log.upgradeController || log.transferEnergy || !isCreep(o) && (log.attack || log.heal)
+/** They use up what they hold, and the log does not tell. */
+const USERS = ['extension', 'spawn', 'powerSpawn', 'factory', 'lab']
+/** The server logs no transfer: one shows as a creep and a neighbour, of which one lost what the other got. */
+const flows = () => {
+  const { before, objects } = room, gains = [], losses = [], found = []
+  const stored = o => o?.store ?? (o?.resourceType ? { [o.resourceType]: o[o.resourceType] } : {})
+  for (const id of new Set([...Object.keys(before), ...Object.keys(objects)])) {
+    const was = before[id], is = objects[id], o = is ?? was, log = is?.actionLog ?? {}
+    if (was === is || isCreep(o) && !(was && is)) continue
+    const [had, has] = [stored(was), stored(is)]
+    for (const what of new Set([...Object.keys(had), ...Object.keys(has)])) {
+      const amount = (has[what] ?? 0) - (had[what] ?? 0), entry = { id, what, o: was ?? is, amount: Math.abs(amount) }
+      if (amount > 0 && !log.harvest && !['tombstone', 'ruin'].includes(o.type)) gains.push(entry)
+      if (amount < 0 && !(what === 'energy' && isPaid(o, log))) losses.push(entry)
+    }
+  }
+  const pairs = gains.flatMap(to => losses.map(from => ({ from, to }))).filter(({ from, to }) =>
+    from.what === to.what && (isCreep(from.o) || isCreep(to.o)) && Math.max(Math.abs(from.o.x - to.o.x), Math.abs(from.o.y - to.o.y)) < 2)
+  // The same amount on both sides is hardly by chance.
+  const isEven = ({ from, to }) => from.amount === to.amount
+  for (const pair of [...pairs.filter(isEven), ...pairs.filter(({ from }) => !USERS.includes(from.o.type))]) {
+    const { from, to } = pair, amount = Math.min(from.amount, to.amount)
+    if (!amount) continue
+    from.amount -= amount
+    to.amount -= amount
+    found.push(pair)
+  }
+  return found
+}
 /** `isWhole`: what is not in `changes` is gone. */
 const advance = (changes, time, isWhole = false) => {
   const now = performance.now()
   if (room.at) room.pace = Math.min(3000, Math.max(50, now - room.at))
   room.at = now
-  room.before = Object.fromEntries(Object.entries(room.objects).map(([id, { x, y }]) => [id, { x, y }]))
+  room.before = { ...room.objects }
   if (isWhole) room.objects = {}
   merge(room.objects, changes)
+  const creeps = Object.entries(room.objects).filter(([, o]) => isCreep(o))
+  room.flows = flows()
+  room.turns = Object.fromEntries(creeps.map(([id, o]) => [id, turn(id, o)]))
+  room.deaths = Object.values(room.objects).map(o => room.before[o.creepId ?? o.powerCreepId]).filter(o => o && !room.objects[o._id])
   room.time = time
   showTime()
 }
@@ -440,7 +490,7 @@ const showTime = () => {
 }
 
 const channel = () => 'room:shard0/' + room.name
-const clear = () => Object.assign(room, { objects: {}, before: {}, at: 0 })
+const clear = () => Object.assign(room, { objects: {}, before: {}, turns: {}, flows: [], deaths: [], at: 0 })
 const goLive = () => {
   clearTimeout(room.replay?.timer)
   room.replay = null
@@ -487,9 +537,14 @@ const STRUCTURES = {
   lab: '#c08bff', factory: '#d88a5a', observer: '#9aa4b5', nuker: '#ff6b6b', powerSpawn: '#ff5470', extractor: '#777f8c',
   portal: '#5b7cff', powerBank: '#ff3355', invaderCore: '#e0533d', keeperLair: '#444', terminalNode: '#7fb8ff',
 }
-const BEAMS = {
-  attack: '#ff4d3d', rangedAttack: '#5f8dff', heal: '#56e06f', rangedHeal: '#56e06f', build: '#ffe066', repair: '#ffe066',
-  upgradeController: '#ffe066', reserveController: '#c08bff', attackController: '#ff4d3d', harvest: '#ffffff80', transferEnergy: '#8fe0d0',
+// The colours of the game.
+const PARTS = {
+  attack: '#f93842', ranged_attack: '#5d80b2', heal: '#65fd62', claim: '#b99cfb', work: '#ffe56d', tough: '#ffffff', carry: '#777777', move: '#a9b7c6',
+}
+const ACTIONS = {
+  attack: ['shot', '#ff4d3d'], rangedAttack: ['shot', '#5f8dff'], heal: ['shot', '#56e06f'], rangedHeal: ['shot', '#56e06f'],
+  build: ['beam', '#ffe066'], repair: ['beam', '#ffe066'], upgradeController: ['stream', '#ffe066'], transferEnergy: ['stream', '#ffe066'],
+  reserveController: ['beam', '#c08bff'], attackController: ['beam', '#ff4d3d'], harvest: ['dig', '#ffe066'], power: ['beam', '#ff5470'],
 }
 const circle = (g, x, y, r) => { g.beginPath(); g.arc(x, y, r, 0, 7) }
 const fullness = ({ store, storeCapacity, storeCapacityResource }) => {
@@ -589,48 +644,164 @@ const drawThing = (g, o) => {
     if (o.user) g.stroke()
   }
 }
-const drawCreep = (g, o, { x, y }) => {
-  circle(g, x, y, .48)
-  g.fillStyle = '#0b0c0e'
-  g.fill()
-  drawBadge(g, room.users[o.user]?.username ?? world.users[o.user]?.username, x, y, .66)
-  g.strokeStyle = color(o.user)
-  g.lineWidth = .13
-  g.stroke()
-  if (o.hits < o.hitsMax) {
+/** Both halves of an arc around `middle`, from `start` to `end` of it. */
+const arcs = (g, middle, start, end) => {
+  for (const side of [1, -1]) {
     g.beginPath()
-    g.arc(x, y, .62, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * o.hits / o.hitsMax)
-    g.strokeStyle = '#56e06f'
+    g.arc(0, 0, .43, middle + side * start, middle + side * end, side < 0)
     g.stroke()
   }
 }
-const drawActions = (g, o, from, fade) => {
-  for (const [action, target] of Object.entries(o.actionLog ?? {})) {
-    if (!target) continue
-    if (action === 'say') {
-      g.font = '.7px system-ui'
-      const width = g.measureText(target.message).width + .5
-      g.fillStyle = '#f2f4f8'
-      g.beginPath()
-      g.roundRect(from.x - width / 2, from.y - 1.6, width, .9, .2)
-      g.fill()
-      g.fillStyle = '#14161a'
-      g.fillText(target.message, from.x, from.y - 1.12)
-    } else if (action === 'rangedMassAttack') {
-      circle(g, from.x, from.y, 3 * (1 - fade) + .5)
-      g.strokeStyle = BEAMS.rangedAttack
-      g.globalAlpha = fade
-      g.stroke()
-    } else if (BEAMS[action] && target.x !== undefined) {
-      g.strokeStyle = BEAMS[action]
-      g.globalAlpha = fade
-      g.lineWidth = .16
-      g.beginPath()
-      g.moveTo(from.x, from.y)
-      g.lineTo(target.x, target.y)
-      g.stroke()
-    }
+/** Around a creep that looks to the right: `move` behind it, the rest from the front on, lost hits dim. */
+const drawBody = (g, body) => {
+  const kinds = {}
+  for (const { type, hits } of body) {
+    const kind = kinds[type] ??= { count: 0, hits: 0 }
+    kind.count++
+    kind.hits += hits / 100
+  }
+  // Fifty parts fill the ring. The root leaves those of a small creep large enough to see.
+  const part = Math.PI * Math.sqrt(body.length / 50) / body.length
+  let front = 0
+  for (const [type, fill] of Object.entries(PARTS)) {
+    const { count, hits } = kinds[type] ?? {}
+    if (!count) continue
+    const isMove = type === 'move', middle = isMove ? Math.PI : 0, start = isMove ? 0 : front
+    g.strokeStyle = fill
+    g.globalAlpha = .25
+    arcs(g, middle, start + hits * part, start + count * part)
     g.globalAlpha = 1
+    if (hits) arcs(g, middle, start, start + hits * part)
+    if (!isMove) front += count * part
+  }
+}
+const drawCreep = (g, o, { x, y, angle }, lost) => {
+  g.save()
+  g.translate(x, y)
+  g.rotate(angle)
+  g.lineCap = 'butt'
+  g.fillStyle = color(o.user)
+  g.beginPath()
+  g.moveTo(.72, 0)
+  g.lineTo(.48, -.2)
+  g.lineTo(.48, .2)
+  g.fill()
+  circle(g, 0, 0, .51)
+  g.fillStyle = '#0b0c0e'
+  g.fill()
+  g.lineWidth = .15
+  if (o.body) drawBody(g, o.body)
+  else {
+    g.strokeStyle = '#ff5470'
+    arcs(g, 0, 0, Math.PI * o.hits / o.hitsMax)
+  }
+  g.restore()
+  circle(g, x, y, .32)
+  g.strokeStyle = color(o.user)
+  g.lineWidth = .07
+  g.stroke()
+  drawBadge(g, room.users[o.user]?.username ?? world.users[o.user]?.username, x, y, .54)
+  if (!lost) return
+  circle(g, x, y, .51)
+  g.fillStyle = '#ff2b2b'
+  g.globalAlpha = lost
+  g.fill()
+  g.globalAlpha = 1
+}
+
+const within = t => Math.max(0, Math.min(1, t))
+const between = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+const drawLine = (g, a, b) => {
+  g.beginPath()
+  g.moveTo(a.x, a.y)
+  g.lineTo(b.x, b.y)
+  g.stroke()
+}
+const drawStream = (g, from, to, t) => {
+  for (let i = 0; i < 4; i++) {
+    const way = t * 1.6 - i * .2
+    if (way < 0 || way >= 1) continue
+    const { x, y } = between(from, to, way)
+    circle(g, x, y, .12)
+    g.fill()
+  }
+}
+/** Each draws in the colour of its action, `t` from 0 to 1 through the tick. */
+const EFFECTS = {
+  beam(g, from, to, t) {
+    g.globalAlpha = 1 - t
+    drawLine(g, from, to)
+    for (let i = 0; i < 5; i++) {
+      const angle = i * 1.26 + to.x + t, far = .2 + .6 * t
+      circle(g, to.x + Math.cos(angle) * far, to.y + Math.sin(angle) * far, .07)
+      g.fill()
+    }
+  },
+  shot(g, from, to, t) {
+    const way = within(t * 2.5)
+    if (way < 1) return drawLine(g, between(from, to, Math.max(0, way - .3)), between(from, to, way))
+    g.globalAlpha = 1 - t
+    circle(g, to.x, to.y, .3 + (t - .4) * .8)
+    g.stroke()
+  },
+  strike(g, from, to, t) {
+    const middle = Math.atan2(from.y - to.y, from.x - to.x), way = within(t * 3)
+    g.globalAlpha = 1 - t
+    g.beginPath()
+    g.arc(to.x, to.y, .5, middle - .9, middle - .9 + 1.8 * way)
+    g.stroke()
+  },
+  stream: drawStream,
+  dig: (g, from, to, t) => drawStream(g, to, from, t),
+}
+const drawPlus = (g, { x, y }, t) => {
+  g.globalAlpha = 1 - t
+  g.lineWidth = .12
+  drawLine(g, { x: x + .25, y: y - .4 - t * .5 }, { x: x + .65, y: y - .4 - t * .5 })
+  drawLine(g, { x: x + .45, y: y - .6 - t * .5 }, { x: x + .45, y: y - .2 - t * .5 })
+}
+const drawActions = (g, o, from, t) => {
+  g.lineCap = 'round'
+  for (const [action, target] of Object.entries(o.actionLog ?? {})) {
+    if (!target || !ACTIONS[action] || target.x === undefined) continue
+    const [effect, fill] = ACTIONS[action]
+    g.fillStyle = g.strokeStyle = fill
+    g.lineWidth = .16
+    if (!isAt(o, target)) {
+      const edge = between(from, target, Math.min(1, .5 / Math.hypot(target.x - from.x, target.y - from.y)))
+      EFFECTS[action === 'attack' && isCreep(o) ? 'strike' : effect](g, edge, target, t)
+    }
+    if (action === 'heal' || action === 'rangedHeal') drawPlus(g, target, t)
+    g.globalAlpha = 1
+  }
+  if (o.actionLog?.rangedMassAttack) {
+    circle(g, from.x, from.y, 3 * t + .5)
+    g.strokeStyle = ACTIONS.rangedAttack[1]
+    g.lineWidth = .16
+    g.globalAlpha = 1 - t
+    g.stroke()
+    g.globalAlpha = 1
+  }
+  const say = o.actionLog?.say
+  if (!say) return
+  g.font = '.7px system-ui'
+  const width = g.measureText(say.message).width + .5
+  g.fillStyle = '#f2f4f8'
+  g.beginPath()
+  g.roundRect(from.x - width / 2, from.y - 1.6, width, .9, .2)
+  g.fill()
+  g.fillStyle = '#14161a'
+  g.fillText(say.message, from.x, from.y - 1.12)
+}
+const drawDeath = (g, { x, y, user }, t) => {
+  g.fillStyle = g.strokeStyle = color(user, 1 - t)
+  g.lineWidth = .1
+  circle(g, x, y, .5 + t * .7)
+  g.stroke()
+  for (let i = 0; i < 8; i++) {
+    const angle = i * Math.PI / 4 + .4, far = .3 + 1.1 * Math.sqrt(t)
+    circle(g, x + Math.cos(angle) * far, y + Math.sin(angle) * far, .13 * (1 - t))
+    g.fill()
   }
 }
 const neighbour = dx => {
@@ -655,23 +826,31 @@ const drawRoom = () => {
   g.translate(.5, .5)
   g.textAlign = 'center'
   g.textBaseline = 'middle'
-  const isCreep = o => o.type === 'creep' || o.type === 'powerCreep'
   const objects = Object.entries(room.objects), all = objects.map(([, o]) => o)
   drawRoads(g, all)
   const done = Math.min(1, (performance.now() - room.at) / room.pace)
   const isLast = o => o.type === 'rampart'
   const things = all.filter(o => !isCreep(o) && o.type !== 'road').sort((a, b) => isLast(a) - isLast(b))
   things.forEach(o => drawThing(g, o))
-  const place = ([id, o]) => {
-    const from = room.before[id] ?? o
-    // Not across the room to an exit on the other side.
-    if (Math.hypot(o.x - from.x, o.y - from.y) > 2) return o
-    return { x: from.x + (o.x - from.x) * done, y: from.y + (o.y - from.y) * done }
+  /** On its way from where it was, and for a moment close to what it hits or digs. */
+  const place = (id, o) => {
+    const was = room.before[id], { from, to } = room.turns[id], { attack, harvest } = o.actionLog ?? {}
+    const at = isStep(was, o) ? between(was, o, done) : o, target = attack ?? harvest
+    const reach = target && Math.hypot(target.x - o.x, target.y - o.y) < 2 ? (attack ? .4 : .2) * Math.sin(Math.PI * within(done * 2)) : 0
+    return { ...(reach ? between(at, target, reach) : at), angle: from + (to - from) * within(done * 3) }
   }
-  const creeps = objects.filter(([, o]) => isCreep(o) && !o.spawning).map(entry => [entry[1], place(entry)])
-  creeps.forEach(([o, at]) => drawCreep(g, o, at))
-  creeps.forEach(([o, at]) => drawActions(g, o, at, 1 - done))
-  things.forEach(o => drawActions(g, o, o, 1 - done))
+  const creeps = objects.filter(([, o]) => isCreep(o) && !o.spawning).map(([id, o]) => [id, o, place(id, o)])
+  const places = Object.fromEntries(creeps.map(([id, , at]) => [id, at]))
+  creeps.forEach(([id, o, at]) => drawCreep(g, o, at, o.hits < room.before[id]?.hits ? .6 * (1 - done) : 0))
+  if (done < 1) {
+    room.deaths.forEach(o => drawDeath(g, o, done))
+    for (const { from, to } of room.flows) {
+      g.fillStyle = from.what === 'energy' ? '#ffe066' : '#e8ecf3'
+      drawStream(g, places[from.id] ?? from.o, places[to.id] ?? to.o, done)
+    }
+  }
+  creeps.forEach(([, o, at]) => drawActions(g, o, at, done))
+  things.forEach(o => drawActions(g, o, o, done))
 }
 
 const tileAt = event => {
@@ -693,6 +872,10 @@ roomCanvas.onpointermove = event => {
     o.type + (o.level ? ' ' + o.level : ''),
     o.user && 'of ' + (room.users[o.user]?.username ?? nameOf(o.user)),
     o.hits && `${o.hits.toLocaleString()} hits`,
+    ...Object.keys(PARTS).map(type => {
+      const parts = o.body?.filter(part => part.type === type) ?? [], whole = parts.filter(part => part.hits).length
+      return parts.length && `${whole < parts.length ? whole + ' of ' : ''}${parts.length} ${type}`
+    }),
     ...Object.entries(o.store ?? {}).filter(([, n]) => n).map(([what, n]) => `${n.toLocaleString()} ${what}`),
   ].filter(Boolean).join(', ')).join('\n'))
 }
