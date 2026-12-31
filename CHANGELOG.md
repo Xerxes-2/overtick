@@ -12,6 +12,7 @@ What a bot or a server owner has to change, newest first.
   for one from `--load` that waits for its start during this update.
 - `overtick admin new-world` takes a `--start-at` and `--sectors` of its own, so another world needs no
   restart of the server.
+- `overtick admin status` names the players that the connections belong to.
 
 ## 0.2.28 — 2026-12-31
 

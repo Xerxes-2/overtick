@@ -1,6 +1,7 @@
 //! What the ticks and the bots cost, for the server's owner.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, VecDeque},
     fs, mem,
     sync::{Mutex, PoisonError, atomic::Ordering},
@@ -141,6 +142,27 @@ impl BotCost {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Connections {
+    /// How many each player has, the most first.
+    pub players: Vec<(String, usize)>,
+    pub not_signed_in: usize,
+}
+
+impl Connections {
+    fn of(clients: Vec<Option<UserId>>, name: impl Fn(UserId) -> String) -> Self {
+        let mut counts = BTreeMap::new();
+        for client in clients {
+            *counts.entry(client).or_default() += 1;
+        }
+        let not_signed_in = counts.remove(&None).unwrap_or_default();
+        let named = |(user, count): (Option<UserId>, usize)| Some((name(user?), count));
+        let mut players: Vec<_> = counts.into_iter().filter_map(named).collect();
+        players.sort_by_key(|&(_, count)| Reverse(count));
+        Self { players, not_signed_in }
+    }
+}
+
 /// Costs are over the last `ticks`; the rest is as of now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Performance {
@@ -153,8 +175,8 @@ pub struct Performance {
     pub bots: Vec<BotCost>,
     pub rooms: usize,
     pub active_rooms: usize,
-    pub game_connections: usize,
-    pub tool_connections: usize,
+    pub game_connections: Connections,
+    pub tool_connections: Connections,
     /// How long the disk took for the last save, beside the ticks.
     pub last_save: Option<Duration>,
     pub database_bytes: Option<u64>,
@@ -171,8 +193,6 @@ pub struct Performance {
 impl ServerState {
     #[must_use]
     pub fn performance(&self) -> Performance {
-        let connections =
-            |hub: &Mutex<SubscriptionHub>| hub.lock().map_or(0, |hub| hub.client_count());
         let last_save_us = self.inner.periodic_save.last_write_us.load(Ordering::Relaxed);
         let database = self.inner.database.as_deref();
 
@@ -183,6 +203,11 @@ impl ServerState {
                 (bots, w.rooms.len(), w.active_rooms.len())
             })
             .unwrap_or_default();
+        let names: BTreeMap<_, _> = bots.iter().map(|b| (b.user, b.name.clone())).collect();
+        let connections = |hub: &Mutex<SubscriptionHub>| {
+            let clients = hub.lock().map_or_default(|hub| hub.client_users());
+            Connections::of(clients, |user| names.get(&user).cloned().unwrap_or_default())
+        };
 
         let log = self.inner.perf.lock().unwrap_or_else(PoisonError::into_inner);
         let ticks = &log.ticks;

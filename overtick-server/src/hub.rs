@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     pin::Pin,
     sync::{
         Arc,
@@ -109,7 +109,8 @@ struct TerminalGridSub {
 #[derive(Debug, Default)]
 pub struct SubscriptionHub {
     next_id: u64,
-    clients: BTreeSet<u64>,
+    /// As whom each has signed in.
+    clients: BTreeMap<u64, Option<UserId>>,
     room_subs: BTreeMap<RoomName, Vec<RoomSub>>,
     map2_subs: BTreeMap<RoomName, Vec<(u64, String, ClientTx)>>,
     terminal_grid_subs: Vec<TerminalGridSub>,
@@ -133,12 +134,13 @@ impl SubscriptionHub {
 
     pub fn alloc_client_id(&mut self) -> u64 {
         self.next_id += 1;
-        self.clients.insert(self.next_id);
+        self.clients.insert(self.next_id, None);
         self.next_id
     }
 
-    pub(crate) fn client_count(&self) -> usize {
-        self.clients.len()
+    /// One entry for each client.
+    pub(crate) fn client_users(&self) -> Vec<Option<UserId>> {
+        self.clients.values().copied().collect()
     }
 
     /// Subscribes `client_id` to `room`. Returns `false` if the subscription is over the
@@ -352,9 +354,11 @@ impl SubscriptionHub {
         });
     }
 
-    /// Updates the authenticated user on all active room subscriptions for `client_id`.
     pub fn set_client_user(&mut self, client_id: u64, user: Option<UserId>) {
         self.sent.forget_client(client_id);
+        if let Some(known) = self.clients.get_mut(&client_id) {
+            *known = user;
+        }
         for list in self.room_subs.values_mut() {
             for sub in list {
                 if sub.client_id == client_id {

@@ -46,7 +46,7 @@ use overtick_types::{
     },
 };
 use overtick_wire::record::KEYFRAME_EXPRESSION;
-pub use perf::{BotCost, Performance, Timing};
+pub use perf::{BotCost, Connections, Performance, Timing};
 use perf::{BotRun, BotRuns, PerfLog, TickClock};
 use rayon::prelude::*;
 use saving::PeriodicSave;

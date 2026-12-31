@@ -244,10 +244,15 @@ fn status_shows_what_the_ticks_and_bots_cost() {
         state.upload_user_js_bundle(FRIEND, &BTreeMap::from(code)).expect("code");
     };
     let server = serve_with("admin-status", prepare, &[]);
-    let _tool = server.connect(
+    let mut tool = server.connect(
         "GET /socket/websocket HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
     );
+    assert!(server.ok(&["status"]).contains("the web page: none\nconnections of tools: "));
+    let sign_in = format!("auth {}", server.ok(&["token", "friend"]));
+    let len = u8::try_from(sign_in.len()).expect("a short frame");
+    let frame = [&[0x81, 0x80 | len, 0, 0, 0, 0], sign_in.as_bytes()].concat();
+    tool.write_all(&frame).expect("a frame");
     let since = Instant::now();
     while server.tick() < 110 {
         assert!(since.elapsed() < Duration::from_secs(30), "the world stands still");
@@ -265,7 +270,7 @@ fn status_shows_what_the_ticks_and_bots_cost() {
         assert!(number(&row(name)[0]) > 0.0 && number(&row(name)[1]) > 0.0, "{status}");
     }
     assert!(number(&row("fastest possible:")[0]) > 0.0, "{status}");
-    assert!(status.contains("1 of tools") && !status.contains("none yet"), "{status}");
+    assert!(status.contains("tools: 1 (friend 1)") && !status.contains("none yet"), "{status}");
     let friend = row("friend");
     assert!(number(&friend[0]) > 0.0 && number(&friend[5]) >= 2.0, "{status}");
     if cfg!(target_os = "linux") {

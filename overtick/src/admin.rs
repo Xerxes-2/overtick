@@ -14,8 +14,8 @@ use compio::{
     net::{UnixListener, UnixStream},
 };
 use overtick_server::{
-    BotCost, NextWorld, Performance, PlayerSummary, ServerError, ServerState, Timing, WorldStart,
-    auth::generate_token,
+    BotCost, Connections, NextWorld, Performance, PlayerSummary, ServerError, ServerState, Timing,
+    WorldStart, auth::generate_token,
 };
 use overtick_types::UserId;
 use serde::{Deserialize, Serialize};
@@ -296,13 +296,14 @@ fn costs(p: &Performance) -> String {
     let _ = write!(
         out,
         "\nfastest possible: {fastest} ticks per second\n\
-         rooms: {} active of {}\nconnections: {} of the game and the web page, {} of tools\n\
+         rooms: {} active of {}\nconnections of the game and the web page: {}\n\
+         connections of tools: {}\n\
          load: {load} on {} CPUs\nmemory: server {} MiB, available {} MiB\n\
          database: {} MiB, disk has {} MiB free, last save took {save}\n\n{}",
         p.active_rooms,
         p.rooms,
-        p.game_connections,
-        p.tool_connections,
+        connections(&p.game_connections),
+        connections(&p.tool_connections),
         p.cpus,
         mib(p.server_bytes),
         mib(p.available_bytes),
@@ -311,6 +312,16 @@ fn costs(p: &Performance) -> String {
         bot_costs(&p.bots),
     );
     out
+}
+
+fn connections(c: &Connections) -> String {
+    let mut parts: Vec<String> =
+        c.players.iter().map(|(name, count)| format!("{} {count}", shown_name(name))).collect();
+    if c.not_signed_in > 0 {
+        parts.push(format!("{} not signed in", c.not_signed_in));
+    }
+    let total = c.not_signed_in + c.players.iter().map(|(_, count)| count).sum::<usize>();
+    if total == 0 { "none".to_owned() } else { format!("{total} ({})", parts.join(", ")) }
 }
 
 fn bot_costs(bots: &[BotCost]) -> String {

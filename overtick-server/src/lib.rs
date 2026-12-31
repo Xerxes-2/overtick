@@ -42,8 +42,8 @@ pub use crate::{
     http::build_router,
     persistence::{StorageError, WorldStart, WorldStore},
     runtime::{
-        BotCost, CodeTurn, MemoryEdit, NextWorld, Performance, PlayerSummary, SeatedBot,
-        ServerConfig, ServerError, ServerState, Timing, WasmDigest,
+        BotCost, CodeTurn, Connections, MemoryEdit, NextWorld, Performance, PlayerSummary,
+        SeatedBot, ServerConfig, ServerError, ServerState, Timing, WasmDigest,
     },
     steam::SteamConfig,
 };
