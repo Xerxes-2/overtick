@@ -2,7 +2,7 @@
 
 What a bot or a server owner has to change, newest first.
 
-## Unreleased
+## 0.2.29 — 2026-12-31
 
 **Servers**
 
@@ -17,6 +17,12 @@ What a bot or a server owner has to change, newest first.
 - The web page is as wide as the window. Its map opens on the rooms of the players; ⤢ shows the whole
   world.
 - Clients that watch the map or a room take less time of each tick.
+
+**Tests and simulators**
+
+- In `overtick-server`, `ServerConfig::start_at` is now `start`, a `WorldStart`; `end_world` and
+  `start_over` take the start of the next world, and `next_seed` is `next_world`. `RoomDiffTracker` has
+  only the methods that take a `World`.
 
 ## 0.2.28 — 2026-12-31
 
