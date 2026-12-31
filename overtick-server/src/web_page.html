@@ -7,7 +7,7 @@
 <style>
   :root { color-scheme: dark; --line: #2c313a; --dim: #8b93a1; --bright: #f2f4f8; --accent: #ffd76e }
   * { box-sizing: border-box }
-  body { background: #14161a; color: #c9ced8; font: 15px/1.4 system-ui, sans-serif; margin: 0 auto; padding: 1em; max-width: 100em }
+  body { background: #14161a; color: #c9ced8; font: 15px/1.4 system-ui, sans-serif; margin: 0 auto; padding: 1em }
   header { display: flex; flex-wrap: wrap; gap: .3em 1.5em; align-items: baseline; margin-bottom: 1em }
   h1 { font-size: 1.3em; color: var(--bright); margin: 0 }
   h2 { font-size: 1em; color: var(--bright); margin: 1.6em 0 .5em }
@@ -15,7 +15,8 @@
   @media (max-width: 60em) { main { grid-template-columns: minmax(0, 1fr) } }
   aside h2:first-child { margin-top: 0 }
   .view { position: relative; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #0b0c0e }
-  canvas { display: block; width: 100%; height: min(100vw, 100vh - 8em); touch-action: none }
+  canvas { display: block; width: 100%; height: min(100vw, 100vh - 8em); min-height: 15em; touch-action: none }
+  #room canvas { height: min(100vw, 100vh - 11.5em) }
   .bar { display: flex; flex-wrap: wrap; gap: .6em; align-items: center; padding: .6em .8em; border-bottom: 1px solid var(--line); background: #1b1e24 }
   .bar input { flex: 1; min-width: 8em; accent-color: var(--accent) }
   .tip { position: absolute; pointer-events: none; background: #000c; color: var(--bright); padding: .3em .6em; border-radius: 4px; font-size: .85em; white-space: pre; z-index: 1 }
@@ -170,7 +171,7 @@ const showTip = (view, event, text) => {
 
 // ---- The world
 
-const world = { rooms: {}, users: {}, time: 0, units: {}, chosen: null, view: null, isFit: true, loaded: 0, fitSize: 8 }
+const world = { rooms: {}, users: {}, time: 0, units: {}, chosen: null, view: null, fit: null, loaded: 0, fitSize: 8 }
 const mapCanvas = $('#world canvas')
 const position = name => {
   const [, we, x, ns, y] = name.match(/^([WE])(\d+)([NS])(\d+)$/)
@@ -180,18 +181,29 @@ const roomAt = (x, y) => (x < 0 ? 'W' + (-x - 1) : 'E' + x) + (y < 0 ? 'N' + (-y
 const isPlayers = room => room.level && room.user !== '2'
 const nameOf = id => world.users[id]?.username ?? (id === '2' ? 'Invader' : id === '3' ? 'Source Keeper' : 'someone')
 
-const fit = () => {
-  const places = Object.keys(world.rooms).map(position)
-  if (!places.length || !mapCanvas.clientWidth) return
-  const [xs, ys] = [0, 1].map(i => places.map(p => p[i]))
+const extent = names => {
+  const [xs, ys] = [0, 1].map(i => names.map(name => position(name)[i]))
   const [left, top] = [Math.min(...xs), Math.min(...ys)]
-  const [wide, high] = [Math.max(...xs) - left + 1, Math.max(...ys) - top + 1]
-  const { clientWidth, clientHeight } = mapCanvas
-  const size = Math.min(clientWidth / wide, clientHeight / high)
-  world.isFit = true
-  world.fitSize = size
-  world.view = { size, x: left - (clientWidth / size - wide) / 2, y: top - (clientHeight / size - high) / 2 }
+  return { left, top, wide: Math.max(...xs) - left + 1, high: Math.max(...ys) - top + 1 }
 }
+/** Puts these rooms in the middle, and no more of what is beyond the world than has to be. */
+const look = (names, margin, largest) => {
+  const all = Object.keys(world.rooms), { clientWidth, clientHeight } = mapCanvas
+  if (!all.length || !clientWidth) return
+  const whole = extent(all), part = extent(names.length ? names : all)
+  const fitting = ({ wide, high }, margin) => Math.min(clientWidth / (wide + 2 * margin), clientHeight / (high + 2 * margin))
+  world.fitSize = fitting(whole, 0)
+  const size = Math.max(world.fitSize, Math.min(largest, fitting(part, margin)))
+  const start = (from, rooms, first, count, seen) =>
+    seen >= count ? first + (count - seen) / 2 : Math.max(first, Math.min(first + count - seen, from + (rooms - seen) / 2))
+  world.view = {
+    size,
+    x: start(part.left, part.wide, whole.left, whole.wide, clientWidth / size),
+    y: start(part.top, part.high, whole.top, whole.high, clientHeight / size),
+  }
+}
+const showAll = () => look([], 0, Infinity)
+const showPlayers = () => look(Object.keys(world.rooms).filter(name => isPlayers(world.rooms[name])), 2, 100)
 
 const drawTiles = (g, width, height) => {
   const { size, x, y } = world.view
@@ -292,7 +304,7 @@ const pointed = event => {
 const zoom = (event, factor) => {
   const { view } = world, [x, y] = pointed(event)
   const size = Math.min(Math.max(400, world.fitSize), Math.max(Math.min(8, world.fitSize), view.size * factor))
-  world.isFit = false
+  world.fit = null
   world.view = { size, x: x - (x - view.x) * view.size / size, y: y - (y - view.y) * view.size / size }
 }
 mapCanvas.onwheel = event => {
@@ -321,7 +333,7 @@ mapCanvas.onpointermove = event => {
     drag.moved ||= Math.hypot(dx, dy) > 5
     const { size, x, y } = drag.view
     if (drag.moved) {
-      world.isFit = false
+      world.fit = null
       world.view = { size, x: x - dx / size, y: y - dy / size }
     }
     return
@@ -342,14 +354,14 @@ mapCanvas.onpointerup = mapCanvas.onpointercancel = event => {
   if (world.rooms[name]) location.hash = name
 }
 mapCanvas.onpointerleave = event => showTip($('#world'), event, '')
-$('#fit').onclick = fit
+$('#fit').onclick = () => (world.fit = showAll)()
 
 const loadWorld = async () => {
   const { rooms, users, time, tickMs } = await get('api/world-map')
   // The server went on with a new world.
   if (time < world.loaded) return location.reload()
   Object.assign(world, { rooms, users, time: Math.max(world.time, time), loaded: time })
-  if (!world.view) fit()
+  if (!world.view) (world.fit = showPlayers)()
   const owners = new Set(Object.values(rooms).filter(isPlayers).map(r => r.user))
   $('#status').textContent =
     `tick ${time.toLocaleString()} · ${(tickMs / 1000).toFixed(tickMs < 1000 ? 2 : 1)} s each · ${owners.size} players on the map`
@@ -621,6 +633,10 @@ const drawActions = (g, o, from, fade) => {
     g.globalAlpha = 1
   }
 }
+const neighbour = dx => {
+  const [x, y] = position(room.name), name = roomAt(x + dx, y)
+  return world.rooms[name] && name
+}
 const drawRoom = () => {
   if ($('#room').hidden) return
   const { g, width, height } = sized(roomCanvas), size = Math.min(width, height) / 50
@@ -629,6 +645,12 @@ const drawRoom = () => {
   g.imageSmoothingEnabled = false
   const terrain = image(`assets/map/shard0/${room.name}.png`)
   if (isReady(terrain)) g.drawImage(terrain, 0, 0, 50, 50)
+  g.globalAlpha = .4
+  for (let far = Math.ceil((width / size / 50 - 1) / 2), dx = -far; dx <= far; dx++) {
+    const beside = dx && neighbour(dx) && image(`assets/map/shard0/${neighbour(dx)}.png`)
+    if (beside && isReady(beside)) g.drawImage(beside, dx * 50, 0, 50, 50)
+  }
+  g.globalAlpha = 1
   g.imageSmoothingEnabled = true
   g.translate(.5, .5)
   g.textAlign = 'center'
@@ -652,10 +674,20 @@ const drawRoom = () => {
   things.forEach(o => drawActions(g, o, o, 1 - done))
 }
 
-roomCanvas.onpointermove = event => {
+const tileAt = event => {
   const box = roomCanvas.getBoundingClientRect(), size = Math.min(box.width, box.height) / 50
-  const x = Math.floor((event.clientX - box.left - (box.width - 50 * size) / 2) / size)
-  const y = Math.floor((event.clientY - box.top - (box.height - 50 * size) / 2) / size)
+  return [
+    Math.floor((event.clientX - box.left - (box.width - 50 * size) / 2) / size),
+    Math.floor((event.clientY - box.top - (box.height - 50 * size) / 2) / size),
+  ]
+}
+roomCanvas.onclick = event => {
+  const dx = Math.floor(tileAt(event)[0] / 50)
+  if (dx && neighbour(dx)) location.hash = neighbour(dx)
+}
+roomCanvas.onpointermove = event => {
+  const [x, y] = tileAt(event), dx = Math.floor(x / 50)
+  if (dx) return showTip($('#room'), event, neighbour(dx))
   const here = Object.values(room.objects).filter(o => o.x === x && o.y === y)
   showTip($('#room'), event, here.map(o => [
     o.type + (o.level ? ' ' + o.level : ''),
@@ -678,7 +710,7 @@ const showPlace = () => {
   Object.assign(room, { name: isRoom ? name : null, replay: null, users: {}, missedAt: -Infinity })
   clear()
   syncUnits()
-  if (world.isFit) fit()
+  world.fit?.()
   if (!isRoom) return
   $('#name').textContent = name
   showOwner()
@@ -809,6 +841,6 @@ every(1000, async () => { await loadWorld(); if (room.name) showOwner() })
 every(15000, loadRanks)
 every(30000, loadThings)
 setInterval(syncUnits, 500)
-addEventListener('resize', () => { if (world.isFit) fit() })
+addEventListener('resize', () => world.fit?.())
 draw()
 </script>

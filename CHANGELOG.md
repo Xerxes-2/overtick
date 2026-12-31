@@ -14,6 +14,8 @@ What a bot or a server owner has to change, newest first.
   restart of the server.
 - `overtick admin status` names the players that the connections belong to.
 - The map of the web page shows the rooms of strongholds as land of the invaders.
+- The web page is as wide as the window. Its map opens on the rooms of the players; ⤢ shows the whole
+  world.
 
 ## 0.2.28 — 2026-12-31
 
