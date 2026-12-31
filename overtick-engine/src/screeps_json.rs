@@ -621,9 +621,18 @@ fn hash_str_obj_id(raw: &str) -> ObjId {
 }
 
 fn parse_effects(val: Option<&Value>) -> Option<SmallVec<[Effect; 2]>> {
-    let arr = val.and_then(Value::as_array)?;
+    // Official storage holds either `[effect]` or `{ "0": effect }`.
+    let items: Vec<&Value> = match val? {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(items) => {
+            let mut items: Vec<_> = items.iter().collect();
+            items.sort_by_key(|(key, _)| (key.parse::<u32>().unwrap_or(u32::MAX), key.as_str()));
+            items.into_iter().map(|(_, item)| item).collect()
+        }
+        _ => return None,
+    };
     let mut out = SmallVec::new();
-    for item in arr {
+    for item in items {
         let id = item.get("effect").or_else(|| item.get("power")).and_then(json_u64);
         let Some(id) = id.and_then(|id| u16::try_from(id).ok()) else { continue };
         let level = item.get("level").and_then(json_u8).unwrap_or(0);
@@ -1582,6 +1591,20 @@ mod tests {
         assert_eq!(room.effects.values().map(SmallVec::len).collect::<Vec<_>>(), [1]);
         world.step(&BTreeMap::new());
         assert_eq!(world.time, u32::MAX / 2 + 1);
+    }
+
+    #[test]
+    fn effects_load_from_a_list_and_from_an_object() {
+        let [first, second] =
+            [13, 14].map(|power| json!({ "power": power, "level": 5, "endTime": 900 }));
+        let doc = json!({ "rooms": [{ "name": "W1N1", "objects": [
+            { "type": "source", "x": 4, "y": 3, "effects": [first.clone(), second.clone()] },
+            { "type": "source", "x": 5, "y": 3, "effects": { "10": second, "2": first } },
+        ] }] });
+        let world = load_screeps_world_json(&doc).unwrap().world;
+        let effects: Vec<_> = world.rooms.values().flat_map(|r| r.effects.values()).collect();
+        let want = [13, 14].map(|id| Effect { id: EffectId(id), level: 5, end_time: 900 });
+        assert!(effects.len() == 2 && effects.iter().all(|e| e[..] == want), "{effects:?}");
     }
 
     #[test]

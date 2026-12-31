@@ -9,6 +9,8 @@ What a bot or a server owner has to change, newest first.
 - The neutral extractors of source keeper and centre rooms have no hits, as on the official server: no
   creep or nuke destroys them any more. The server corrects a saved world when it starts, but does not
   bring back an extractor that is already gone.
+- `--load` keeps the effects that an official world stores as an object, not a list: those of power
+  creeps, and what protects a controller held by an invader core.
 
 **JavaScript bots**
 
