@@ -88,11 +88,15 @@ const color = (id, alpha = 1) => {
   const hue = !id ? '0 0% 60%' : HUES[id] ?? `${parseInt(id.replace(/\D/g, '')) * 137.5 % 360} 75% 62%`
   return `hsl(${hue} / ${alpha})`
 }
+let pending = 0
+/** Between changes nothing is drawn, which spares the battery of who leaves the page open. */
+const redraw = () => { pending ||= requestAnimationFrame(draw) }
 const images = new Map()
 /** Asked for again a while after it failed, as while the server restarts. */
 const image = src => {
   if (!images.has(src)) {
-    images.set(src, Object.assign(new Image(), { src, onerror: () => setTimeout(() => images.delete(src), 10000) }))
+    const onerror = () => setTimeout(() => images.delete(src), 10000)
+    images.set(src, Object.assign(new Image(), { src, onload: redraw, onerror }))
   }
   return images.get(src)
 }
@@ -199,6 +203,7 @@ const look = (names, margin, largest) => {
     x: start(part.left, part.wide, whole.left, whole.wide, clientWidth / size),
     y: start(part.top, part.high, whole.top, whole.high, clientHeight / size),
   }
+  redraw()
 }
 const showAll = () => look([], 0, Infinity)
 const showPlayers = () => look(Object.keys(world.rooms).filter(name => isPlayers(world.rooms[name])), 2, 100)
@@ -265,7 +270,9 @@ const drawUnits = (g, name, left, top) => {
   for (const kind in THINGS) draw(kind, ...THINGS[kind])
   for (const id in units) if (!THINGS[id]) draw(id, color(id), 2.5)
 }
+let beat = 0
 const drawWorld = () => {
+  clearTimeout(beat)
   if ($('#world').hidden || !world.view) return
   const { g, width, height } = sized(mapCanvas), { size, x, y } = world.view
   drawTiles(g, width, height)
@@ -278,6 +285,8 @@ const drawWorld = () => {
     if (room.user) drawLand(g, name, room, left, top)
     drawUnits(g, name, left, top)
   }
+  // Smooth enough for a slow pulse.
+  if (shown.some(([, room]) => room.fight)) beat = setTimeout(redraw, 100)
   g.textAlign = 'center'
   g.textBaseline = 'middle'
   for (const [name, room, left, top] of shown) {
@@ -311,6 +320,7 @@ const zoom = (event, factor) => {
   const size = Math.min(Math.max(400, world.fitSize), Math.max(Math.min(8, world.fitSize), view.size * factor))
   world.fit = null
   world.view = { size, x: x - (x - view.x) * view.size / size, y: y - (y - view.y) * view.size / size }
+  redraw()
 }
 mapCanvas.onwheel = event => {
   event.preventDefault()
@@ -340,6 +350,7 @@ mapCanvas.onpointermove = event => {
     if (drag.moved) {
       world.fit = null
       world.view = { size, x: x - dx / size, y: y - dy / size }
+      redraw()
     }
     return
   }
@@ -372,12 +383,14 @@ const loadWorld = async () => {
     `tick ${time.toLocaleString()} · ${(tickMs / 1000).toFixed(tickMs < 1000 ? 2 : 1)} s each · ${owners.size} players on the map`
   syncUnits()
   showFights()
+  redraw()
 }
 const loadThings = async () => {
   for (const [name, things] of Object.entries(await get('api/world-things'))) {
     if (!socket.wanted.has('roomMap2:shard0/' + name)) world.units[name] = things
     else world.units[name] = { ...world.units[name], t: things.t }
   }
+  redraw()
 }
 /** Followed until a frame comes without them, else who left stays on the map. Buildings count too. */
 const showsGuests = name => Object.keys(world.units[name] ?? {}).some(id => !(id in THINGS || id === '3'))
@@ -395,7 +408,10 @@ const syncUnits = () => {
   }
   for (const name of rooms) {
     // The terminal node is not in it.
-    socket.want('roomMap2:shard0/' + name, frame => { world.units[name] = { ...frame, t: world.units[name]?.t } })
+    socket.want('roomMap2:shard0/' + name, frame => {
+      world.units[name] = { ...frame, t: world.units[name]?.t }
+      redraw()
+    })
   }
 }
 
@@ -893,6 +909,7 @@ const showPlace = () => {
   clear()
   syncUnits()
   world.fit?.()
+  redraw()
   if (!isRoom) return
   $('#name').textContent = name
   showOwner()
@@ -958,6 +975,7 @@ const loadRanks = async () => {
     row.classList.toggle('on', world.chosen === user)
     row.onclick = () => {
       world.chosen = world.chosen === user ? null : user
+      redraw()
       loadRanks()
       location.hash = ''
     }
@@ -1012,7 +1030,9 @@ const every = (ms, load) => {
   addEventListener('visibilitychange', run)
 }
 const draw = () => {
-  requestAnimationFrame(draw)
+  pending = 0
+  // A room moves between ticks too.
+  if (room.name) redraw()
   drawWorld()
   drawRoom()
 }
@@ -1023,6 +1043,9 @@ every(1000, async () => { await loadWorld(); if (room.name) showOwner() })
 every(15000, loadRanks)
 every(30000, loadThings)
 setInterval(syncUnits, 500)
-addEventListener('resize', () => world.fit?.())
-draw()
+// Not on `resize`, which does not tell of a scroll bar that comes or goes.
+new ResizeObserver(() => {
+  world.fit?.()
+  redraw()
+}).observe(mapCanvas)
 </script>
