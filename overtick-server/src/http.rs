@@ -138,7 +138,18 @@ pub fn build_router(state: ServerState) -> Router {
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), token_middleware))
         .layer(cors)
+        .layer(middleware::from_fn(uncached))
         .with_state(state)
+}
+
+/// The API changes every tick, and an answer with a player's token is for that player alone.
+async fn uncached(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let mut resp = next.run(req).await;
+    if is_api || resp.headers().contains_key("x-token") {
+        resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
 }
 
 async fn token_middleware(

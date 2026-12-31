@@ -2,6 +2,13 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- What `/api/` answers carries `Cache-Control: no-store`, so a proxy such as Cloudflare does not keep
+  it. The web page shows a new badge within seconds, no longer after up to ten minutes.
+
 ## 0.2.30 — 2026-12-31
 
 **Servers**

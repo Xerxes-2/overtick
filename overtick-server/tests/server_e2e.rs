@@ -153,6 +153,8 @@ async fn http_call(app: axum::Router, req: Request<Body>) -> (StatusCode, Value)
     let head = std::str::from_utf8(&resp[..sep]).unwrap();
     let status_code: u16 =
         head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    let is_live = parts.uri.path().starts_with("/api/") || head.contains("\nx-token: ");
+    assert_eq!(head.contains("cache-control: no-store"), is_live, "{}: {head}", parts.uri);
     let mut body_buf = resp[sep + 4..].to_vec();
     let json_body: Value = if body_buf.is_empty() {
         Value::Static(simd_json::StaticNode::Null)
