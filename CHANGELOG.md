@@ -8,8 +8,8 @@ What a bot or a server owner has to change, newest first.
 
 - What `/api/` answers carries `Cache-Control: no-store`, so a proxy such as Cloudflare does not keep
   it. The web page shows a new badge within seconds, no longer after up to ten minutes.
-- The map of the web page stays sharp when you zoom in, and takes far less CPU, as it is
-  drawn only when something changes.
+- The map of the web page stays sharp when you zoom in. The page takes far less CPU, as it draws only
+  what changes.
 
 ## 0.2.30 — 2026-12-31
 
