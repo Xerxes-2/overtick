@@ -2,7 +2,7 @@
 
 What a bot or a server owner has to change, newest first.
 
-## Unreleased
+## 0.2.30 — 2026-12-31
 
 **Servers**
 
@@ -14,9 +14,10 @@ What a bot or a server owner has to change, newest first.
 - A room on the web page shows the body of each creep as a ring in the colours of the game, with lost
   hits dim, where it looks, and what it does: strikes, shots, heals, work, transfers and deaths.
 
-**JavaScript bots**
+**Bots**
 
 - `hits` and `hitsMax` of neutral extractors and terminals are `undefined`, as on the official server.
+  Rust bots read 0 for both: do not divide by `hits_max`.
 
 ## 0.2.29 — 2026-12-31
 
