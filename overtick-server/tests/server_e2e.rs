@@ -2417,6 +2417,10 @@ async fn the_web_page_gets_the_map_without_an_account() {
                 { "name": "W0N1", "objects": [creep("a9", "bob")] },
                 { "name": "W1N1", "objects": [owned.clone(), creep("a1", "alice"), creep("a2", "bob")] },
                 { "name": "W2N1", "objects": [reserved, creep("a3", "bob"), creep("a4", "2")] },
+                { "name": "W4N4", "objects": [
+                    { "_id": "i1", "type": "invaderCore", "x": 9, "y": 9, "user": "2", "level": 2 },
+                    creep("b1", "2"),
+                ] },
                 { "name": "W3N1", "objects": [owned, creep("a5", "2"), creep("a6", "bob"), creep("a7", "alice")] },
             ],
         })
@@ -2443,6 +2447,7 @@ async fn the_web_page_gets_the_map_without_an_account() {
     assert_eq!(map["rooms"]["W0N1"], json!({ "guests": [bob.as_str()] }));
     let w2n1 = json!({ "user": bob.as_str(), "level": 0, "guests": ["2"] });
     assert_eq!(map["rooms"]["W2N1"], w2n1);
+    assert_eq!(map["rooms"]["W4N4"], json!({ "user": "2", "level": 2 }));
     let w1n1 = &map["rooms"]["W1N1"];
     assert_eq!((w1n1["user"].as_str(), w1n1["level"].as_u64()), (Some(alice.as_str()), Some(3)));
     assert_eq!(w1n1["fight"].as_array().map(Vec::len), Some(2));

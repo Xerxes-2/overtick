@@ -76,7 +76,7 @@ fn summary(state: &ServerState, world: &World, room: &RoomState, users: &mut Map
         insert_map_stat_user(state, world, user, users);
         format_user_id(user)
     };
-    let holder = room.controller().and_then(holder);
+    let holder = holder(room);
     if let Some((user, level)) = holder {
         let _ = out.insert("user", named(user));
         let _ = out.insert("level", level);
@@ -111,7 +111,7 @@ fn fighters(room: &RoomState) -> BTreeSet<UserId> {
         return BTreeSet::new();
     }
     // A wall has no owner.
-    let holder = room.controller().and_then(holder).map(|(user, _)| user);
+    let holder = holder(room).map(|(user, _)| user);
     let structures = room.structures.iter().filter_map(|s| Some((s.id, s.owner.or(holder)?)));
     let creeps = room.creeps.iter().map(|c| (c.id, c.owner));
     let power_creeps = room.power_creeps.iter().map(|c| (c.id, c.owner));

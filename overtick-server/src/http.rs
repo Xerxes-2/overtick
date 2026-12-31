@@ -852,25 +852,27 @@ fn build_map_stat_entry(
     if let Some(ctrl) = room.controller() {
         attach_map_stat_controller(state, &mut info, world, ctrl, users_out);
     }
-    for core in room.structures.iter() {
-        if let StructureData::InvaderCore { level, .. } = core.data
-            && level > 0
-            && let Some(uid) = core.owner
-        {
-            let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": level }));
-            insert_map_stat_user(state, world, uid, users_out);
-        }
+    if let Some((uid, level)) = holder(room) {
+        let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": level }));
+        insert_map_stat_user(state, world, uid, users_out);
     }
     info
 }
 
-/// Who has the room of a controller, and its level: 0 for a reservation.
-pub(crate) fn holder(controller: &overtick_types::Structure) -> Option<(UserId, u8)> {
-    let StructureData::Controller { level, reservation, .. } = &controller.data else {
-        return None;
-    };
-    let reserved = || reservation.as_ref().map(|r| (r.user, 0));
-    controller.owner.map(|user| (user, *level)).or_else(reserved)
+/// Who has the room, and the level of the stronghold or the controller: 0 for a reservation.
+pub(crate) fn holder(room: &overtick_types::RoomState) -> Option<(UserId, u8)> {
+    let stronghold = room.structures.iter().find_map(|s| match s.data {
+        StructureData::InvaderCore { level: level @ 1.., .. } => Some((s.owner?, level)),
+        _ => None,
+    });
+    stronghold.or_else(|| {
+        let controller = room.controller()?;
+        let StructureData::Controller { level, reservation, .. } = &controller.data else {
+            return None;
+        };
+        let reserved = || reservation.as_ref().map(|r| (r.user, 0));
+        controller.owner.map(|user| (user, *level)).or_else(reserved)
+    })
 }
 
 fn attach_map_stat_controller(
@@ -885,10 +887,6 @@ fn attach_map_stat_controller(
     };
     if safe_mode.is_some_and(|t| t > world.time) {
         let _ = info.insert("safeMode", true);
-    }
-    if let Some((uid, lvl)) = holder(ctrl) {
-        let _ = info.insert("own", json!({ "user": format_user_id(uid), "level": lvl }));
-        insert_map_stat_user(state, world, uid, users_out);
     }
     if let Some(sg) = sign {
         let _ = info.insert(

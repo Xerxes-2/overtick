@@ -13,6 +13,7 @@ What a bot or a server owner has to change, newest first.
 - `overtick admin new-world` takes a `--start-at` and `--sectors` of its own, so another world needs no
   restart of the server.
 - `overtick admin status` names the players that the connections belong to.
+- The map of the web page shows the rooms of strongholds as land of the invaders.
 
 ## 0.2.28 — 2026-12-31
 

@@ -177,6 +177,7 @@ const position = name => {
   return [we === 'E' ? +x : -x - 1, ns === 'S' ? +y : -y - 1]
 }
 const roomAt = (x, y) => (x < 0 ? 'W' + (-x - 1) : 'E' + x) + (y < 0 ? 'N' + (-y - 1) : 'S' + y)
+const isPlayers = room => room.level && room.user !== '2'
 const nameOf = id => world.users[id]?.username ?? (id === '2' ? 'Invader' : id === '3' ? 'Source Keeper' : 'someone')
 
 const fit = () => {
@@ -349,7 +350,7 @@ const loadWorld = async () => {
   if (time < world.loaded) return location.reload()
   Object.assign(world, { rooms, users, time: Math.max(world.time, time), loaded: time })
   if (!world.view) fit()
-  const owners = new Set(Object.values(rooms).filter(r => r.level).map(r => r.user))
+  const owners = new Set(Object.values(rooms).filter(isPlayers).map(r => r.user))
   $('#status').textContent =
     `tick ${time.toLocaleString()} · ${(tickMs / 1000).toFixed(tickMs < 1000 ? 2 : 1)} s each · ${owners.size} players on the map`
   syncUnits()
@@ -766,7 +767,7 @@ const nextStop = () => {
   if (document.hidden) return
   const names = Object.keys(world.rooms), others = names.filter(name => name !== room.name)
   const pick = list => list[Math.floor(Math.random() * list.length)]
-  const next = pick(others.filter(name => world.rooms[name].fight)) ?? pick(others.filter(name => world.rooms[name].level))
+  const next = pick(others.filter(name => world.rooms[name].fight)) ?? pick(others.filter(name => isPlayers(world.rooms[name])))
   if (!next) return
   tour.stop = '#' + next
   // Not a step for the browser's way back.
