@@ -680,12 +680,6 @@ const drawCreep = (g, o, { x, y, angle }, lost) => {
   g.translate(x, y)
   g.rotate(angle)
   g.lineCap = 'butt'
-  g.fillStyle = color(o.user)
-  g.beginPath()
-  g.moveTo(.72, 0)
-  g.lineTo(.48, -.2)
-  g.lineTo(.48, .2)
-  g.fill()
   circle(g, 0, 0, .51)
   g.fillStyle = '#0b0c0e'
   g.fill()
