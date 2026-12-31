@@ -13,7 +13,10 @@ use super::{
     SeatedBot, ServerError, ServerState,
     tokens::{AuthToken, shown},
 };
-use crate::{history_archive, persistence::WorldStore};
+use crate::{
+    history_archive,
+    persistence::{WorldStart, WorldStore},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerSummary {
@@ -26,6 +29,14 @@ pub struct PlayerSummary {
     pub bot: Option<&'static str>,
     /// The first characters of each token, enough for [`ServerState::revoke_token`].
     pub tokens: Vec<String>,
+}
+
+/// The world to come after this one; the flags of the server decide what is `None`.
+#[derive(Debug, Clone)]
+pub struct NextWorld {
+    pub seed: u64,
+    pub sectors: Option<(u8, u8)>,
+    pub start: Option<WorldStart>,
 }
 
 impl ServerState {
@@ -99,36 +110,45 @@ impl ServerState {
     }
 
     /// Makes [`crate::serve`] return, for the caller to go on with [`Self::start_over`].
-    pub fn end_world(&self, next_seed: u64) {
-        if let Ok(mut seed) = self.inner.next_seed.lock() {
-            *seed = Some(next_seed);
+    pub fn end_world(&self, next: NextWorld) {
+        if let Ok(mut world) = self.inner.next_world.lock() {
+            *world = Some(next);
         }
     }
 
     pub(crate) fn keep_world(&self) {
-        if let Ok(mut seed) = self.inner.next_seed.lock() {
-            *seed = None;
+        if let Ok(mut world) = self.inner.next_world.lock() {
+            *world = None;
         }
     }
 
     /// Set by [`Self::end_world`], unless the server was told to stop first.
     #[must_use]
-    pub fn next_seed(&self) -> Option<u64> {
-        self.inner.next_seed.lock().map_or_default(|seed| *seed)
+    pub fn next_world(&self) -> Option<NextWorld> {
+        self.inner.next_world.lock().map_or_default(|world| world.clone())
     }
 
     /// Puts `world` in the database in place of this one, which goes to a file beside it, and its
     /// replays to a directory among them. Accounts and code stay. Only after `serve` has returned,
     /// and this state is of no use then; an error leaves the old world in the database.
-    pub fn start_over(&self, world: World) -> Result<PathBuf, ServerError> {
+    pub fn start_over(
+        &self,
+        world: World,
+        start: Option<WorldStart>,
+    ) -> Result<PathBuf, ServerError> {
         let mut db = self.lock_store()?;
-        let archive = self.replace_world(&mut db, world);
+        let archive = self.replace_world(&mut db, world, start.as_ref());
         // A request that has not ended yet would save the old world over the new one.
         db.close();
         archive
     }
 
-    fn replace_world(&self, db: &mut WorldStore, mut world: World) -> Result<PathBuf, ServerError> {
+    fn replace_world(
+        &self,
+        db: &mut WorldStore,
+        mut world: World,
+        start: Option<&WorldStart>,
+    ) -> Result<PathBuf, ServerError> {
         let replays = self.config().history.as_ref().map(|h| h.dir.as_path());
         let stem = db.path().file_stem().unwrap_or_default().to_string_lossy();
         let (name, archive) = (1u32..)
@@ -157,11 +177,14 @@ impl ServerState {
         for user in old.users.values() {
             world.register_user(user.id, user.username.clone());
         }
-        if let Err(e) = db.replace_world(&world) {
+        if let Err(e) = db.replace_world(&world, start) {
             // A commit can reach the file and still fail. The archive is then the only old world.
             db.reopen()?;
-            let saved = db.load_world()?.map(|w| w.time);
-            if saved == Some(old.time) && old.time != world.time {
+            let time = db.load_world()?.map_or(0, |w| w.time);
+            let saved = (time, db.load_start(time, None)?);
+            let is_in =
+                |time, start: Option<&WorldStart>| saved.0 == time && saved.1.as_ref() == start;
+            if is_in(old.time, self.inner.start.as_ref()) && !is_in(world.time, start) {
                 undo();
                 return Err(e.into());
             }
@@ -238,10 +261,16 @@ impl ServerState {
         self.time_to_start().map(|left| left.min(recheck))
     }
 
-    /// How long `ServerConfig::start_at` still holds the world, by the system clock.
+    /// What the world still waits for.
+    #[must_use]
+    pub fn start(&self) -> Option<&WorldStart> {
+        self.inner.start.as_ref().filter(|_| self.time_to_start().is_some())
+    }
+
+    /// How long its start still holds the world, by the system clock.
     #[must_use]
     pub fn time_to_start(&self) -> Option<Duration> {
-        let left = self.config().start_at?.duration_since(SystemTime::now()).ok()?;
+        let left = self.inner.start.as_ref()?.at.duration_since(SystemTime::now()).ok()?;
         (!left.is_zero()).then_some(left)
     }
 }

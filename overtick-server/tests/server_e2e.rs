@@ -14,7 +14,8 @@ use axum::{
 use compio::io::{AsyncReadExt, AsyncWriteExt};
 use overtick_engine::{RoomState, SectorConfig, World, generate_sector_world};
 use overtick_server::{
-    CodeTurn, MemoryEdit, ServerConfig, ServerState, SteamConfig, WorldStore, build_router,
+    CodeTurn, MemoryEdit, ServerConfig, ServerState, SteamConfig, WorldStart, WorldStore,
+    build_router,
     hub::{ClientRx, client_channel},
 };
 use overtick_types::{
@@ -3828,7 +3829,8 @@ fn world_stands_still_until_its_start() {
     let (world, room, _) = make_server_world(alice);
     let db = std::env::temp_dir().join(format!("overtick-start-{}.redb", std::process::id()));
     let start = SystemTime::now() + Duration::from_secs(3);
-    let config = ServerConfig { start_at: Some(start), ..ServerConfig::default() };
+    let soon = WorldStart { at: start, text: "soon".to_owned() };
+    let config = ServerConfig { start: Some(soon), ..ServerConfig::default() };
     let state = ServerState::new(world, Some(WorldStore::open(&db).unwrap()), config).unwrap();
     let serving = state.clone();
     std::thread::spawn(move || {

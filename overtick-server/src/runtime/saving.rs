@@ -196,7 +196,8 @@ impl ServerState {
         let save = segments.map_err(StorageError::from).and_then(|segments| {
             let dirty_rooms = already_persisted.then_some(&marks.rooms);
             let extras = extras.as_ref();
-            WorldSave { world: &world, dirty_rooms, memories, segments, extras }.encode()
+            let start = self.inner.start.as_ref();
+            WorldSave { world: &world, start, dirty_rooms, memories, segments, extras }.encode()
         });
         match save {
             Ok(save) => Ok(PendingSave { time: world.time, save, marks }),

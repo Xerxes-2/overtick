@@ -40,10 +40,10 @@ pub use crate::{
     diff::{RoomDiffTracker, compute_object_diff, serialize_room_objects},
     history_archive::HistoryConfig,
     http::build_router,
-    persistence::{StorageError, WorldStore},
+    persistence::{StorageError, WorldStart, WorldStore},
     runtime::{
-        BotCost, CodeTurn, MemoryEdit, Performance, PlayerSummary, SeatedBot, ServerConfig,
-        ServerError, ServerState, Timing, WasmDigest,
+        BotCost, CodeTurn, MemoryEdit, NextWorld, Performance, PlayerSummary, SeatedBot,
+        ServerConfig, ServerError, ServerState, Timing, WasmDigest,
     },
     steam::SteamConfig,
 };
@@ -105,7 +105,7 @@ fn run_ticks(state: &ServerState, stop: &AtomicBool) {
     // Sleeping no longer than this lets a new interval, a pause or a stop take effect soon.
     const MAX_SLEEP: Duration = Duration::from_millis(250);
     let mut last = Instant::now();
-    while !stop.load(Ordering::Relaxed) && !state.is_broken() && state.next_seed().is_none() {
+    while !stop.load(Ordering::Relaxed) && !state.is_broken() && state.next_world().is_none() {
         if let Some(wait) = state.frozen_for() {
             std::thread::sleep(wait);
             state.refresh_frozen();

@@ -24,8 +24,8 @@ use overtick_engine::{
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError};
 use overtick_sdk::NativeBotAdapter;
 use overtick_server::{
-    HistoryConfig, JsModule, MemoryEdit, ServerConfig, ServerError, ServerState, SteamConfig,
-    StorageError, WorkerCommand, WorldStore,
+    HistoryConfig, JsModule, MemoryEdit, NextWorld, ServerConfig, ServerError, ServerState,
+    SteamConfig, StorageError, WorkerCommand, WorldStart, WorldStore,
 };
 use overtick_types::{
     StructureData, UserId,
@@ -155,10 +155,13 @@ struct ServeArgs {
     /// `.js` and `.wasm` files become modules named by their stems.
     #[arg(long, value_name = "PATH", requires = "load_user")]
     load_code: Option<PathBuf>,
-    /// Hold the world still until this time, such as `2026-12-31T20:00+11:00`. Players can
+    /// Hold a new world still until this time, such as `2026-12-31T20:00+11:00`. Players can
     /// already sign in, place a spawn and upload code.
     #[arg(long, value_parser = parse_start, value_name = "TIME")]
-    start_at: Option<StartTime>,
+    start_at: Option<WorldStart>,
+    /// Hold the world still until `overtick admin resume`.
+    #[arg(long, requires = "db_path")]
+    paused: bool,
     /// Let nobody make an account; `overtick admin registration open` lets them.
     #[arg(long)]
     closed_registration: bool,
@@ -181,19 +184,15 @@ struct ServeArgs {
     heap_mb: u32,
 }
 
-#[derive(Clone)]
-struct StartTime {
-    /// As typed, for players to read in the host's own time zone.
-    text: String,
-    at: SystemTime,
-}
-
-fn parse_start(val: &str) -> Result<StartTime, String> {
+fn parse_start(val: &str) -> Result<WorldStart, String> {
     let at = val
         .parse::<jiff::Timestamp>()
         .and_then(SystemTime::try_from)
         .map_err(|e| format!("expected a time with its UTC offset: {e}"))?;
-    Ok(StartTime { text: val.to_owned(), at })
+    if at < UNIX_EPOCH {
+        return Err("expected a time after 1970".to_owned());
+    }
+    Ok(WorldStart { text: val.to_owned(), at })
 }
 
 fn parse_sectors(val: &str) -> Result<(u8, u8), String> {
@@ -272,24 +271,24 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
     }
     let world = match &loaded {
         Some(l) => l.world.clone(),
-        None => generate_serve_world(&cfg),
+        None => generate_serve_world(&cfg, cfg.seed, cfg.sectors),
     };
     let mut state = ServerState::new(world, store, server_config(&cfg))?;
     if let Some(l) = &loaded {
         seed_loaded_players(&state, l)?;
     }
     seed_load_user(&state, &cfg)?;
+    state.set_paused(cfg.paused);
     print_banner(&cfg, &state);
     let mut tick = Duration::from_millis(cfg.tick_ms);
     loop {
         let listener = listener.try_clone().map_err(ServerError::from)?;
         run_world(&cfg, state.clone(), listener, tick)?;
-        let Some(seed) = state.next_seed() else {
+        let Some(next) = state.next_world() else {
             return Ok(());
         };
-        cfg.seed = seed;
         tick = state.tick_interval();
-        state = start_over(&cfg, state)?;
+        state = start_over(&cfg, next, state)?;
     }
 }
 
@@ -322,19 +321,24 @@ fn run_world(
 }
 
 /// Whatever fails, the server goes on with the world that is in the database then.
-fn start_over(cfg: &ServeArgs, old: ServerState) -> Result<ServerState, CliError> {
-    match old.start_over(generate_serve_world(cfg)) {
+fn start_over(cfg: &ServeArgs, next: NextWorld, old: ServerState) -> Result<ServerState, CliError> {
+    let (mut paused, open) = (old.is_paused(), old.is_registration_open());
+    let NextWorld { seed, sectors, start } = next;
+    let world = generate_serve_world(cfg, seed, sectors.or(cfg.sectors));
+    let has_own_start = start.is_some();
+    match old.start_over(world, start.or_else(|| cfg.start_at.clone())) {
         Ok(archive) => {
-            eprintln!("a new world, --seed {}; the old one is {}", cfg.seed, archive.display());
+            paused &= !has_own_start;
+            eprintln!("a new world, --seed {seed}; the old one is {}", archive.display());
         }
         Err(e) => eprintln!("THERE IS NO NEW WORLD, the old one goes on: {e}"),
     }
-    let (paused, open) = (old.is_paused(), old.is_registration_open());
     drop(old);
     let store = cfg.db_path.as_deref().map(WorldStore::open).transpose()?;
     let state = ServerState::new(World::new(1), store, server_config(cfg))?;
     state.set_paused(paused);
     state.set_registration_open(open);
+    print_standstill(&state);
     Ok(state)
 }
 
@@ -344,6 +348,7 @@ fn server_config(cfg: &ServeArgs) -> ServerConfig {
         enable_season12: cfg.season12,
         closed_registration: cfg.closed_registration,
         wasm_only: cfg.wasm_only,
+        start: cfg.start_at.clone(),
         js_process: js_process(),
         history: cfg
             .history_dir
@@ -352,10 +357,6 @@ fn server_config(cfg: &ServeArgs) -> ServerConfig {
         steam: std::env::var("STEAM_KEY").ok().filter(|k| !k.is_empty()).map(SteamConfig::new),
         ..ServerConfig::default()
     };
-    if let Some(start) = &cfg.start_at {
-        server_cfg.start_at = Some(start.at);
-        server_cfg.welcome_text.push_str(&format!(" World start: {}", start.text));
-    }
     server_cfg.sandbox.cpu_limit = cfg.cpu_limit;
     server_cfg.v8_sandbox.cpu_limit = cfg.cpu_limit;
     let memory = cfg.heap_mb as usize * 1024 * 1024;
@@ -379,8 +380,20 @@ fn print_banner(cfg: &ServeArgs, state: &ServerState) {
             "JavaScript bots are not locked in on this system: trust them, or use --wasm-only"
         );
     }
-    if let Some(start) = cfg.start_at.as_ref().filter(|s| s.at > SystemTime::now()) {
-        println!("the world stands still until {}", start.text);
+    print_standstill(state);
+    if let Some(flag) = cfg.start_at.as_ref().filter(|f| f.at > SystemTime::now())
+        && state.start() != Some(flag)
+    {
+        eprintln!("--start-at {} is only for a new world: it does not hold this one", flag.text);
+    }
+}
+
+fn print_standstill(state: &ServerState) {
+    if state.is_paused() {
+        eprintln!("the world stands still until `overtick admin resume`");
+    }
+    if let Some(start) = state.start() {
+        eprintln!("the world stands still until {}", start.text);
     }
 }
 
@@ -399,11 +412,11 @@ fn js_process() -> Option<WorkerCommand> {
     None
 }
 
-fn generate_serve_world(cfg: &ServeArgs) -> World {
-    if cfg.sector || cfg.sectors.is_some() {
-        let mut sc = match cfg.sectors {
-            Some((sx, sy)) => SectorConfig::multi_sector(sx, sy, cfg.seed),
-            None => SectorConfig { seed: cfg.seed, ..SectorConfig::default() },
+fn generate_serve_world(cfg: &ServeArgs, seed: u64, sectors: Option<(u8, u8)>) -> World {
+    if cfg.sector || sectors.is_some() {
+        let mut sc = match sectors {
+            Some((sx, sy)) => SectorConfig::multi_sector(sx, sy, seed),
+            None => SectorConfig { seed, ..SectorConfig::default() },
         };
         sc.enable_highway_lairs = cfg.season12;
         return generate_sector_world(sc);

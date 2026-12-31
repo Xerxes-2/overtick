@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use overtick_engine::{
@@ -40,6 +41,7 @@ const STEAM_TABLE: TableDefinition<'_, u64, u64> = TableDefinition::new("user_st
 const USER_EXTRAS_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("user_extras");
 
 const META_KEY: &str = "latest";
+const START_KEY: &str = "start";
 
 pub type JsModuleBundle = BTreeMap<String, JsModule>;
 
@@ -76,6 +78,14 @@ pub struct PersistedUserSegments {
     pub foreign_request: Option<(String, Option<u8>)>,
 }
 
+/// The moment before which a world stands still.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldStart {
+    pub at: SystemTime,
+    /// As its owner wrote it, for players to read in that time zone.
+    pub text: String,
+}
+
 /// The credentials saved together with a new account.
 #[derive(Clone, Copy)]
 pub(crate) struct NewAccount<'a> {
@@ -88,6 +98,7 @@ pub(crate) struct NewAccount<'a> {
 
 pub(crate) struct WorldSave<'a> {
     pub world: &'a World,
+    pub start: Option<&'a WorldStart>,
     /// `None` writes every room, and forgets what memories and segments there were.
     pub dirty_rooms: Option<&'a BTreeSet<RoomName>>,
     pub memories: BTreeMap<UserId, Vec<u8>>,
@@ -99,6 +110,7 @@ pub(crate) struct WorldSave<'a> {
 /// A [`WorldSave`] ready to write, which needs the world no more.
 pub(crate) struct EncodedSave {
     meta: Vec<u8>,
+    start: Vec<u8>,
     rooms: Vec<(i32, Vec<u8>)>,
     gone_rooms: Vec<i32>,
     is_whole: bool,
@@ -124,6 +136,7 @@ impl WorldSave<'_> {
             .map(|room| postcard::to_allocvec(room).map(|bytes| (pack_room_key(room.name), bytes)));
         Ok(EncodedSave {
             meta: encode_world_meta(world)?,
+            start: postcard::to_allocvec(&(world.time, self.start))?,
             rooms: rooms.collect::<Result<_, _>>()?,
             gone_rooms,
             is_whole: self.dirty_rooms.is_none(),
@@ -255,8 +268,10 @@ impl WorldStore {
         account: Option<&NewAccount<'_>>,
     ) -> Result<(), StorageError> {
         let tx = self.db()?.begin_write()?;
-        tx.open_table(META_TABLE)?.insert(META_KEY, save.meta.as_slice())?;
         {
+            let mut meta_tbl = tx.open_table(META_TABLE)?;
+            meta_tbl.insert(META_KEY, save.meta.as_slice())?;
+            meta_tbl.insert(START_KEY, save.start.as_slice())?;
             let mut rtbl = tx.open_table(ROOMS_TABLE)?;
             if save.is_whole {
                 rtbl.retain(|_, _| false)?;
@@ -326,6 +341,27 @@ impl WorldStore {
         world.active_rooms.extend(lacking);
         rebuild_terminal_network(&mut world);
         Ok(Some(world))
+    }
+
+    /// `unsaved` is for a world that was last saved, at `time`, by a server older than 0.2.29:
+    /// that leaves the start of an earlier save in place.
+    pub(crate) fn load_start(
+        &self,
+        time: u32,
+        unsaved: Option<WorldStart>,
+    ) -> Result<Option<WorldStart>, StorageError> {
+        let table = self.db()?.begin_read()?.open_table(META_TABLE)?;
+        let saved = table.get(START_KEY)?;
+        let saved =
+            saved.map(|bytes| postcard::from_bytes::<(u32, _)>(bytes.value())).transpose()?;
+        Ok(saved.filter(|&(at, _)| at == time).map_or(unsaved, |(_, start)| start))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_start(&self) -> Result<(), StorageError> {
+        let tx = self.db()?.begin_write()?;
+        tx.open_table(META_TABLE)?.remove(START_KEY)?;
+        Ok(tx.commit()?)
     }
 
     fn put_entry<'k, 'v, K, V>(
@@ -557,9 +593,14 @@ impl WorldStore {
     }
 
     /// The accounts and their code stay.
-    pub(crate) fn replace_world(&self, world: &World) -> Result<(), StorageError> {
+    pub(crate) fn replace_world(
+        &self,
+        world: &World,
+        start: Option<&WorldStart>,
+    ) -> Result<(), StorageError> {
         let save = WorldSave {
             world,
+            start,
             dirty_rooms: None,
             memories: BTreeMap::new(),
             segments: Vec::new(),
@@ -720,7 +761,7 @@ mod tests {
         world.insert_room(RoomState::empty(plain, Terrain::plain()));
         world.insert_room(RoomState::empty(walled, terrain));
         let awake_after_loading = |world: &World| {
-            store.replace_world(world).unwrap();
+            store.replace_world(world, None).unwrap();
             store.load_world().unwrap().unwrap().active_rooms
         };
         world.active_rooms.clear();

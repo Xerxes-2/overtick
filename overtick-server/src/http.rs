@@ -196,6 +196,10 @@ fn extract_query_token(query: Option<&str>) -> Option<String> {
 }
 
 async fn api_version(State(state): State<ServerState>) -> Json<Value> {
+    let mut welcome_text = state.config().welcome_text.clone();
+    if let Some(start) = state.start() {
+        welcome_text += &format!(" World start: {}", start.text);
+    }
     Json(json!({
         "ok": 1,
         "protocol": 14,
@@ -203,7 +207,7 @@ async fn api_version(State(state): State<ServerState>) -> Json<Value> {
         "useNativeAuth": false,
         "users": state.player_count(),
         "serverData": {
-            "welcomeText": state.config().welcome_text,
+            "welcomeText": welcome_text,
             "customObjectTypes": {},
             "historyChunkSize": crate::history::HISTORY_CHUNK_SIZE,
             "socketUpdateThrottle": FRAME_INTERVAL.as_millis() as u64,

@@ -14,12 +14,13 @@ use compio::{
     net::{UnixListener, UnixStream},
 };
 use overtick_server::{
-    BotCost, Performance, PlayerSummary, ServerError, ServerState, Timing, auth::generate_token,
+    BotCost, NextWorld, Performance, PlayerSummary, ServerError, ServerState, Timing, WorldStart,
+    auth::generate_token,
 };
 use overtick_types::UserId;
 use serde::{Deserialize, Serialize};
 
-use crate::CliError;
+use crate::{CliError, parse_sectors, parse_start};
 
 const SOCKET: &str = "socket";
 const BACKUP_PREFIX: &str = "backup-";
@@ -57,10 +58,18 @@ enum AdminCommand {
     /// Let new players make an account or not, until a restart
     Registration { state: Registration },
     /// Start a new world with the same players and code; the old one goes to a file beside `--db`
+    // Under its own name a server older than 0.2.29 takes it, without the size and the start.
+    #[serde(rename = "NextWorld")]
     NewWorld {
         /// The map, as `serve --seed` has it; without it a new one
         #[arg(long)]
         seed: Option<u64>,
+        /// The size of the map, if not that of the flags of `serve`
+        #[arg(long, value_parser = parse_sectors, value_name = "WxH")]
+        sectors: Option<(u8, u8)>,
+        /// When it starts, such as `2026-12-31T20:00+11:00`, if not when the flags of `serve` say
+        #[arg(long, value_parser = parse_start, value_name = "TIME")]
+        start_at: Option<WorldStart>,
     },
     /// Save the world and copy it to a new FILE
     Backup { file: PathBuf },
@@ -132,8 +141,12 @@ pub(crate) async fn answer_all(listener: AdminListener, state: ServerState) {
 async fn answer(mut stream: UnixStream, state: ServerState, dir: PathBuf) -> io::Result<()> {
     let mut request = receive(&mut stream).await?;
     let command = simd_json::serde::from_slice(&mut request);
-    let next_seed = match &command {
-        Ok(AdminCommand::NewWorld { seed }) => Some(seed.unwrap_or_else(any_seed)),
+    let next_world = match &command {
+        Ok(AdminCommand::NewWorld { seed, sectors, start_at }) => Some(NextWorld {
+            seed: seed.unwrap_or_else(any_seed),
+            sectors: *sectors,
+            start: start_at.clone(),
+        }),
         _ => None,
     };
     let reply: Reply = match command {
@@ -148,8 +161,8 @@ async fn answer(mut stream: UnixStream, state: ServerState, dir: PathBuf) -> io:
     };
     send(&mut stream, &reply).await?;
     // Last, since it ends the connections.
-    if let (Some(seed), true) = (next_seed, reply.is_ok()) {
-        state.end_world(seed);
+    if let (Some(next), true) = (next_world, reply.is_ok()) {
+        state.end_world(next);
     }
     Ok(())
 }
@@ -203,10 +216,13 @@ fn execute(command: AdminCommand, state: &ServerState, dir: &Path) -> Reply {
             state.set_registration_open(matches!(wanted, Registration::Open));
             registration(state).to_owned()
         }
-        AdminCommand::NewWorld { .. } => {
+        AdminCommand::NewWorld { start_at, .. } => {
+            if start_at.is_some_and(|start| start.at <= SystemTime::now()) {
+                return Err("that start has passed".to_owned());
+            }
             // With a disk that takes nothing, the server would stop instead.
             state.flush_snapshot().map_err(|e| format!("this world cannot be saved: {e}"))?;
-            "a new world starts in a few seconds; the server's log says where the old one is"
+            "a new world comes in a few seconds; the server's log says where the old one is"
                 .to_owned()
         }
         AdminCommand::Backup { .. } => {

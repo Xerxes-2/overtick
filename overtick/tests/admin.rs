@@ -335,6 +335,25 @@ fn a_new_world_keeps_the_players_and_archives_the_old_one() {
 }
 
 #[test]
+fn a_new_world_has_its_own_size_and_start() {
+    let server = serve_with("admin-next-world", |_| {}, &["--paused"]);
+    let is_new = || server.http("GET", "/api/game/world-size", "", "").contains("\"width\":22");
+    assert!(server.ok(&["status"]).starts_with("tick 1: paused") && !is_new());
+    let past = ["new-world", "--start-at", "2020-01-01T00:00Z"];
+    assert!(server.refused(&past).contains("has passed"));
+
+    server.ok(&["new-world", "--sectors", "1x1", "--start-at", "2999-01-01T00:00Z"]);
+    let since = Instant::now();
+    while !(server.admin(&["status"]).status.success() && is_new()) {
+        assert!(since.elapsed() < Duration::from_secs(30), "no new world");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(server.ok(&["status"]).starts_with("tick 1: starts in"));
+    let version = server.http("GET", "/api/version", "", "");
+    assert!(version.contains("World start: 2999-01-01T00:00Z"), "{version}");
+}
+
+#[test]
 fn a_stalled_request_does_not_hold_up_a_stop() {
     let mut server = serve("admin-stalled");
     let _stalled = server.connect("GET /api/version HTTP/1.1\r\nHost:");

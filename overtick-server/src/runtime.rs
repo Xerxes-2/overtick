@@ -16,10 +16,10 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
-pub use admin::PlayerSummary;
+pub use admin::{NextWorld, PlayerSummary};
 use code_queue::CodeQueues;
 pub use code_queue::CodeTurn;
 pub(crate) use hubs::FRAME_INTERVAL;
@@ -67,7 +67,9 @@ use crate::{
     history::{HISTORY_CHUNK_SIZE, RoomHistory},
     history_archive::HistoryConfig,
     hub::{ClientTx, SubscriptionHub, UserRoomOverlay},
-    persistence::{NewAccount, PersistedUserExtras, StorageError, UserCodeBranches, WorldStore},
+    persistence::{
+        NewAccount, PersistedUserExtras, StorageError, UserCodeBranches, WorldStart, WorldStore,
+    },
     steam::SteamConfig,
 };
 
@@ -182,7 +184,8 @@ pub struct ServerConfig {
     /// Steam sign-in; `None` leaves only passwords.
     pub steam: Option<SteamConfig>,
     /// `serve` runs no tick before this moment, while players sign up, place spawns and upload code.
-    pub start_at: Option<SystemTime>,
+    /// A world from the store keeps its own.
+    pub start: Option<WorldStart>,
     /// Lets no one make an account until [`ServerState::set_registration_open`].
     pub closed_registration: bool,
     /// Runs no JavaScript: uploads and console commands are refused, and saved scripts stay idle.
@@ -205,7 +208,7 @@ impl Default for ServerConfig {
                            for your auth tokens and the ranks."
                     .to_owned(),
             steam: None,
-            start_at: None,
+            start: None,
             closed_registration: false,
             wasm_only: false,
             history: None,
@@ -574,7 +577,8 @@ struct ServerInner {
     periodic_save: PeriodicSave,
     registration_open: AtomicBool,
     paused: AtomicBool,
-    next_seed: Mutex<Option<u64>>,
+    next_world: Mutex<Option<NextWorld>>,
+    start: Option<WorldStart>,
     tick_interval_us: AtomicU64,
     /// The file of `store`, which a slow disk keeps locked.
     database: Option<PathBuf>,
@@ -605,11 +609,14 @@ impl ServerState {
         let mut user_memories = BTreeMap::new();
         let mut segments = Segments::default();
 
+        let mut start = config.start.clone();
         let mut loaded_from_db = false;
         let mut extras = PersistedUserExtras::default();
         if let Some(ref db) = store {
             extras = db.load_user_extras()?;
             if let Some(saved) = db.load_world()? {
+                // One that already runs must not stop.
+                start = db.load_start(saved.time, start.filter(|_| saved.time == 1))?;
                 world = saved;
                 loaded_from_db = true;
             }
@@ -650,7 +657,8 @@ impl ServerState {
             inner: Arc::new(ServerInner {
                 registration_open: AtomicBool::new(!config.closed_registration),
                 paused: AtomicBool::new(false),
-                next_seed: Mutex::new(None),
+                next_world: Mutex::new(None),
+                start,
                 tick_interval_us: AtomicU64::new(200_000),
                 config,
                 wasm_engine,
@@ -3571,6 +3579,8 @@ fn v8_result_to_outcome(result: Result<V8TickResult, V8Error>) -> BotRunOutcome 
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
 
     /// Exports `memory`, `overtick_alloc` and `overtick_tick`; both functions return 1.
@@ -3647,18 +3657,66 @@ mod tests {
         let state = open();
         let (alice, _) = state.register_or_signin("alice").unwrap();
         std::fs::remove_dir(&history).unwrap();
-        assert!(state.start_over(World::new(1)).is_err(), "no replays to set aside");
+        assert!(state.start_over(World::new(1), None).is_err(), "no replays to set aside");
         assert!(!dir.join("world-1.redb").exists());
 
         let state = open();
         assert_eq!(state.time(), 50);
-        state.start_over(World::new(1)).unwrap();
+        state.start_over(World::new(1), None).unwrap();
         assert!(state.register_or_signin("late").is_err());
         assert!(state.flush_snapshot().is_err());
         let state = open();
         assert_eq!((state.time(), state.find_user("alice")), (1, Some(alice)));
         assert_eq!(state.find_user("late"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_world_keeps_its_start() {
+        let db = std::env::temp_dir().join(format!("overtick-starts-{}.redb", std::process::id()));
+        let start = |secs, text: &str| {
+            Some(WorldStart {
+                at: SystemTime::now() + Duration::from_secs(secs),
+                text: text.to_owned(),
+            })
+        };
+        let (first, second) = (start(1000, "first"), start(2000, "second"));
+        let open = |start: &Option<WorldStart>| {
+            let config = ServerConfig { start: start.clone(), ..ServerConfig::default() };
+            ServerState::new(World::new(1), Some(WorldStore::open(&db).unwrap()), config).unwrap()
+        };
+        let state = open(&first);
+        assert_eq!(state.start(), first.as_ref());
+        state.flush_snapshot().unwrap();
+        drop(state);
+        for flag in [&None, &second] {
+            assert_eq!(open(flag).start(), first.as_ref());
+        }
+        open(&None).start_over(World::new(1), second.clone()).unwrap();
+        assert_eq!(open(&first).start(), second.as_ref());
+        open(&None).start_over(World::new(1), None).unwrap();
+        assert_eq!(open(&first).start(), None);
+
+        WorldStore::open(&db).unwrap().forget_start().unwrap();
+        let state = open(&first);
+        assert_eq!(state.start(), first.as_ref(), "a world waiting since before the update");
+        state.step_once();
+        state.flush_snapshot().unwrap();
+        drop(state);
+        let store = WorldStore::open(&db).unwrap();
+        assert_eq!(store.load_start(2, None).unwrap(), first);
+        assert_eq!(store.load_start(3, None).unwrap(), None, "an older server ran it since");
+        store.forget_start().unwrap();
+        drop(store);
+        assert_eq!(open(&first).start(), None, "a running world does not stop");
+        for file in [db.clone(), old_world(&db, 1), old_world(&db, 2)] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    fn old_world(db: &std::path::Path, n: u32) -> PathBuf {
+        let stem = db.file_stem().unwrap().to_string_lossy();
+        db.with_file_name(format!("{stem}-{n}.redb"))
     }
 
     #[test]

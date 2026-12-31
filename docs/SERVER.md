@@ -89,7 +89,8 @@ any replaces the module's defaults, `sector`, `director` and `tick-ms = 1000`.
 | `--season12` | Season 12 rules. A world made without it gets the keeper lairs on its highways; they stay if you leave the flag out again |
 | `--closed-registration` | Nobody new can make an account; see step 4 |
 | `--wasm-only` | Runs only bots uploaded as a raw `.wasm`. JavaScript uploads and console commands are refused, but for the keyframe request of the blackbox; saved scripts stay, but do not run |
-| `--start-at TIME` | Holds the world still until then; see below |
+| `--start-at TIME` | Holds a new world still until then; see below |
+| `--paused` | Holds the world still until `overtick admin resume` |
 | `--history-dir DIR`, `--history-ticks N` | Keeps room replays on disk, all of them or the last `N` ticks; see below |
 
 **JavaScript bots** each run in a process of their own, of about 120 MB for a
@@ -99,8 +100,8 @@ Docker and systemd allow by default. On macOS the process is not locked, and on
 Windows there is none: let only people you trust upload JavaScript there, or use
 `--wasm-only`.
 
-The map flags only apply to a new world: once the `--db` file holds one, that
-one continues.
+The map flags and `--start-at` only apply to a new world: once the `--db` file
+holds one, that one continues.
 
 **A common start.** With `--start-at 2026-12-31T20:00+11:00` (the offset from UTC
 is required) a new world stays at tick 1 until that moment, so nobody gets a
@@ -108,7 +109,8 @@ head start. Until then players can sign in, place a spawn, move it by
 respawning, upload code and edit Memory. Construction sites, flags and console
 commands wait for the first tick, and are lost if the server restarts before
 it. Restarting is otherwise safe: the server waits again, or runs at once if
-the time has passed.
+the time has passed. To put the start off, `pause`, and `resume` at the new time;
+`--paused` in the flags keeps it so if the server restarts.
 
 **Replays.** The server remembers the last 64 MiB of room replays and forgets
 them when it stops. With `--history-dir` it keeps them all: expect about 1 GB a
@@ -186,19 +188,21 @@ start. The memory of the server is without the processes of JavaScript bots,
 which the table has. `watch -n 2` before the command keeps it on the screen.
 
 **A new world.** `new-world` generates another map with the map flags the server
-runs with; `--seed N` picks one again. Accounts, tokens, badges, messages and
-code stay. Everything else starts afresh at tick 1: rooms, GCL, power, credits,
-Memory and segments. Players are disconnected for a few seconds and then have to
-place a spawn. For a common start, `pause` first and `resume` once everybody has.
+runs with, or the size in `--sectors WxH`; `--seed N` picks one again. Accounts,
+tokens, badges, messages and code stay. Everything else starts afresh at tick 1:
+rooms, GCL, power, credits, Memory and segments. Players are disconnected for a
+few seconds and then have to place a spawn. For a common start give a
+`--start-at TIME`, which also ends a pause, or `pause` first and `resume` once
+everybody has. Without one, a `--start-at` among the flags still counts.
 
 The old world goes to `world-1.redb` beside `world.redb`, the next to
 `world-2.redb`, and its replays to `world-1` in the `--history-dir`, where
 `--history-ticks` does not delete them. Both stay until you delete them. To look
-at an old world, serve it on another port, held still by a start far away:
+at an old world, serve it on another port, held still:
 
 ```bash
 overtick serve --db world-1.redb --history-dir history/world-1 \
-    --start-at 2999-01-01T00:00Z --bind 0.0.0.0:21026
+    --paused --bind 0.0.0.0:21026
 ```
 
 **Tokens.** A player who uploads code from outside the game needs one. They must

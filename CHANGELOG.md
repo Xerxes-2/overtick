@@ -2,6 +2,17 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- `--start-at` holds only a new world, which keeps its start in the database: a server that restarts
+  with another `--start-at`, or none, does not change it. To hold a world that already runs, use
+  `overtick admin pause`, or the new `--paused`: also for an old world that you serve to look at, and
+  for one from `--load` that waits for its start during this update.
+- `overtick admin new-world` takes a `--start-at` and `--sectors` of its own, so another world needs no
+  restart of the server.
+
 ## 0.2.28 — 2026-12-31
 
 **Servers**
