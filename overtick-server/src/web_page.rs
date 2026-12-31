@@ -10,7 +10,7 @@ use overtick_types::{
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
 use crate::{
-    diff::{format_user_id, serialize_room_map2},
+    diff::{RoomMap2, format_user_id, serialize_room_map2},
     http::{Json, holder, insert_map_stat_user},
     runtime::ServerState,
 };
@@ -50,23 +50,17 @@ async fn api_world_map(State(state): State<ServerState>) -> Json<Value> {
 }
 
 /// What `roomMap2` has, of every room at once: most are too quiet to follow each.
-async fn api_world_things(State(state): State<ServerState>) -> Json<Value> {
-    let rooms: Map =
-        state.world().rooms.iter().map(|(name, room)| (name.to_string(), things(room))).collect();
-    Json(Value::from(rooms))
+async fn api_world_things(State(state): State<ServerState>) -> Json<BTreeMap<String, RoomMap2>> {
+    let world = state.world();
+    Json(world.rooms.iter().map(|(name, room)| (name.to_string(), things(room))).collect())
 }
 
-fn things(room: &RoomState) -> Value {
+fn things(room: &RoomState) -> RoomMap2 {
     let mut out = serialize_room_map2(room);
-    if let Some(kinds) = out.as_object_mut() {
-        kinds.retain(|_, places| places.as_array().is_some_and(|p| !p.is_empty()));
-    }
     let is_node = |s: &&Structure| matches!(s.data, StructureData::TerminalNode { .. });
-    let nodes: Vec<_> =
-        room.structures.iter().filter(is_node).map(|s| json!([s.pos.x(), s.pos.y()])).collect();
-    if !nodes.is_empty() {
-        let _ = out.insert("t", nodes);
-    }
+    let nodes = room.structures.iter().filter(is_node).map(|s| (s.pos.x(), s.pos.y())).collect();
+    out.insert("t".to_owned(), nodes);
+    out.retain(|_, places| !places.is_empty());
     out
 }
 

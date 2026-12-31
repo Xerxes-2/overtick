@@ -13,7 +13,10 @@ use futures_util::{FutureExt, Stream, StreamExt};
 use overtick_types::{RoomName, UserId};
 use simd_json::{OwnedValue as Value, json, prelude::*};
 
-use crate::{diff::format_user_id, sent_frames::SentFrames};
+use crate::{
+    diff::{RoomMap2, format_user_id},
+    sent_frames::SentFrames,
+};
 
 /// A client that leaves more than this unread is dropped.
 const MAX_UNREAD_BYTES: usize = 16 * 1024 * 1024;
@@ -416,9 +419,10 @@ impl SubscriptionHub {
         self.map_visual_subs.keys().copied().collect()
     }
 
-    pub fn publish_map2(&mut self, room: RoomName, frame: &Value) {
+    pub fn publish_map2(&mut self, room: RoomName, frame: &RoomMap2) {
+        let frame = simd_json::serde::to_string(frame).unwrap_or_default();
         retain_subs(&mut self.map2_subs, room, |(_, channel, tx)| {
-            tx.send(json!([channel, frame]).encode())
+            tx.send(format!("[{},{frame}]", Value::from(channel.as_str()).encode()))
         });
     }
 

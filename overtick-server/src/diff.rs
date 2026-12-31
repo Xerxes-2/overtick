@@ -1,35 +1,29 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Borrow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use overtick_engine::{Room, World, room_objects};
 pub use overtick_engine::{format_user_id, parse_user_id};
 use overtick_types::{
-    ObjId, Pos, ResourceType, RoomName, RoomState, Structure, StructureData, TerminalNetwork,
-    UserId,
+    ObjId, Pos, ResourceType, RoomName, RoomState, Structure, StructureData, StructureType,
+    TerminalNetwork, UserId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use simd_json::{OwnedValue as Value, StaticNode, json, owned::Object as Map, prelude::*};
 
 pub type ObjectMap = BTreeMap<String, Value>;
 
-/// Tracks previous serialized JSON object maps ONLY for actively subscribed rooms.
-/// Unobserved rooms incur zero JSON serialization or diffing work.
+/// What clients were last sent of each room that they watch.
 #[derive(Debug, Default)]
 pub struct RoomDiffTracker {
-    baselines: BTreeMap<RoomName, ObjectMap>,
+    baselines: BTreeMap<RoomName, RoomReplay<Room>>,
     /// Sent again only when they change, as badges can be larger than all else in a frame.
     users: BTreeMap<RoomName, Map>,
 }
 
 impl RoomDiffTracker {
-    /// Produces the full initial object map for a newly subscribed client,
-    /// caching the baseline only if the room is not already tracked (avoiding
-    /// clobbering an active baseline when a second client subscribes).
-    pub fn snapshot_for(&mut self, room: &Room, time: u32) -> Value {
-        let map = self.baselines.entry(room.name).or_insert_with(|| serialize_room_objects(room));
-        build_room_frame(map_to_json_obj(map), time, None)
-    }
-
     /// Official first `room:` frame (`rooms.js` onSubscribe): `objects`, `users`, the viewer's
     /// `flags` and `info`, without `gameTime` or `visual`.
     pub fn snapshot_for_viewer(
@@ -40,7 +34,11 @@ impl RoomDiffTracker {
         badges: &BTreeMap<UserId, Value>,
     ) -> Option<Value> {
         let room = world.rooms.get(&room_name)?;
-        self.baselines.entry(room_name).or_insert_with(|| serialize_room_objects_public(room));
+        self.baselines.entry(room_name).or_insert_with(|| {
+            let mut replay = RoomReplay::default();
+            replay.advance(room.clone());
+            replay
+        });
         // The newcomer may get a newer badge than the others were sent.
         self.users.remove(&room_name);
         let viewer_objs = serialize_room_objects_for_viewer(room, viewer);
@@ -64,12 +62,7 @@ impl RoomDiffTracker {
         badges: &BTreeMap<UserId, Value>,
     ) -> Option<Value> {
         let room = world.rooms.get(&room_name)?;
-        let next = serialize_room_objects_public(room);
-        let patch = match self.baselines.get(&room_name) {
-            Some(prev) => compute_object_diff(prev, &next),
-            None => map_to_json_obj(&next),
-        };
-        self.baselines.insert(room_name, next);
+        let patch = self.baselines.entry(room_name).or_default().advance(room.clone());
         if patch.is_empty() && !room_has_active_timers(room, world.time) {
             return None;
         }
@@ -80,22 +73,6 @@ impl RoomDiffTracker {
             self.users.insert(room_name, users.clone());
         }
         Some(build_room_frame(patch, world.time, users))
-    }
-
-    /// Computes a minimal Screeps client diff patch (`changed fields` / `null` deletions)
-    /// against the room's last broadcast state and advances the baseline.
-    /// Returns `None` if nothing changed on this tick.
-    pub fn diff_and_advance(&mut self, room: &Room, time: u32) -> Option<Value> {
-        let next = serialize_room_objects(room);
-        let patch = match self.baselines.get(&room.name) {
-            Some(prev) => compute_object_diff(prev, &next),
-            None => map_to_json_obj(&next),
-        };
-        self.baselines.insert(room.name, next);
-        if patch.is_empty() {
-            return None;
-        }
-        Some(build_room_frame(patch, time, None))
     }
 
     /// Evicts cached JSON state immediately when the last observer unsubscribes.
@@ -182,11 +159,6 @@ pub fn serialize_room_objects(room: &Room) -> ObjectMap {
 }
 
 #[must_use]
-pub fn serialize_room_objects_public(room: &Room) -> ObjectMap {
-    serialize_room_objects_inner(room, None, false)
-}
-
-#[must_use]
 pub fn serialize_room_objects_for_viewer(room: &Room, viewer: Option<UserId>) -> ObjectMap {
     serialize_room_objects_inner(room, viewer, false)
 }
@@ -204,23 +176,36 @@ fn serialize_room_objects_inner(
 }
 
 /// A room as spectators saw it tick by tick, serializing only the objects that change.
-#[derive(Default)]
-pub(crate) struct RoomReplay<'a> {
-    room: Option<&'a Room>,
+#[derive(Debug)]
+pub(crate) struct RoomReplay<R> {
+    room: Option<R>,
     objects: ObjectMap,
     /// What acted or was acted on, whose `actionLog` is empty again a tick later.
     logged: FxHashSet<ObjId>,
 }
 
-impl<'a> RoomReplay<'a> {
-    /// The [`compute_object_diff`] between `serialize_room_objects_public` of the last room and
-    /// of this one.
-    pub(crate) fn advance(&mut self, room: &'a Room) -> Map {
+impl<R> Default for RoomReplay<R> {
+    fn default() -> Self {
+        Self { room: None, objects: ObjectMap::new(), logged: FxHashSet::default() }
+    }
+}
+
+impl<R: Borrow<Room>> RoomReplay<R> {
+    /// The [`compute_object_diff`] between `serialize_room_objects_for_viewer` of the last room and
+    /// of this one, without a viewer.
+    pub(crate) fn advance(&mut self, next: R) -> Map {
+        let last = self.room.take();
+        let changes = self.changes(last.as_ref().map(Borrow::borrow), next.borrow());
+        self.room = Some(next);
+        changes
+    }
+
+    fn changes(&mut self, last: Option<&Room>, room: &Room) -> Map {
         let updates = action_log_updates(room);
         let logged = updates.iter().map(|u| u.0).collect();
         let mut stale = std::mem::replace(&mut self.logged, logged);
         stale.extend(&self.logged);
-        let mut next = match self.room.replace(room) {
+        let mut next = match last {
             Some(last) if last.power_enabled == room.power_enabled => {
                 collect_changed_objects(last, room, &mut stale);
                 room_objects(&with_objects(room, &stale))
@@ -697,45 +682,6 @@ fn room_has_active_timers(room: &RoomState, time: u32) -> bool {
         || room.structures.iter().any(|s| structure_has_active_timer(&s.data, time))
 }
 
-#[derive(Default)]
-struct RoomMap2Buckets {
-    walls: Vec<Value>,
-    roads: Vec<Value>,
-    pbs: Vec<Value>,
-    portals: Vec<Value>,
-    ctrls: Vec<Value>,
-    lairs: Vec<Value>,
-    by_user: BTreeMap<String, Vec<Value>>,
-}
-
-impl RoomMap2Buckets {
-    fn push_structure(&mut self, st: &Structure) {
-        let pt = json!([st.pos.x(), st.pos.y()]);
-        if st.structure_type() == overtick_types::StructureType::KeeperLair {
-            self.lairs.push(pt);
-            return;
-        }
-        if let Some(uid) = st.owner {
-            if !matches!(
-                st.data,
-                StructureData::Rampart { is_public: true, .. }
-                    | StructureData::ConstructedWall { newbie_wall: true, .. }
-            ) {
-                self.by_user.entry(format_user_id(uid)).or_default().push(pt);
-            }
-            return;
-        }
-        match st.structure_type() {
-            overtick_types::StructureType::ConstructedWall => self.walls.push(pt),
-            overtick_types::StructureType::Road => self.roads.push(pt),
-            overtick_types::StructureType::PowerBank => self.pbs.push(pt),
-            overtick_types::StructureType::Portal => self.portals.push(pt),
-            overtick_types::StructureType::Controller => self.ctrls.push(pt),
-            _ => {}
-        }
-    }
-}
-
 /// The `terminalGrid` payload of the official client's world map.
 #[must_use]
 pub fn serialize_terminal_grid(network: &TerminalNetwork) -> Value {
@@ -748,48 +694,61 @@ pub fn serialize_terminal_grid(network: &TerminalNetwork) -> Value {
     })
 }
 
+/// Places by kind, or by the id of their owner.
+pub type RoomMap2 = BTreeMap<String, Vec<(u8, u8)>>;
+
 /// Builds official Screeps `roomMap2` minimap overlay coordinates for a room.
 #[must_use]
-pub fn serialize_room_map2(room: &RoomState) -> Value {
-    let mut b = RoomMap2Buckets::default();
-    for st in &room.structures {
-        b.push_structure(st);
-    }
-    for c in &room.creeps {
-        b.by_user.entry(format_user_id(c.owner)).or_default().push(json!([c.pos.x(), c.pos.y()]));
-    }
-    for pc in &room.power_creeps {
-        b.by_user
-            .entry(format_user_id(pc.owner))
-            .or_default()
-            .push(json!([pc.pos.x(), pc.pos.y()]));
-    }
-    for res in &room.resources {
-        if res.resource_type == ResourceType::Power {
-            b.pbs.push(json!([res.pos.x(), res.pos.y()]));
+pub fn serialize_room_map2(room: &RoomState) -> RoomMap2 {
+    let xy = |pos: Pos| (pos.x(), pos.y());
+    let mut kinds = ["w", "r", "pb", "p", "s", "c", "m", "k"].map(|kind| (kind, Vec::new()));
+    let mut by_user: BTreeMap<UserId, Vec<(u8, u8)>> = BTreeMap::new();
+    let mut add = |kind: &str, pos: Pos| {
+        let places = kinds.iter_mut().find(|(k, _)| *k == kind);
+        places.map_or_default(|(_, places)| places.push(xy(pos)));
+    };
+    for s in &room.structures {
+        match (map2_kind(s), s.owner) {
+            (Some(kind), _) => add(kind, s.pos),
+            (None, Some(owner)) if !is_open_to_all(s) => {
+                by_user.entry(owner).or_default().push(xy(s.pos));
+            }
+            _ => {}
         }
     }
-    let sources: Vec<Value> = room.sources.iter().map(|s| json!([s.pos.x(), s.pos.y()])).collect();
-    let minerals: Vec<Value> = room
-        .minerals
-        .iter()
-        .map(|m| json!([m.pos.x(), m.pos.y()]))
-        .chain(room.deposits.iter().map(|d| json!([d.pos.x(), d.pos.y()])))
-        .collect();
-
-    let mut map = Map::new();
-    map.insert("w".to_owned(), Value::from(b.walls));
-    map.insert("r".to_owned(), Value::from(b.roads));
-    map.insert("pb".to_owned(), Value::from(b.pbs));
-    map.insert("p".to_owned(), Value::from(b.portals));
-    map.insert("s".to_owned(), Value::from(sources));
-    map.insert("c".to_owned(), Value::from(b.ctrls));
-    map.insert("m".to_owned(), Value::from(minerals));
-    map.insert("k".to_owned(), Value::from(b.lairs));
-    for (uid, pts) in b.by_user {
-        map.insert(uid, Value::from(pts));
+    room.sources.iter().for_each(|s| add("s", s.pos));
+    room.minerals.iter().for_each(|m| add("m", m.pos));
+    room.deposits.iter().for_each(|d| add("m", d.pos));
+    let power = room.resources.iter().filter(|r| r.resource_type == ResourceType::Power);
+    power.for_each(|r| add("pb", r.pos));
+    let creeps = room.creeps.iter().map(|c| (c.owner, c.pos));
+    for (owner, pos) in creeps.chain(room.power_creeps.iter().map(|c| (c.owner, c.pos))) {
+        by_user.entry(owner).or_default().push(xy(pos));
     }
-    Value::from(map)
+    let kinds = kinds.into_iter().map(|(kind, places)| (kind.to_owned(), places));
+    kinds.chain(by_user.into_iter().map(|(id, places)| (format_user_id(id), places))).collect()
+}
+
+/// `None` for what counts as its owner's.
+fn map2_kind(s: &Structure) -> Option<&'static str> {
+    match s.structure_type() {
+        StructureType::KeeperLair => Some("k"),
+        _ if s.owner.is_some() => None,
+        StructureType::ConstructedWall => Some("w"),
+        StructureType::Road => Some("r"),
+        StructureType::PowerBank => Some("pb"),
+        StructureType::Portal => Some("p"),
+        StructureType::Controller => Some("c"),
+        _ => None,
+    }
+}
+
+const fn is_open_to_all(s: &Structure) -> bool {
+    matches!(
+        s.data,
+        StructureData::Rampart { is_public: true, .. }
+            | StructureData::ConstructedWall { newbie_wall: true, .. }
+    )
 }
 
 #[cfg(test)]
@@ -799,11 +758,11 @@ mod tests {
         AttackType, BodyPartType, Creep, Effect, EffectId, EventKind, HealType, ObjId, Pos,
         PowerId, ResourceType, RoomEvent, RoomName, RoomState, Say, Terrain, UserId,
     };
-    use simd_json::prelude::*;
+    use simd_json::{json, prelude::*};
 
     use super::{
         ObjectMap, Room, RoomDiffTracker, RoomReplay, compute_object_diff,
-        serialize_room_objects_public,
+        serialize_room_objects_for_viewer,
     };
 
     struct Rng(u64);
@@ -920,7 +879,7 @@ mod tests {
         let mut built = full.structures[6].clone();
         built.id = full.sites[0].id;
         full.structures.push(built);
-        let ids: Vec<ObjId> = serialize_room_objects_public(&full)
+        let ids: Vec<ObjId> = serialize_room_objects_for_viewer(&full, None)
             .keys()
             .map(|id| id.parse().unwrap())
             .chain([full.tombstones[0].creep_id, full.ruins[0].structure_id])
@@ -936,7 +895,7 @@ mod tests {
         let mut replay = RoomReplay::default();
         let mut last = ObjectMap::new();
         for (tick, room) in rooms.iter().enumerate() {
-            let objects = serialize_room_objects_public(room);
+            let objects = serialize_room_objects_for_viewer(room, None);
             assert_eq!(replay.advance(room), compute_object_diff(&last, &objects), "tick {tick}");
             last = objects;
         }
@@ -945,36 +904,30 @@ mod tests {
     #[test]
     fn incremental_diff_emits_only_changed_fields_and_null_deletions() {
         let name: RoomName = "W0N0".parse().unwrap();
-        let mut room = Room::from(RoomState::empty(name, Terrain::plain()));
+        let mut world = overtick_engine::World::new(1);
+        let mut room = RoomState::empty(name, Terrain::plain());
         let id = ObjId::from_u64(42);
-        room.creeps.push(Creep::new(
-            id,
-            "c1",
-            UserId(1),
-            Pos::new(10, 10).unwrap(),
-            &[BodyPartType::Move],
-        ));
+        let pos = Pos::new(10, 10).unwrap();
+        room.creeps.push(Creep::new(id, "c1", UserId(1), pos, &[BodyPartType::Move]));
+        world.insert_room(room);
 
+        let badges = std::collections::BTreeMap::new();
         let mut tracker = RoomDiffTracker::default();
-        let snap = tracker.snapshot_for(&room, 1);
+        let snap = tracker.snapshot_for_viewer(&world, name, None, &badges).unwrap();
         assert!(snap["objects"][id.to_string().as_str()].is_object());
 
-        // No change -> None (zero frame sent)
-        assert!(tracker.diff_and_advance(&room, 2).is_none());
+        let mut objects = |world: &overtick_engine::World| {
+            tracker
+                .diff_and_advance_world_public(world, name, &badges)
+                .map(|d| d["objects"].clone())
+        };
+        assert_eq!(objects(&world), Some(json!({})), "the creep ages");
+        world.rooms.get_mut(&name).unwrap().creeps[0].pos = Pos::new(11, 10).unwrap();
+        assert_eq!(objects(&world), Some(json!({ id.to_string(): { "x": 11 } })));
+        world.rooms.get_mut(&name).unwrap().creeps.clear();
+        assert_eq!(objects(&world), Some(json!({ id.to_string(): null })));
+        assert_eq!(objects(&world), None);
 
-        // Move creep -> only `x` changes!
-        room.creeps[0].pos = Pos::new(11, 10).unwrap();
-        let delta = tracker.diff_and_advance(&room, 3).unwrap();
-        let patch = delta["objects"][id.to_string().as_str()].as_object().unwrap();
-        assert_eq!(patch.len(), 1);
-        assert_eq!(patch.get("x").and_then(simd_json::OwnedValue::as_u64), Some(11));
-
-        // Remove creep -> `null` deletion marker!
-        room.creeps.clear();
-        let del = tracker.diff_and_advance(&room, 4).unwrap();
-        assert!(del["objects"][id.to_string().as_str()].is_null());
-
-        // Unsubscribe -> evicts baseline cleanly
         tracker.evict(name);
         assert_eq!(tracker.tracked_rooms(), 0);
     }
@@ -1203,7 +1156,7 @@ mod tests {
         };
 
         use overtick_types::{ResourceType, Store, Structure, StructureData};
-        use simd_json::{OwnedValue as Value, json};
+        use simd_json::OwnedValue as Value;
 
         use super::{compute_object_diff, serialize_room_objects};
 
@@ -1369,7 +1322,7 @@ mod tests {
         let k_obj = &prev[&lair_id.to_string()];
         assert!(k_obj.get("hits").is_none() && k_obj.get("off").is_none());
         let map2 = serialize_room_map2(&room);
-        assert_eq!(map2["k"].as_array().map(Vec::len), Some(1));
+        assert_eq!(map2["k"], [(22, 20)]);
 
         // M28: 2-level diff replaces `actionLog.attack` atomically (both x AND y) when only x changes
         room.events[0] = RoomEvent {

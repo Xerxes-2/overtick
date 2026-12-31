@@ -623,7 +623,7 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
     let cid = state.alloc_client_id();
     let (m_tx, mut m_rx) = client_channel();
     let map2_init = state.subscribe_map2(cid, rname, m_tx).unwrap();
-    assert!(map2_init["c"].is_array());
+    assert!(map2_init.contains_key("c"));
 
     state.step_once();
     assert!(state.recent_logs(uid).iter().any(|l| l.starts_with("eval-ok:")));

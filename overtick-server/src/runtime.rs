@@ -61,8 +61,8 @@ use crate::{
     auth,
     badge::escape,
     diff::{
-        collect_room_users_with_badges, serialize_room_flags_for_user, serialize_room_map2,
-        serialize_room_objects_for_viewer, serialize_terminal_grid,
+        RoomMap2, collect_room_users_with_badges, serialize_room_flags_for_user,
+        serialize_room_map2, serialize_room_objects_for_viewer, serialize_terminal_grid,
     },
     history::{HISTORY_CHUNK_SIZE, RoomHistory},
     history_archive::HistoryConfig,
@@ -1937,7 +1937,7 @@ impl ServerState {
         Ok(())
     }
 
-    pub fn subscribe_map2(&self, client_id: u64, room: RoomName, tx: ClientTx) -> Option<Value> {
+    pub fn subscribe_map2(&self, client_id: u64, room: RoomName, tx: ClientTx) -> Option<RoomMap2> {
         self.subscribe_map2_channel(client_id, room, format!("roomMap2:{room}"), tx)
     }
 
@@ -1947,7 +1947,7 @@ impl ServerState {
         room: RoomName,
         channel: String,
         tx: ClientTx,
-    ) -> Option<Value> {
+    ) -> Option<RoomMap2> {
         if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
             hub.subscribe_map2(client_id, room, channel, tx);
         }
