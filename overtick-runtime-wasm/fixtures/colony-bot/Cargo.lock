@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-pathfinder"
-version = "0.2.27"
+version = "0.2.28"
 dependencies = [
  "overtick-types",
  "rustc-hash",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-rules"
-version = "0.2.27"
+version = "0.2.28"
 dependencies = [
  "overtick-types",
  "rustc-hash",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-sdk"
-version = "0.2.27"
+version = "0.2.28"
 dependencies = [
  "base64",
  "flate2",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-types"
-version = "0.2.27"
+version = "0.2.28"
 dependencies = [
  "serde",
  "smallvec",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "overtick-wire"
-version = "0.2.27"
+version = "0.2.28"
 dependencies = [
  "overtick-types",
  "smallvec",
