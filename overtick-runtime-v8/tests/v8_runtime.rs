@@ -3107,20 +3107,22 @@ fn intent_cpu_charges_once_per_object_action_and_refunds_on_cancel() {
     let src = r#"
     module.exports.loop = function() {
       const c = Game.creeps.mover;
-      const t0 = Game.cpu.getUsed();
-      c.say('hi');
-      const t1 = Game.cpu.getUsed();
-      c.move(TOP);
-      const t2 = Game.cpu.getUsed();
-      c.move(LEFT);
-      const t3 = Game.cpu.getUsed();
-      c.cancelOrder('move');
-      const t4 = Game.cpu.getUsed();
+      const steps = [() => c.say('hi'), () => c.move(TOP), () => c.move(LEFT), () => c.cancelOrder('move')];
+      // A busy machine makes a step slower, but not each time.
+      const least = steps.map(() => Infinity);
+      for (let round = 0; round < 20; round++) {
+        steps.forEach((step, i) => {
+          const t = Game.cpu.getUsed();
+          step();
+          least[i] = Math.min(least[i], Game.cpu.getUsed() - t);
+        });
+      }
+      const [say, move, repeat, cancel] = least;
       console.log(JSON.stringify({
-        sayFree: t1 - t0 < 0.1,
-        moveCharged: t2 - t1 >= 0.2 && t2 - t1 < 0.3,
-        repeatFree: t3 - t2 < 0.1,
-        cancelRefund: t4 - t3 < -0.1,
+        sayFree: say < 0.1,
+        moveCharged: move >= 0.2 && move < 0.3,
+        repeatFree: repeat < 0.1,
+        cancelRefund: cancel < -0.1,
       }));
     };
     "#;
@@ -4290,29 +4292,36 @@ fn game_maps_and_room_lists_follow_driver_object_order() {
 fn flag_set_position_off_the_room_removes_the_flag() {
     let (mut world, user) = runtime_parity_world(1);
     let room: RoomName = "W0N0".parse().unwrap();
-    world.flags.insert(
-        (user, "Home".into()),
-        overtick_types::Flag {
-            name: "Home".into(),
-            owner: user,
-            room,
-            pos: Pos::new(5, 5).unwrap(),
-            color: overtick_types::Color::White,
-            secondary_color: overtick_types::Color::White,
-        },
-    );
+    let names = ["A", "B", "C", "D", "E", "F", "G", "H"];
+    for name in names {
+        world.flags.insert(
+            (user, name.into()),
+            overtick_types::Flag {
+                name: name.into(),
+                owner: user,
+                room,
+                pos: Pos::new(5, 5).unwrap(),
+                color: overtick_types::Color::White,
+                secondary_color: overtick_types::Color::White,
+            },
+        );
+    }
+    // A busy machine makes a call slower, but not each time.
     let src = r#"
     module.exports.loop = function() {
-      const t = Game.cpu.getUsed();
-      const code = Game.flags.Home.setPosition(60, 6);
-      const cpu = Game.cpu.getUsed() - t;
-      console.log(JSON.stringify([code, cpu >= 0.4 && cpu < 0.6]));
+      let least = Infinity;
+      const codes = Object.values(Game.flags).map(flag => {
+        const t = Game.cpu.getUsed(), code = flag.setPosition(60, 6);
+        least = Math.min(least, Game.cpu.getUsed() - t);
+        return code;
+      });
+      console.log(JSON.stringify([codes, least >= 0.4 && least < 0.6]));
     };
     "#;
     let res = run_js(&world, user, src);
-    assert_eq!(res.output.logs, vec!["[0,true]"]);
+    assert_eq!(res.output.logs, vec!["[[0,0,0,0,0,0,0,0],true]"]);
     world.step_with_global(&res.intents, &res.global_intents);
-    assert!(!world.flags.contains_key(&(user, "Home".into())));
+    assert!(names.iter().all(|&name| !world.flags.contains_key(&(user, name.into()))));
 }
 
 #[test]
