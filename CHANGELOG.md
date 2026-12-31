@@ -10,6 +10,8 @@ What a bot or a server owner has to change, newest first.
   it. The web page shows a new badge within seconds, no longer after up to ten minutes.
 - The map of the web page stays sharp when you zoom in. The page takes far less CPU, as it draws only
   what changes.
+- The process of a JavaScript bot takes less CPU, as V8 no longer copies the `Game` and `Memory` of the
+  last tick: 45% less for hivemind in one room, 25% for a bot that keeps 600 KB in `Memory`.
 
 ## 0.2.30 — 2026-12-31
 

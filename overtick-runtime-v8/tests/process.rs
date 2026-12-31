@@ -155,6 +155,24 @@ fn garbage_of_a_tick_is_gone_in_the_next() {
 }
 
 #[test]
+fn game_and_memory_of_a_tick_are_gone_in_the_next() {
+    let world = world();
+    for holder in ["Game", "Memory"] {
+        let main = format!(
+            "module.exports.loop = () => {{
+            console.log(Game.cpu.getHeapStatistics().used_heap_size);
+            {holder}.big = Array.from({{ length: 50000 }}, (_, i) => ({{ i }})); }};"
+        );
+        let mut bot = bot(&main, V8SandboxConfig::default(), Some(command()));
+        let used = [(); 8].map(|()| {
+            let logs = bot.run_tick(&world, USER).unwrap().output.logs;
+            logs[0].parse::<f64>().unwrap()
+        });
+        assert!(used.iter().all(|&later| later < used[0] + 1e6), "{holder}: {used:?}");
+    }
+}
+
+#[test]
 fn a_heap_that_fills_up_between_ticks_keeps_its_limit() {
     let main = "global.kept = []; module.exports.loop = () => {
         for (let i = 0; i < 10000; i++) kept.push({ i, at: [Game.time, i] });

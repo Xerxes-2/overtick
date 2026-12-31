@@ -3,6 +3,7 @@
 'use strict';
 
 const _JSON_parse = JSON.parse;
+const { set: _set, defineProperty: _defineProperty } = Reflect;
 const lodash = globalThis._;
 // Rust gets the ones made here: a bot's own could be of any size, and counted only once.
 const { Float64Array, Uint8Array } = globalThis;
@@ -3153,6 +3154,10 @@ function finishTick() {
     const error = host.save_segment(id, segments[id]);
     if (error) throw error;
   }
+  // V8 collects the garbage between ticks, and would copy all that these still hold.
+  _set(globalThis, 'Game', undefined);
+  _set(globalThis.RawMemory, '_parsed', undefined);
+  _defineProperty(globalThis, 'Memory', { configurable: true, enumerable: true, value: undefined });
 }
 
 return { registerModule, registerBinaryModule, runTick, finishTick };

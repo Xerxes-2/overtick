@@ -1090,6 +1090,10 @@ pub fn needed_gcl(level: u32) -> u64 {
 }
 
 pub fn validate_raw_memory(bytes: &[u8]) -> Result<(), ErrorCode> {
+    // UTF-16 never counts more than the bytes of UTF-8, and counting takes long.
+    if bytes.len() <= RAW_MEMORY_MAX_BYTES {
+        return Ok(());
+    }
     let len = std::str::from_utf8(bytes).map_or(bytes.len(), |s| s.encode_utf16().count());
     if len > RAW_MEMORY_MAX_BYTES { Err(ErrorCode::InvalidArgs) } else { Ok(()) }
 }

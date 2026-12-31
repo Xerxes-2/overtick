@@ -2287,13 +2287,12 @@ impl ServerState {
         if updates.is_empty() {
             return;
         }
+        let users: Vec<UserId> = updates.keys().copied().collect();
         if let Ok(mut mems) = self.inner.user_memories.write() {
-            for (uid, bytes) in &updates {
-                mems.insert(*uid, bytes.clone());
-            }
+            mems.extend(updates);
         }
         if let Ok(mut dirty) = self.inner.dirty_memories.lock() {
-            dirty.extend(updates.keys().copied());
+            dirty.extend(users);
         }
     }
 
