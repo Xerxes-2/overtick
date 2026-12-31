@@ -957,12 +957,7 @@ fn parse_structure(
     let stype = parse_structure_type(kind)?;
     let owner = mapper.optional_id(obj, "user");
     let (mut def_hits, mut def_hits_max, def_cap) = default_structure_stats(stype);
-    let hitless = match stype {
-        StructureType::InvaderCore => obj.get("deployTime").is_some_and(|v| !v.is_null()),
-        StructureType::Terminal => owner.is_none(),
-        _ => false,
-    };
-    if hitless {
+    if stype == StructureType::InvaderCore && obj.get("deployTime").is_some_and(|v| !v.is_null()) {
         def_hits = 0;
         def_hits_max = 0;
     }
@@ -971,7 +966,11 @@ fn parse_structure(
     let off = obj.get("off").and_then(Value::as_bool).unwrap_or(false);
     let store = parse_store(obj, def_cap);
     let data = parse_structure_data(stype, obj, time, saved, mapper)?;
-    Some(Structure { id, pos, owner, hits, hits_max, store, off, data })
+    let mut structure = Structure { id, pos, owner, hits, hits_max, store, off, data };
+    if structure.is_neutral_fixture() {
+        (structure.hits, structure.hits_max) = (0, 0);
+    }
+    Some(structure)
 }
 
 fn parse_structure_type(kind: &str) -> Option<StructureType> {

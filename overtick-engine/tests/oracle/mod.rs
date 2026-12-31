@@ -220,7 +220,8 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             StructureData::KeeperLair { .. }
                 | StructureData::Portal { .. }
                 | StructureData::Controller { .. }
-        ) {
+        ) || st.is_neutral_fixture()
+        {
             // These have no hits officially, not zero of them.
             obj.remove("hits").unwrap();
             obj.remove("hitsMax").unwrap();

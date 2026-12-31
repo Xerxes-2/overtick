@@ -1353,7 +1353,7 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
   const hasStore = STORE_STRUCTURE_TYPES.has(stype);
   const store = hasStore || stype === 'powerBank' ? makeStore(raw.store, stype === 'lab') : undefined;
   const now = globalThis.Game.time;
-  const indestructible = stype === 'controller' || stype === 'keeperLair' || stype === 'portal';
+  const hitless = raw.hits === 0 && raw.hits_max === 0;
   const eff = hydrateEffects(rawEffects, raw.id);
   Object.assign(s, {
     id: raw.id,
@@ -1362,8 +1362,8 @@ function wrapStructure(raw, room, myUserId, rawEffects, powerEnabled) {
     owner: raw.owner != null ? { username: usernameOf(raw.owner) } : undefined,
     pos: posFromPacked(raw.pos, room.name),
     room,
-    hits: indestructible ? undefined : raw.hits,
-    hitsMax: indestructible ? undefined : raw.hits_max,
+    hits: hitless ? undefined : raw.hits,
+    hitsMax: hitless ? undefined : raw.hits_max,
   });
   if (eff) s.effects = eff;
   if (hasStore) s.store = store;

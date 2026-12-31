@@ -6,9 +6,8 @@ use overtick_types::{
     Direction, Mineral, ObjId, Pos, ResourceType, RoomName, Source, Store, Structure,
     StructureData, StructureType, Terrain, TileTerrain,
     constants::{
-        EXTRACTOR_HITS, MINERAL_DENSITY, MINERAL_DENSITY_PROBABILITY,
-        SOURCE_ENERGY_KEEPER_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY,
-        TERMINAL_NODE_BLOCKER_CLEARANCE, TERMINAL_NODE_HITS,
+        MINERAL_DENSITY, MINERAL_DENSITY_PROBABILITY, SOURCE_ENERGY_KEEPER_CAPACITY,
+        SOURCE_ENERGY_NEUTRAL_CAPACITY, TERMINAL_NODE_BLOCKER_CLEARANCE, TERMINAL_NODE_HITS,
     },
 };
 use rayon::prelude::*;
@@ -352,15 +351,8 @@ fn populate_room(
         room.structures.push(natural_structure(id_gen.alloc(), pos, data));
     } else {
         // Nobody can build one where there is no controller, so the live world has them prebuilt.
-        room.structures.push(Structure {
-            hits: EXTRACTOR_HITS,
-            hits_max: EXTRACTOR_HITS,
-            ..natural_structure(
-                id_gen.alloc(),
-                layout.mineral,
-                StructureData::Extractor { cooldown: 0 },
-            )
-        });
+        let data = StructureData::Extractor { cooldown: 0 };
+        room.structures.push(natural_structure(id_gen.alloc(), layout.mineral, data));
     }
     let roll = rng.next_f64();
     let density =
@@ -835,7 +827,8 @@ mod tests {
                 let extractors = room
                     .structures
                     .iter()
-                    .filter(|s| s.structure_type() == StructureType::Extractor);
+                    .filter(|s| s.structure_type() == StructureType::Extractor)
+                    .inspect(|s| assert_eq!((s.hits, s.hits_max), (0, 0), "{name}"));
                 assert_eq!(extractors.count(), usize::from(guarded), "{name}");
             }
             let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;

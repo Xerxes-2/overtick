@@ -1522,6 +1522,16 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
     spawning_creep.spawning = true;
     room.creeps.push(spawning_creep);
 
+    room.structures.push(Structure {
+        id: ObjId::from_u64(609),
+        pos: Pos::new(16, 15).unwrap(),
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Extractor { cooldown: 0 },
+    });
     // Neutral container + enemy extension + wall blocking direct path (10,10)->(12,10) + empty lab
     room.structures.push(Structure {
         id: ObjId::from_u64(610),
@@ -1614,7 +1624,9 @@ fn js_official_api_parity_body_store_memory_find_moveto_lodash_pathfinder() {
         const findOk = r.find(FIND_CREEPS).length === 1
           && Object.keys(Game.creeps).length === 2
           && r.find(FIND_HOSTILE_STRUCTURES).length === 1
-          && r.find(FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } }).length === 1;
+          && r.find(FIND_STRUCTURES, { filter: { structureType: STRUCTURE_CONTAINER } }).length === 1
+          && r.find(FIND_STRUCTURES, { filter: { structureType: STRUCTURE_EXTRACTOR } })
+            .every((s) => s.hits === undefined && s.hitsMax === undefined && s.cooldown === 0);
 
         // 5. moveTo(x, y) around obstacle + visualizePathStyle + reusePath + serializePath/deserializePath
         const moveCode = c.moveTo(12, 10, { range: 0, visualizePathStyle: { stroke: '#fff' }, reusePath: 5 });

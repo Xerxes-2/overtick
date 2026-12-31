@@ -320,6 +320,13 @@ pub struct Structure {
 }
 
 impl Structure {
+    /// Only the map has these without an owner, and they have no hits there.
+    #[must_use]
+    pub const fn is_neutral_fixture(&self) -> bool {
+        self.owner.is_none()
+            && matches!(self.data, StructureData::Terminal { .. } | StructureData::Extractor { .. })
+    }
+
     #[must_use]
     pub const fn structure_type(&self) -> StructureType {
         self.data.structure_type()

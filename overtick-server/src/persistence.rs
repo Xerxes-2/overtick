@@ -334,6 +334,12 @@ impl WorldStore {
         world.season12_scores = meta.season12_scores;
         world.invader_goal = meta.invader_goal;
         world.set_next_global_seq(meta.next_global_seq);
+        // Older versions made them with hits.
+        for structure in world.rooms.values_mut().flat_map(|room| &mut room.structures) {
+            if structure.is_neutral_fixture() {
+                (structure.hits, structure.hits_max) = (0, 0);
+            }
+        }
         // A room asleep since before every room had a terminal node would never grow one.
         let lacks_node = |room: &Room| respawn_position(room, meta.time).is_some();
         let lacking =
@@ -770,6 +776,40 @@ mod tests {
         world.step(&BTreeMap::new());
         world.active_rooms.clear();
         assert!(awake_after_loading(&world).is_empty(), "it has its node");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_neutral_structures_of_an_older_save_lose_their_hits() {
+        use overtick_engine::RoomState;
+        use overtick_types::{ObjId, Pos, Store, Structure, StructureData, Terrain};
+
+        let dir = std::env::temp_dir().join(format!("overtick-extractor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WorldStore::open(dir.join("world.redb")).unwrap();
+        let name: RoomName = "W5N5".parse().unwrap();
+        let mut room = RoomState::empty(name, Terrain::plain());
+        let extractor = StructureData::Extractor { cooldown: 0 };
+        let terminal = StructureData::Terminal { cooldown_time: 0 };
+        let structures =
+            [(1, None, extractor.clone()), (2, None, terminal), (3, Some(UserId(3)), extractor)];
+        room.structures.extend(structures.map(|(id, owner, data)| Structure {
+            id: ObjId::from_u64(id),
+            pos: Pos::new(9, 9).unwrap(),
+            owner,
+            hits: 500,
+            hits_max: 500,
+            store: Store::default(),
+            off: false,
+            data,
+        }));
+        let mut world = World::new(5);
+        world.insert_room(room);
+        store.replace_world(&world, None).unwrap();
+        let loaded = store.load_world().unwrap().unwrap();
+        let hits: Vec<_> =
+            loaded.rooms[&name].structures.iter().map(|s| (s.hits, s.hits_max)).collect();
+        assert_eq!(hits, [(0, 0), (0, 0), (500, 500)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

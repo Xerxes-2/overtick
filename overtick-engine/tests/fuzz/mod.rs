@@ -730,14 +730,8 @@ fn gen_mineral(g: &mut Gen, room: &mut RoomState, extractor: Option<Option<UserI
     if let Some(owner) = extractor {
         let cooldown = if g.rng.chance(40) { g.rng.range(1, 5) as u16 } else { 0 };
         let data = StructureData::Extractor { cooldown };
-        room.structures.push(plain_structure(
-            g.id(),
-            pos,
-            owner,
-            EXTRACTOR_HITS,
-            EXTRACTOR_HITS,
-            data,
-        ));
+        let hits = if owner.is_some() { EXTRACTOR_HITS } else { 0 };
+        room.structures.push(plain_structure(g.id(), pos, owner, hits, hits, data));
     }
 }
 

@@ -313,16 +313,9 @@ fn serialize_creep(c: &Creep, room_str: &str) -> Value {
 
 fn serialize_structure(s: &Structure, room_str: &str, power_enabled: bool) -> Value {
     let stype = s.structure_type();
-    let indestructible =
-        matches!(
-            stype,
-            overtick_types::StructureType::Controller
-                | overtick_types::StructureType::KeeperLair
-                | overtick_types::StructureType::Portal
-        ) || matches!(s.data, StructureData::ConstructedWall { newbie_wall: true, .. })
-            || matches!(s.data, StructureData::Terminal { .. })
-                && s.owner.is_none()
-                && s.hits_max == 0;
+    // A rampart or wall in a room of level 0 has hits, but a `hits_max` of 0.
+    let hitless = (s.hits, s.hits_max) == (0, 0)
+        || matches!(s.data, StructureData::ConstructedWall { newbie_wall: true, .. });
     let mut obj = json!({
         "_id": s.id.to_string(),
         "type": stype.screeps_name(),
@@ -330,7 +323,7 @@ fn serialize_structure(s: &Structure, room_str: &str, power_enabled: bool) -> Va
         "x": s.pos.x(),
         "y": s.pos.y(),
     });
-    if !indestructible {
+    if !hitless {
         let _ = obj.insert("hits", s.hits);
         let _ = obj.insert("hitsMax", s.hits_max);
         if s.owner.is_some() && stype.is_constructible() {
@@ -627,6 +620,9 @@ mod tests {
                 { "type": "lab", "x": 11, "y": 1, "user": "u1", "hits": 9, "hitsMax": 500, "cooldownTime": 1009, "store": { "energy": 7, "X": 30 }, "storeCapacityResource": { "energy": 2000, "X": 3000 } },
                 { "type": "terminal", "x": 12, "y": 1, "user": "u1", "hits": 9, "hitsMax": 3000, "cooldownTime": 1009, "store": { "energy": 7 }, "storeCapacity": 300000 },
                 { "type": "terminal", "x": 30, "y": 1, "store": {}, "storeCapacity": 0 },
+                { "type": "extractor", "x": 31, "y": 1, "cooldown": 0 },
+                { "type": "rampart", "x": 32, "y": 1, "user": "u7", "hits": 9, "hitsMax": 0, "isPublic": false, "nextDecayTime": 1009 },
+                { "type": "constructedWall", "x": 33, "y": 1, "hits": 9, "hitsMax": 0 },
                 { "type": "factory", "x": 13, "y": 1, "user": "u1", "hits": 9, "hitsMax": 1000, "level": 2, "cooldownTime": 1009, "store": {}, "storeCapacity": 50000 },
                 { "type": "nuker", "x": 14, "y": 1, "user": "u1", "hits": 9, "hitsMax": 1000, "cooldownTime": 1009, "store": { "G": 5 }, "storeCapacityResource": { "energy": 300000, "G": 5000 } },
                 { "type": "keeperLair", "x": 15, "y": 1, "nextSpawnTime": 1009 },

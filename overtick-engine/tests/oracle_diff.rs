@@ -2255,6 +2255,53 @@ fn diff_mineral_extractor_harvest_and_boosted_work() {
 }
 
 #[test]
+fn diff_neutral_extractor_survives_and_serves_everyone() {
+    let mut room = RoomState::empty("W5N5".parse().unwrap(), Terrain::plain());
+    let pos = Pos::new(15, 15).unwrap();
+    let [mineral, extractor, creep] = [2, 3, 10].map(ObjId::from_u64);
+    room.minerals.push(Mineral {
+        id: mineral,
+        pos,
+        mineral_type: ResourceType::Hydrogen,
+        amount: 5000,
+        density: 2,
+        next_regeneration_time: None,
+    });
+    room.structures.push(Structure {
+        id: extractor,
+        pos,
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store: Store::default(),
+        off: false,
+        data: StructureData::Extractor { cooldown: 0 },
+    });
+    let body = [
+        BodyPartType::Work,
+        BodyPartType::Carry,
+        BodyPartType::Attack,
+        BodyPartType::RangedAttack,
+        BodyPartType::Move,
+    ];
+    let mut raider = Creep::new(creep, "raider", U1, Pos::new(15, 16).unwrap(), &body);
+    raider.age_time = Some(1000);
+    raider.store.add_unchecked(ResourceType::Energy, 10);
+    room.creeps.push(raider);
+
+    let ticks = [
+        CreepAction::Dismantle(extractor),
+        CreepAction::Attack(extractor),
+        CreepAction::RangedAttack(extractor),
+        CreepAction::RangedMassAttack,
+        CreepAction::Repair(extractor),
+        CreepAction::Harvest(mineral),
+    ]
+    .map(|action| vec![(U1, Intent::Creep { actor: creep, action })]);
+    assert_parity(&room, 100, &ticks);
+}
+
+#[test]
 fn diff_room_intents_sites_destroy_and_controller_safemode_unclaim_sign() {
     let mut terrain = Terrain::plain();
     terrain.set(Pos::new(15, 15).unwrap(), TileTerrain::Swamp);

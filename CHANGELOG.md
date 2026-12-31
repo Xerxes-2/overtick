@@ -2,6 +2,18 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- The neutral extractors of source keeper and centre rooms have no hits, as on the official server: no
+  creep or nuke destroys them any more. The server corrects a saved world when it starts, but does not
+  bring back an extractor that is already gone.
+
+**JavaScript bots**
+
+- `hits` and `hitsMax` of neutral extractors and terminals are `undefined`, as on the official server.
+
 ## 0.2.29 — 2026-12-31
 
 **Servers**
