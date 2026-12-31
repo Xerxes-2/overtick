@@ -4,17 +4,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{Router, extract::State, response::Html, routing::get};
 use overtick_engine::World;
-use overtick_types::{AttackType, EventKind, RoomEvent, RoomState, UserId};
+use overtick_types::{
+    AttackType, EventKind, RoomEvent, RoomState, Structure, StructureData, UserId,
+};
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
 use crate::{
-    diff::format_user_id,
+    diff::{format_user_id, serialize_room_map2},
     http::{Json, holder, insert_map_stat_user},
     runtime::ServerState,
 };
 
 pub(crate) fn mount_web_page_routes(router: Router<ServerState>) -> Router<ServerState> {
-    router.route("/", get(page)).route("/api/world-map", get(api_world_map))
+    router
+        .route("/", get(page))
+        .route("/api/world-map", get(api_world_map))
+        .route("/api/world-things", get(api_world_things))
 }
 
 async fn page(State(state): State<ServerState>) -> Html<String> {
@@ -44,15 +49,46 @@ async fn api_world_map(State(state): State<ServerState>) -> Json<Value> {
     }))
 }
 
+/// What `roomMap2` has, of every room at once: most are too quiet to follow each.
+async fn api_world_things(State(state): State<ServerState>) -> Json<Value> {
+    let rooms: Map =
+        state.world().rooms.iter().map(|(name, room)| (name.to_string(), things(room))).collect();
+    Json(Value::from(rooms))
+}
+
+fn things(room: &RoomState) -> Value {
+    let mut out = serialize_room_map2(room);
+    if let Some(kinds) = out.as_object_mut() {
+        kinds.retain(|_, places| places.as_array().is_some_and(|p| !p.is_empty()));
+    }
+    let is_node = |s: &&Structure| matches!(s.data, StructureData::TerminalNode { .. });
+    let nodes: Vec<_> =
+        room.structures.iter().filter(is_node).map(|s| json!([s.pos.x(), s.pos.y()])).collect();
+    if !nodes.is_empty() {
+        let _ = out.insert("t", nodes);
+    }
+    out
+}
+
 fn summary(state: &ServerState, world: &World, room: &RoomState, users: &mut Map) -> Value {
     let mut out = json!({});
     let mut named = |user: UserId| {
         insert_map_stat_user(state, world, user, users);
         format_user_id(user)
     };
-    if let Some((user, level)) = room.controller().and_then(holder) {
+    let holder = room.controller().and_then(holder);
+    if let Some((user, level)) = holder {
         let _ = out.insert("user", named(user));
         let _ = out.insert("level", level);
+    }
+    // Keepers stay by their lairs.
+    let guests: BTreeSet<_> = (room.creeps.iter().map(|c| c.owner))
+        .chain(room.power_creeps.iter().map(|c| c.owner))
+        .filter(|&user| user != UserId::SOURCE_KEEPER && holder.is_none_or(|(h, _)| h != user))
+        .collect();
+    if !guests.is_empty() {
+        let guests: Vec<String> = guests.into_iter().map(&mut named).collect();
+        let _ = out.insert("guests", guests);
     }
     let fighters = fighters(room);
     if !fighters.is_empty() {

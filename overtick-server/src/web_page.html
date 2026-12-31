@@ -220,13 +220,32 @@ const drawLand = (g, name, { user, level }, left, top) => {
   }
   g.stroke()
 }
+/** In the order they are drawn: a color, the fewest pixels to be seen in, and the name. What every room has is dim, but for sources. */
+const THINGS = {
+  r: ['#5a606b', 0, 'road'], w: ['#3c424d', 0, 'wall'], s: ['#ffe066', 3, 'source'], m: ['#565b64', 2, 'mineral or deposit'],
+  c: ['#6c717a', 2, 'controller'], k: ['#b0503c', 3, 'keeper lair'], t: ['#45576e', 2, 'terminal node'],
+  p: ['#5b7cff', 5, 'portal'], pb: ['#ff3355', 5, 'power'],
+}
+/** Of so many rooms, what almost each has would only hide the rest. */
+const isShown = kind => world.view.size > 40 || !(kind in THINGS || kind === '3') || kind === 'p' || kind === 'pb'
+const thingAt = (name, x, y) => {
+  const reach = Math.max(.5, 150 / world.view.size), units = world.units[name] ?? {}
+  const isNear = ([px, py]) => Math.abs(px + .5 - x) <= reach && Math.abs(py + .5 - y) <= reach
+  const kind = Object.keys(THINGS).reverse().find(kind => isShown(kind) && units[kind]?.some(isNear))
+  return kind ? '\n' + THINGS[kind][2] : ''
+}
 const drawUnits = (g, name, left, top) => {
-  const cell = world.view.size / 50, dot = Math.max(1.2, cell)
-  for (const [id, places] of Object.entries(world.units[name] ?? {})) {
-    if (!/^(u?\d+|[0-9a-f]{8,})$/.test(id)) continue
-    g.fillStyle = color(id)
-    for (const [x, y] of places) g.fillRect(left + x * cell, top + y * cell, dot, dot)
+  const cell = world.view.size / 50, units = world.units[name] ?? {}
+  const draw = (kind, fill, least) => {
+    const places = units[kind]
+    if (!places || !isShown(kind)) return
+    g.globalAlpha = !world.chosen || world.chosen === kind ? 1 : .25
+    const dot = Math.max(least, cell), shift = (cell - dot) / 2
+    g.fillStyle = fill
+    for (const [x, y] of places) g.fillRect(left + x * cell + shift, top + y * cell + shift, dot, dot)
   }
+  for (const kind in THINGS) draw(kind, ...THINGS[kind])
+  for (const id in units) if (!THINGS[id]) draw(id, color(id), 2.5)
 }
 const drawWorld = () => {
   if ($('#world').hidden || !world.view) return
@@ -306,9 +325,11 @@ mapCanvas.onpointermove = event => {
     }
     return
   }
-  const name = roomAt(...pointed(event).map(Math.floor)), room = world.rooms[name]
+  const [x, y] = pointed(event), name = roomAt(Math.floor(x), Math.floor(y)), room = world.rooms[name]
   const owner = room?.user && `\n${nameOf(room.user)}, ${room.level ? 'level ' + room.level : 'reserved'}`
-  showTip($('#world'), event, room && name + (owner ?? ''))
+  const guests = room?.guests?.map(id => `\n+ ${nameOf(id)}`).join('')
+  const thing = thingAt(name, (x - Math.floor(x)) * 50, (y - Math.floor(y)) * 50)
+  showTip($('#world'), event, room && name + (owner ?? '') + (guests ?? '') + thing)
 }
 mapCanvas.onpointerup = mapCanvas.onpointercancel = event => {
   const isClick = event.type === 'pointerup' && drag && !drag.moved
@@ -334,20 +355,30 @@ const loadWorld = async () => {
   syncUnits()
   showFights()
 }
-/** Only of rooms in view that belong to someone: the server sends each whole, many times a second. */
+const loadThings = async () => {
+  for (const [name, things] of Object.entries(await get('api/world-things'))) {
+    if (!socket.wanted.has('roomMap2:shard0/' + name)) world.units[name] = things
+    else world.units[name] = { ...world.units[name], t: things.t }
+  }
+}
+/** Followed until a frame comes without them, else who left stays on the map. Buildings count too. */
+const showsGuests = name => Object.keys(world.units[name] ?? {}).some(id => !(id in THINGS || id === '3'))
+/** Only of rooms in view where something moves: the server sends each whole, many times a second. */
 const syncUnits = () => {
   const rooms = Object.keys(world.rooms).filter(name => {
-    if ($('#world').hidden || !world.view || !world.rooms[name].user) return false
+    const { user, guests } = world.rooms[name]
+    if ($('#world').hidden || !world.view || !(user || guests || showsGuests(name))) return false
     const { size, x, y } = world.view, [rx, ry] = position(name)
     return size > 15 && rx > x - 1 && ry > y - 1 && rx < x + mapCanvas.clientWidth / size && ry < y + mapCanvas.clientHeight / size
   })
   const wanted = new Set(rooms.map(name => 'roomMap2:shard0/' + name))
   for (const channel of [...socket.wanted.keys()]) {
-    if (!channel.startsWith('roomMap2:') || wanted.has(channel)) continue
-    socket.drop(channel)
-    delete world.units[channel.split('/')[1]]
+    if (channel.startsWith('roomMap2:') && !wanted.has(channel)) socket.drop(channel)
   }
-  for (const name of rooms) socket.want('roomMap2:shard0/' + name, frame => { world.units[name] = frame })
+  for (const name of rooms) {
+    // The terminal node is not in it.
+    socket.want('roomMap2:shard0/' + name, frame => { world.units[name] = { ...frame, t: world.units[name]?.t } })
+  }
 }
 
 // ---- One room
@@ -678,8 +709,12 @@ const player = id => {
   return span
 }
 const showFights = () => {
-  const fights = Object.entries(world.rooms).filter(([, r]) => r.fight), table = $('#fights table')
+  const fights = Object.entries(world.rooms).filter(([, r]) => r.fight).sort(), table = $('#fights table')
   $('#fights').hidden = !fights.length
+  // A new row under the pointer would swallow a click.
+  const now = JSON.stringify(fights.map(([name, { fight }]) => [name, fight]))
+  if (now === table.dataset.shown) return
+  table.dataset.shown = now
   table.replaceChildren()
   for (const [name, { fight }] of fights) {
     const row = table.insertRow()
@@ -759,6 +794,7 @@ const every = (ms, load) => {
   }
   run()
   setInterval(run, ms)
+  addEventListener('visibilitychange', run)
 }
 const draw = () => {
   requestAnimationFrame(draw)
@@ -767,8 +803,10 @@ const draw = () => {
 }
 socket.open()
 showPlace()
-every(3000, async () => { await loadWorld(); if (room.name) showOwner() })
+// Seldom enough for the server, and a creep that enters a quiet room is soon seen there.
+every(1000, async () => { await loadWorld(); if (room.name) showOwner() })
 every(15000, loadRanks)
+every(30000, loadThings)
 setInterval(syncUnits, 500)
 addEventListener('resize', () => { if (world.isFit) fit() })
 draw()

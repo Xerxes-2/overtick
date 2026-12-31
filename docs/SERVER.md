@@ -270,9 +270,10 @@ otherwise.
 ### 3. Watch, and compare yourselves
 
 `http://HOST:21025/` in a browser shows the world live, to anyone who can open it:
-the land of each player, and who is fighting. Click a room to watch it, and drag its
-slider to see what happened before; the address then leads others to the same room.
-**Tour** goes from room to room by itself.
+the land and creeps of each player, and who is fighting. Zoom in for sources and the
+like. Click a room to watch it, and drag its slider to see what happened before; the
+address then leads others to the same room. **Tour** goes from room to room by
+itself.
 
 Beside the map are the ranks by control points and by power. The game has these too:
 enter `overtick` in the console of a room and click one in the answer.

@@ -10,6 +10,8 @@ What a bot or a server owner has to change, newest first.
   releases newer than that of the `v8` crate, security fixes among them. With Cargo, set
   [a variable](docs/SERVER.md#2-start-it) to get it. On arm64 it also brings the compressed
   pointers of 0.2.25: less CPU, and no heap over 4 GB.
+- The map of the web page shows the creeps outside the rooms of their owners too, and what belongs to
+  nobody: power banks, portals and, from near, sources, minerals, keeper lairs and terminal nodes.
 - `overtick admin status` shows all that `perf` did, which is gone.
 
 ## 0.2.27 — 2026-12-31

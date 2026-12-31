@@ -2407,7 +2407,13 @@ async fn the_web_page_gets_the_map_without_an_account() {
             "gameTime": 100,
             "users": { "alice": "alice", "bob": "bob" },
             "rooms": [
-                { "name": "W0N0", "objects": [] },
+                { "name": "W0N0", "objects": [
+                    { "_id": "s1", "type": "source", "x": 3, "y": 4, "energy": 3000, "energyCapacity": 3000 },
+                    { "_id": "k1", "type": "keeperLair", "x": 6, "y": 7 },
+                    { "_id": "t1", "type": "terminalNode", "x": 8, "y": 9 },
+                    creep("a8", "3"),
+                ] },
+                { "name": "W0N1", "objects": [creep("a9", "bob")] },
                 { "name": "W1N1", "objects": [owned.clone(), creep("a1", "alice"), creep("a2", "bob")] },
                 { "name": "W2N1", "objects": [reserved, creep("a3", "bob"), creep("a4", "2")] },
                 { "name": "W3N1", "objects": [owned, creep("a5", "2"), creep("a6", "bob"), creep("a7", "alice")] },
@@ -2433,13 +2439,21 @@ async fn the_web_page_gets_the_map_without_an_account() {
     let map = get_json(&app, "/api/world-map").await;
     let [alice, bob] = ["alice", "bob"].map(|name| format!("u{}", saved.user_ids[name].0));
     assert_eq!(map["rooms"]["W0N0"], json!({}));
-    assert_eq!(map["rooms"]["W2N1"], json!({ "user": bob.as_str(), "level": 0 }));
+    assert_eq!(map["rooms"]["W0N1"], json!({ "guests": [bob.as_str()] }));
+    let w2n1 = json!({ "user": bob.as_str(), "level": 0, "guests": ["2"] });
+    assert_eq!(map["rooms"]["W2N1"], w2n1);
     let w1n1 = &map["rooms"]["W1N1"];
     assert_eq!((w1n1["user"].as_str(), w1n1["level"].as_u64()), (Some(alice.as_str()), Some(3)));
     assert_eq!(w1n1["fight"].as_array().map(Vec::len), Some(2));
     let w3n1 = &map["rooms"]["W3N1"];
     assert!(w3n1.get("fight").is_none(), "the invader attacks one of two allies: {w3n1}");
     assert_eq!(map["users"][bob.as_str()]["username"], "bob");
+
+    let things = get_json(&app, "/api/world-things").await;
+    assert_eq!(
+        things["W0N0"],
+        json!({ "s": [[3, 4]], "k": [[6, 7]], "t": [[8, 9]], "3": [[5, 5]] })
+    );
 }
 
 #[compio::test]
