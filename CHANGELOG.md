@@ -27,6 +27,8 @@ Up to 0.2.33 all had one version, and are here.
   needs: a proxy talks HTTP/1.1 to it.
 - A new world has no rooms any more that are walled off from the rest. Before, about a quarter of the seeds
   of `--sector` had some. Those seeds now give another map; your world stays as it is.
+- `overtick admin new-world` asks for `--sectors` if the server runs without `--sector` or `--sectors`. It
+  used to make the 4 rooms of the demo, where nobody can place a spawn.
 
 ## 1.0.0 — 2027-01-01
 

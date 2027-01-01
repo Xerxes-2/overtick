@@ -321,8 +321,9 @@ fn run_world(
         if let Some(db) = &cfg.db_path {
             match admin::listen(db).await {
                 Ok(listener) => {
-                    admin =
-                        Some(compio::runtime::spawn(admin::answer_all(listener, state.clone())));
+                    let answering =
+                        admin::answer_all(listener, state.clone(), has_map(cfg, cfg.sectors));
+                    admin = Some(compio::runtime::spawn(answering));
                 }
                 Err(e) => eprintln!("`overtick admin` will not work: {e}"),
             }
@@ -430,8 +431,13 @@ fn js_process() -> Option<WorkerCommand> {
     None
 }
 
+/// Else there are only the rooms of the demo.
+fn has_map(cfg: &ServeArgs, sectors: Option<(u8, u8)>) -> bool {
+    cfg.sector || sectors.is_some()
+}
+
 fn generate_serve_world(cfg: &ServeArgs, seed: u64, sectors: Option<(u8, u8)>) -> World {
-    if cfg.sector || sectors.is_some() {
+    if has_map(cfg, sectors) {
         let mut sc = match sectors {
             Some((sx, sy)) => SectorConfig::multi_sector(sx, sy, seed),
             None => SectorConfig { seed, ..SectorConfig::default() },

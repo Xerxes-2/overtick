@@ -191,10 +191,11 @@ signed in. The memory of the server is without the processes of JavaScript bots,
 which the table has. `watch -n 2` before the command keeps it on the screen.
 
 **A new world.** `new-world` generates another map with the map flags the server
-runs with, or the size in `--sectors WxH`; `--seed N` picks one again. Accounts,
-tokens, badges, messages and code stay. Everything else starts afresh at tick 1:
-rooms, GCL, power, credits, Memory and segments. Players are disconnected for a
-few seconds and then have to place a spawn. For a common start give a
+runs with, or the size in `--sectors WxH`, which a server without `--sector` or
+`--sectors` needs; `--seed N` picks one again. Accounts, tokens, badges, messages
+and code stay. Everything else starts afresh at tick 1: rooms, GCL, power,
+credits, Memory and segments. Players are disconnected for a few seconds and
+then have to place a spawn. For a common start give a
 `--start-at TIME`, which also ends a pause, or `pause` first and `resume` once
 everybody has. Without one, a `--start-at` among the flags still counts.
 

@@ -120,14 +120,15 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
-pub(crate) async fn answer_all(listener: AdminListener, state: ServerState) {
+/// `has_map` tells whether the flags of `serve` name a map for `new-world`.
+pub(crate) async fn answer_all(listener: AdminListener, state: ServerState, has_map: bool) {
     loop {
         match listener.socket.accept().await {
             Ok((stream, _)) => {
                 let (state, dir) = (state.clone(), listener.dir.clone());
                 compio::runtime::spawn(async move {
                     // The client reports a lost connection; there is no one else to tell.
-                    let _ = answer(stream, state, dir).await;
+                    let _ = answer(stream, state, dir, has_map).await;
                 })
                 .detach();
             }
@@ -139,7 +140,12 @@ pub(crate) async fn answer_all(listener: AdminListener, state: ServerState) {
     }
 }
 
-async fn answer(mut stream: UnixStream, state: ServerState, dir: PathBuf) -> io::Result<()> {
+async fn answer(
+    mut stream: UnixStream,
+    state: ServerState,
+    dir: PathBuf,
+    has_map: bool,
+) -> io::Result<()> {
     let mut request = receive(&mut stream).await?;
     let command = simd_json::serde::from_slice(&mut request);
     let next_world = match &command {
@@ -151,6 +157,9 @@ async fn answer(mut stream: UnixStream, state: ServerState, dir: PathBuf) -> io:
         _ => None,
     };
     let reply: Reply = match command {
+        Ok(AdminCommand::NewWorld { sectors: None, .. }) if !has_map => {
+            Err("the flags of `serve` name no map: give a size, such as `--sectors 1x1`".to_owned())
+        }
         // Off the network thread: commands wait for a running tick, and a backup for the disk.
         Ok(command) => {
             let state = state.clone();

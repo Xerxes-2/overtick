@@ -357,6 +357,8 @@ fn a_new_world_has_its_own_size_and_start() {
     let is_new = || server.http("GET", "/api/game/world-size", "", "").contains("\"width\":22");
     assert!(server.ok(&["status"]).starts_with("tick 1: paused") && !is_new());
     let past = ["new-world", "--start-at", "2020-01-01T00:00Z"];
+    assert!(server.refused(&past).contains("--sectors 1x1"));
+    let past = [&past[..], &["--sectors", "1x1"]].concat();
     assert!(server.refused(&past).contains("has passed"));
 
     server.ok(&["new-world", "--sectors", "1x1", "--start-at", "2999-01-01T00:00Z"]);
