@@ -3,4 +3,10 @@
 What changes for Rust bots, simulators and `overtick-blackbox`, newest first. Before 1.0 the second number of a
 version rises when you have to act.
 
+## Unreleased
+
+- `SectorConfig` makes no rooms any more that are walled off from the rest, so about a quarter of the seeds
+  give another map.
+- `DirectorConfig` looks for sectors without a stronghold every 100 ticks instead of 50,000, as officially.
+
 Up to 0.2.33 the changes are in [the changelog of the server](/CHANGELOG.md).

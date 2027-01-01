@@ -27,6 +27,8 @@ Up to 0.2.33 all had one version, and are here.
   needs: a proxy talks HTTP/1.1 to it.
 - A new world has no rooms any more that are walled off from the rest. Before, about a quarter of the seeds
   of `--sector` had some. Those seeds now give another map; your world stays as it is.
+- With `--director` an invader stronghold comes to every sector without one within 100 ticks, as on the
+  official server. It took up to 50,000, so players will meet more raids.
 - `overtick admin new-world` asks for `--sectors` if the server runs without `--sector` or `--sectors`. It
   used to make the 4 rooms of the demo, where nobody can place a spawn.
 - A second Ctrl-C, one during `new-world`, or on Linux a terminal that closes no longer ends the server

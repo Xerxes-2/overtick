@@ -39,7 +39,8 @@ impl Default for DirectorConfig {
             seed: 0x00D1_EC70_0000_0001,
             power_bank_interval: 500,
             deposit_interval: 1000,
-            stronghold_interval: 50_000,
+            // Officially 5 minutes.
+            stronghold_interval: 100,
             invader_raids: true,
             expand_strongholds: true,
             npc_market: true,
