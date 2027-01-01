@@ -73,7 +73,12 @@ fn tile(state: &ServerState, corner: RoomName, rooms: usize, size: usize) -> Res
         }
     }
     match png(size, &rgb) {
-        Ok(png) => ([(header::CONTENT_TYPE, "image/png")], png).into_response(),
+        // `new-world` changes them, and Cloudflare keeps a picture that does not say so.
+        Ok(png) => {
+            let headers =
+                [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-cache")];
+            (headers, png).into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

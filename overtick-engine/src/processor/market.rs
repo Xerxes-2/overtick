@@ -5,8 +5,8 @@ use overtick_types::{
     EffectId, GlobalIntent, MarketAction, MarketHistoryEntry, MarketOrder, MarketTransaction,
     ObjId, OrderType, PowerId, ResourceType, RoomName, RoomState, StructureType, UserId,
     constants::{
-        MARKET_MAX_MODS_PER_TICK, MARKET_ORDER_LIFE_TIME_TICKS, TERMINAL_COOLDOWN,
-        market_fee_milli, terminal_energy_cost,
+        MARKET_DAY_TICKS, MARKET_MAX_MODS_PER_TICK, MARKET_ORDER_LIFE_TIME_TICKS,
+        TERMINAL_COOLDOWN, market_fee_milli, terminal_energy_cost,
     },
 };
 
@@ -540,8 +540,7 @@ fn record_market_history(
     amount: u32,
     price_milli: u64,
 ) {
-    // Deterministic day bucket (~28,800 ticks/day at 3s/tick).
-    let day = time / 28_800;
+    let day = time / MARKET_DAY_TICKS;
     let date = smol_str::SmolStr::from(format!("day-{day:04}"));
     let same_bucket = |h: &MarketHistoryEntry| h.resource_type == resource_type && h.date == date;
     if !world.market_history.iter().any(same_bucket) {

@@ -1,4 +1,7 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{Arc, LazyLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Router,
@@ -11,11 +14,13 @@ use axum::{
 };
 use cyper_axum::ws::{Message, WebSocket, WebSocketUpgrade};
 use futures_util::{FutureExt as _, StreamExt as _};
+use overtick_engine::{Room, World};
 use overtick_types::{
     Pos, RoomName, RoomStatusKind, StructureData, UserId, constants::validate_segment_id,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
+use tokio::sync::Mutex;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::{
@@ -106,6 +111,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/user/rooms", get(api_user_rooms))
         .route("/api/user/world-status", get(api_world_status))
         .route("/api/user/world-start-room", get(api_world_start_room))
+        .route("/api/game/random-novice-room", get(api_random_room))
         .route("/api/user/respawn", post(api_user_respawn))
         .route("/api/user/branches", get(api_user_branches))
         .route("/api/user/clone-branch", post(api_clone_branch))
@@ -258,7 +264,10 @@ pub(crate) fn parse_room_name(raw: Option<&str>) -> Option<RoomName> {
     let s = raw?;
     let rest = s.strip_prefix(['W', 'E'])?;
     let (x, y) = rest.split_once(['N', 'S'])?;
-    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    // `W01N1` is no other room, and a client could subscribe to each such name.
+    let digits = |p: &str| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (p == "0" || !p.starts_with('0'))
+    };
     if !digits(x) || !digits(y) {
         return None;
     }
@@ -491,47 +500,74 @@ async fn api_get_user_code(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(q): Query<CodeQuery>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(uid) = extract_auth_user(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+        return unauthorized();
     };
     let Some(name) = state.resolve_branch(uid, q.branch.as_deref()) else {
-        return (StatusCode::OK, Json(json!({ "error": "no code" })));
+        return Json(json!({ "error": "no code" })).into_response();
     };
-    let (branch, modules) = state.user_js_branch_modules(uid, Some(&name));
-    let mut body = json!({ "ok": 1, "branch": branch, "modules": modules });
-    if let Some(wasm) = state.seated_wasm(uid) {
-        let _ = body.insert("wasm", json!({ "size": wasm.size, "sha256": wasm.sha256 }));
-    }
-    (StatusCode::OK, Json(body))
+    large_answer(uid, move || {
+        let (branch, modules) = state.user_js_branch_modules(uid, Some(&name));
+        let mut body = json!({ "ok": 1, "branch": branch, "modules": modules });
+        if let Some(wasm) = state.seated_wasm(uid) {
+            let _ = body.insert("wasm", json!({ "size": wasm.size, "sha256": wasm.sha256 }));
+        }
+        body
+    })
+    .await
 }
 
-async fn api_user_branches(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
+async fn api_user_branches(State(state): State<ServerState>, headers: HeaderMap) -> Response {
     let Some(uid) = extract_auth_user(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+        return unauthorized();
     };
-    let (active, active_sim, names) = state.user_branches_info(uid);
-    let fallback_ts = now_ms();
-    let list: Vec<Value> = names
-        .into_iter()
-        .map(|b| {
-            let saved = state.branch_timestamp(uid, &b);
-            let ts = if saved > 0 { saved } else { fallback_ts };
-            let (_, modules) = state.user_js_branch_modules(uid, Some(&b));
-            json!({
-                "_id": format!("{}:{b}", format_user_id(uid)),
-                "branch": b,
-                "modules": modules,
-                "activeWorld": b == active,
-                "activeSim": b == active_sim,
-                "timestamp": ts,
+    large_answer(uid, move || {
+        let (active, active_sim, names) = state.user_branches_info(uid);
+        let fallback_ts = now_ms();
+        let list: Vec<Value> = names
+            .into_iter()
+            .map(|b| {
+                let saved = state.branch_timestamp(uid, &b);
+                let ts = if saved > 0 { saved } else { fallback_ts };
+                let (_, modules) = state.user_js_branch_modules(uid, Some(&b));
+                json!({
+                    "_id": format!("{}:{b}", format_user_id(uid)),
+                    "branch": b,
+                    "modules": modules,
+                    "activeWorld": b == active,
+                    "activeSim": b == active_sim,
+                    "timestamp": ts,
+                })
             })
-        })
-        .collect();
-    (StatusCode::OK, Json(json!({ "ok": 1, "list": list })))
+            .collect();
+        json!({ "ok": 1, "list": list })
+    })
+    .await
+}
+
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response()
+}
+
+type Turn = Arc<Mutex<()>>;
+
+/// Writes the JSON too off the one thread that serves everyone. One at a time: each can take
+/// hundreds of megabytes, which `connections` counts only when it is done.
+async fn large_answer(user: UserId, work: impl FnOnce() -> Value + Send + 'static) -> Response {
+    // A player with many requests has one of them in the queue for the last turn, which comes in order.
+    static OF_PLAYER: LazyLock<[Turn; 64]> =
+        LazyLock::new(|| std::array::from_fn(|_| Turn::default()));
+    static OF_ALL: LazyLock<Turn> = LazyLock::new(Turn::default);
+    let of_player = &OF_PLAYER[(user.0 % 64) as usize];
+    let of_player = Arc::clone(of_player).lock_owned().await;
+    let turn = (Arc::clone(&OF_ALL).lock_owned().await, of_player);
+    let answer = blocking(move || {
+        // The work goes on when the client has hung up, and so does its turn.
+        let _turn = turn;
+        Json(work()).into_response()
+    });
+    answer.await.unwrap_or_else(|e| respond(Err(e)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -990,6 +1026,26 @@ async fn api_world_status(
     (StatusCode::OK, Json(json!({ "ok": 1, "status": state.user_world_status(uid) })))
 }
 
+fn claimable_rooms(world: &World) -> impl Iterator<Item = RoomName> {
+    let is_free = |r: &&Room| {
+        world.room_status_of(r.name).status != RoomStatusKind::Closed
+            && r.controller().is_some_and(|c| {
+                c.owner.is_none()
+                    && matches!(c.data, StructureData::Controller { reservation: None, .. })
+            })
+    };
+    world.rooms.values().filter(is_free).map(|r| r.name)
+}
+
+/// Behind "Random Room" in the game, for who has no spawn yet.
+async fn api_random_room(State(state): State<ServerState>) -> Json<Value> {
+    let free: Vec<RoomName> = claimable_rooms(&state.world()).collect();
+    let any =
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_micros() as usize);
+    let room = free.get(any % free.len().max(1)).map(ToString::to_string);
+    Json(json!({ "ok": 1, "shard": "shard0", "room": room }))
+}
+
 async fn api_world_start_room(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -1003,19 +1059,7 @@ async fn api_world_start_room(
         .values()
         .find(|r| r.controller().is_some_and(|c| c.owner == Some(uid)))
         .map(|r| r.name.to_string());
-    let claimable = || {
-        world
-            .rooms
-            .values()
-            .find(|r| {
-                world.room_status_of(r.name).status != RoomStatusKind::Closed
-                    && r.controller().is_some_and(|c| {
-                        c.owner.is_none()
-                            && matches!(c.data, StructureData::Controller { reservation: None, .. })
-                    })
-            })
-            .map(|r| r.name.to_string())
-    };
+    let claimable = || claimable_rooms(&world).next().map(|name| name.to_string());
     // Official always answers (default `W5N5`); an error hangs the app2 map resolver.
     let room = owned
         .or_else(claimable)
@@ -1034,32 +1078,31 @@ async fn api_get_memory(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(q): Query<MemoryQuery>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(uid) = extract_auth_user(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+        return unauthorized();
     };
-    let raw = state.raw_memory(uid);
-    let payload: Vec<u8> = if let Some(path) = q.path.as_deref().filter(|p| !p.is_empty()) {
-        let mut buf = if raw.is_empty() { b"{}".to_vec() } else { raw };
-        let root = simd_json::to_owned_value(&mut buf).ok();
-        match root.as_ref().map(|v| crate::hub::lookup_memory_path(v, path)) {
-            Some(Ok(Some(v))) => v.encode().into_bytes(),
-            Some(Ok(None)) => return (StatusCode::OK, Json(json!({ "ok": 1 }))),
-            _ => {
-                return (StatusCode::OK, Json(json!({ "ok": 1, "data": "Incorrect memory path" })));
+    large_answer(uid, move || {
+        let mut raw = state.raw_memory(uid);
+        if raw.is_empty() {
+            raw = b"{}".to_vec();
+        }
+        if let Some(path) = q.path.as_deref().filter(|p| !p.is_empty()) {
+            let root = simd_json::to_owned_value(&mut raw).ok();
+            match root.as_ref().map(|v| crate::hub::lookup_memory_path(v, path)) {
+                Some(Ok(Some(v))) => raw = v.encode().into_bytes(),
+                Some(Ok(None)) => return json!({ "ok": 1 }),
+                _ => return json!({ "ok": 1, "data": "Incorrect memory path" }),
             }
         }
-    } else if raw.is_empty() {
-        b"{}".to_vec()
-    } else {
-        raw
-    };
-    let data = if q.raw.as_deref() == Some("1") {
-        String::from_utf8_lossy(&payload).into_owned()
-    } else {
-        encode_gz_base64(&payload)
-    };
-    (StatusCode::OK, Json(json!({ "ok": 1, "data": data })))
+        let data = if q.raw.as_deref() == Some("1") {
+            String::from_utf8_lossy(&raw).into_owned()
+        } else {
+            encode_gz_base64(&raw)
+        };
+        json!({ "ok": 1, "data": data })
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1153,6 +1196,16 @@ struct UserRoomsQuery {
     id: Option<String>,
 }
 
+/// The names of rooms with the highest level first, as the profile and the overview show them.
+pub(crate) fn best_first(world: &World, mut rooms: Vec<RoomName>) -> Vec<String> {
+    let level = |name: &RoomName| match world.rooms.get(name)?.controller()?.data {
+        StructureData::Controller { level, .. } => Some(level),
+        _ => None,
+    };
+    rooms.sort_by_key(|name| std::cmp::Reverse(level(name)));
+    rooms.iter().map(ToString::to_string).collect()
+}
+
 async fn api_user_rooms(
     State(state): State<ServerState>,
     Query(q): Query<UserRoomsQuery>,
@@ -1168,7 +1221,7 @@ async fn api_user_rooms(
                         continue;
                     };
                     if ctrl.owner == Some(target_uid) {
-                        owned.push(rname.to_string());
+                        owned.push(rname);
                     } else if let StructureData::Controller { reservation: Some(ref res), .. } =
                         ctrl.data
                         && res.user == target_uid
@@ -1177,7 +1230,7 @@ async fn api_user_rooms(
                     }
                 }
             }
-            (owned, reserved)
+            (best_first(world, owned), reserved)
         })
         .unwrap_or_default();
     Json(json!({
@@ -1692,5 +1745,47 @@ mod tests {
             terminal_node_stat(&room),
             json!({ "active": true, "hits": TERMINAL_NODE_HITS, "hitsMax": TERMINAL_NODE_HITS })
         );
+    }
+
+    #[compio::test]
+    async fn large_answers_are_made_one_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let answer = |user| {
+            super::large_answer(UserId(user), || {
+                assert_eq!(RUNNING.fetch_add(1, Ordering::SeqCst), 0);
+                std::thread::sleep(Duration::from_millis(5));
+                RUNNING.fetch_sub(1, Ordering::SeqCst);
+                json!({ "ok": MADE.fetch_add(1, Ordering::SeqCst) })
+            })
+        };
+        for user in 0..10 {
+            // Its client hangs up at once.
+            let _ = compio::time::timeout(Duration::from_millis(1), answer(user)).await;
+        }
+        let answers = futures_util::future::join_all((0..20).map(|i| answer(i % 3))).await;
+        assert!(answers.iter().all(|a| a.status() == 200));
+    }
+
+    #[compio::test]
+    async fn players_with_many_requests_do_not_hold_up_the_others() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let answer = |user| {
+            super::large_answer(UserId(user), || {
+                std::thread::sleep(Duration::from_millis(2));
+                json!({ "made": MADE.fetch_add(1, Ordering::SeqCst) })
+            })
+        };
+        // A task for each, as the server has.
+        let busy = (0..150).map(|i| compio::runtime::spawn(answer(1 + i % 3)));
+        let busy: Vec<_> = busy.collect();
+        compio::time::sleep(Duration::from_millis(20)).await;
+        let before = MADE.load(Ordering::SeqCst);
+        let _ = answer(4).await;
+        let waited = MADE.load(Ordering::SeqCst) - before;
+        assert!(waited < 10, "{waited} others came first");
+        drop(busy);
     }
 }

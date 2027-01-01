@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use axum::{
     Router,
     extract::{Path, State},
@@ -7,8 +9,9 @@ use axum::{
 };
 use overtick_engine::World;
 use overtick_types::{
-    Color, ControllerAction, CreepAction, Intent, ObjId, Pos, PowerCreepAccount, RoomAction,
-    RoomName, StructureData, StructureType, UserId, constants::SYSTEM_USERNAME,
+    Color, ControllerAction, CreepAction, ErrorCode, Intent, MarketHistoryEntry, ObjId, Pos,
+    PowerCreepAccount, ResourceType, RoomAction, RoomName, StructureData, StructureType, UserId,
+    constants::{MARKET_DAY_TICKS, SYSTEM_USERNAME},
 };
 use serde::Deserialize;
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
@@ -16,12 +19,12 @@ use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 use crate::{
     diff::{format_user_id, parse_user_id},
     http::{
-        Json, Query, build_room_status_doc, extract_auth_user, iso_date, js_truthy, optional_name,
-        parse_interior_pos, parse_room_name, tick_to_epoch_ms,
+        Json, Query, best_first, build_room_status_doc, extract_auth_user, iso_date, js_truthy,
+        optional_name, parse_interior_pos, parse_room_name, tick_to_epoch_ms,
     },
     http_game::{authed, respond_blocking},
     http_tokens::is_plain_http,
-    runtime::ServerState,
+    runtime::{ServerError, ServerState},
     steam::{REJECTED, is_ticket, verify_ticket},
 };
 
@@ -31,6 +34,7 @@ pub(crate) fn mount_extra_routes(router: Router<ServerState>) -> Router<ServerSt
         .route("/api/auth/steam-ticket", post(api_auth_steam_ticket))
         .route("/api/register/check-username", get(api_check_username))
         .route("/api/register/check-email", get(api_check_email))
+        .route("/api/user/email", post(api_set_email))
         .route("/api/register/set-username", post(api_set_username))
         .route("/api/game/tick", get(api_game_tick))
         .route("/api/game/rooms-status", post(api_rooms_status))
@@ -237,6 +241,10 @@ async fn api_create_construction(
     let intent = Intent::Room(RoomAction::CreateConstructionSite { pos, structure_type: st, name });
     match state.queue_ui_intent(uid, room, intent) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": 1 }))),
+        // The game compares the text.
+        Err(ServerError::InvalidIntent(ErrorCode::Full)) => {
+            (StatusCode::OK, Json(json!({ "error": "too many" })))
+        }
         Err(e) => (StatusCode::OK, Json(json!({ "error": e.to_string() }))),
     }
 }
@@ -614,34 +622,51 @@ async fn api_market_stats(
     State(state): State<ServerState>,
     Query(q): Query<MarketStatsQuery>,
 ) -> Json<Value> {
-    let stats = state
-        .with_world(|w| {
-            w.market_history
-                .iter()
-                .filter(|h| {
-                    q.resource_type.as_deref().is_none_or(|rt| {
-                        simd_json::serde::to_owned_value(h.resource_type)
-                            .ok()
-                            .and_then(|v| v.as_str().map(str::to_owned))
-                            .as_deref()
-                            == Some(rt)
-                    })
-                })
-                .map(|h| {
-                    json!({
-                        "_id": format!("{:?}_{}", h.resource_type, h.date),
-                        "resourceType": h.resource_type,
-                        "date": h.date,
-                        "transactions": h.transactions,
-                        "volume": h.volume,
-                        "avgPrice": (h.avg_price_milli as f64) / 1000.0,
-                        "stddevPrice": (h.stddev_price_milli as f64) / 1000.0,
-                    })
-                })
-                .collect::<Vec<_>>()
+    let tick_ms = state.tick_interval().as_millis() as u64;
+    let wanted = |h: &&MarketHistoryEntry| {
+        let is_wanted =
+            |name| simd_json::serde::to_owned_value(h.resource_type).is_ok_and(|r| r == name);
+        q.resource_type.as_deref().is_none_or(is_wanted)
+    };
+    let stats =
+        state.with_world(|w| market_days(w.market_history.iter().filter(wanted), w.time, tick_ms));
+    Json(json!({ "ok": 1, "stats": stats.unwrap_or_default() }))
+}
+
+/// Newest first, which is the order the game shows. The engine writes `day-0012`, in days of 3 s a
+/// tick, of which faster servers have several in one.
+fn market_days<'a>(
+    history: impl Iterator<Item = &'a MarketHistoryEntry>,
+    now: u32,
+    tick_ms: u64,
+) -> Vec<Value> {
+    let mut days: BTreeMap<(String, ResourceType), (u32, f64, f64, f64)> = BTreeMap::new();
+    for h in history {
+        let number = h.date.strip_prefix("day-").and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        let start = tick_to_epoch_ms(number.saturating_mul(MARKET_DAY_TICKS), now, tick_ms);
+        let date = iso_date(start).chars().take_while(|&c| c != 'T').collect();
+        let (volume, price) = (h.volume as f64, h.avg_price_milli as f64);
+        let square = (h.stddev_price_milli as f64).powi(2) + price.powi(2);
+        let day = days.entry((date, h.resource_type)).or_default();
+        day.0 += h.transactions;
+        day.1 += volume;
+        day.2 += volume * price;
+        day.3 += volume * square;
+    }
+    let to_json = |((date, resource), (transactions, volume, sum, squares))| {
+        let price: f64 = sum / f64::max(volume, 1.0);
+        let deviation = f64::max(squares / f64::max(volume, 1.0) - price * price, 0.0).sqrt();
+        json!({
+            "_id": format!("{resource:?}_{date}"),
+            "resourceType": resource,
+            "date": date,
+            "transactions": transactions,
+            "volume": volume as u64,
+            "avgPrice": price.round() / 1000.0,
+            "stddevPrice": deviation.round() / 1000.0,
         })
-        .unwrap_or_default();
-    Json(json!({ "ok": 1, "stats": stats }))
+    };
+    days.into_iter().rev().map(to_json).collect()
 }
 
 async fn api_shards_info(State(state): State<ServerState>) -> Json<Value> {
@@ -693,12 +718,12 @@ async fn api_user_overview(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
     };
     let world = state.world();
-    let rooms: Vec<String> = world
+    let owned = world
         .rooms
         .values()
         .filter(|r| r.controller().is_some_and(|c| c.owner == Some(uid)))
-        .map(|r| r.name.to_string())
-        .collect();
+        .map(|r| r.name);
+    let rooms = best_first(&world, owned.collect());
     (
         StatusCode::OK,
         Json(json!({
@@ -922,6 +947,29 @@ async fn api_set_username(
     }
     respond_blocking(move || {
         state.rename_user(uid, &req.username, req.email.as_deref())?;
+        Ok(json!({}))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct SetEmailReq {
+    email: String,
+}
+
+async fn api_set_email(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<SetEmailReq>,
+) -> impl IntoResponse {
+    let Some(uid) = extract_auth_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    };
+    if !is_valid_email(&req.email) {
+        return (StatusCode::OK, Json(json!({ "error": "invalid email" })));
+    }
+    respond_blocking(move || {
+        state.set_user_email(uid, &req.email)?;
         Ok(json!({}))
     })
     .await

@@ -31,6 +31,9 @@ Up to 0.2.33 all had one version, and are here.
   used to make the 4 rooms of the demo, where nobody can place a spawn.
 - A second Ctrl-C, one during `new-world`, or on Linux a terminal that closes no longer ends the server
   before its last save, which lost up to 20 ticks. Under `nohup` it goes on, as before.
+- In the game "Random Room" and a new email address work, the market's history has dates with the newest
+  first, and the limits of construction sites and flags are explained.
+- The map no longer shows the pictures of the world before `new-world`.
 
 **JavaScript bots**
 

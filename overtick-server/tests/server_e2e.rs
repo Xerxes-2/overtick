@@ -4353,3 +4353,87 @@ async fn the_console_shows_html_only_where_the_bot_asks_for_it() {
     let plain = state.recent_logs(alice);
     assert!(plain.iter().any(|line| line.starts_with("<i>log</i>")), "{plain:?}");
 }
+
+#[compio::test]
+async fn the_game_gets_the_answers_that_it_waits_for() {
+    let alice = UserId(10);
+    let (mut world, r1, _) = make_server_world(alice);
+    world.register_user(UserId(11), "bob");
+    let free: RoomName = "W8N8".parse().unwrap();
+    let mut room = RoomState::empty(free, Terrain::plain());
+    let mut controller = world.rooms[&r1].controller().unwrap().clone();
+    (controller.id, controller.owner) = (ObjId::from_u64(8_000), None);
+    if let StructureData::Controller { level, .. } = &mut controller.data {
+        *level = 0;
+    }
+    room.structures.push(controller);
+    world.insert_room(room);
+    world.time = 3 * 28_800;
+    world.market_history = [0, 1]
+        .map(|day| overtick_types::MarketHistoryEntry {
+            resource_type: ResourceType::Energy,
+            date: format!("day-{day:04}").into(),
+            transactions: 1,
+            volume: 1 + 2 * day,
+            avg_price_milli: 1000 + 4 * day,
+            stddev_price_milli: 0,
+            sum_price_milli: 0,
+            sum_price_milli_sq: 0,
+        })
+        .to_vec();
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let tokens = [alice, UserId(11)].map(|user| state.issue_noted_token(user, "test").unwrap());
+    let app = build_router(state.clone());
+    let call = async |token: &str, method: &str, uri: &str, body: &str| {
+        let req = Request::builder().method(method).uri(uri).header("x-token", token);
+        let req = req.header("content-type", "application/json").body(Body::from(body.to_owned()));
+        http_call(app.clone(), req.unwrap()).await.1
+    };
+
+    let random = call(&tokens[0], "GET", "/api/game/random-novice-room?shard=shard0", "").await;
+    assert_eq!((random["shard"].as_str(), random["room"].as_str()), (Some("shard0"), Some("W8N8")));
+
+    let market = async || {
+        let uri = "/api/game/market/stats?resourceType=energy";
+        call(&tokens[0], "GET", uri, "").await["stats"].as_array().unwrap().clone()
+    };
+    // Days of 28.8 s: both in one, but for midnight.
+    state.set_tick_interval(Duration::from_millis(1));
+    let days = market().await;
+    let volume: u64 = days.iter().map(|d| d["volume"].as_u64().unwrap()).sum();
+    assert!(days.len() == 1 && days[0]["avgPrice"] == 1.003 || days.len() == 2, "{days:?}");
+    assert_eq!(volume, 4);
+    state.set_tick_interval(Duration::from_secs(3));
+    let days = market().await;
+    assert_eq!(
+        [&days[0]["avgPrice"], &days[1]["avgPrice"]].map(|p| p.as_f64().unwrap()),
+        [1.004, 1.0]
+    );
+    let date = |day: &Value| day["date"].as_str().unwrap().to_owned();
+    assert!(date(&days[0]) > date(&days[1]) && date(&days[0]).len() == 10, "{days:?}");
+
+    for email in ["Old@example.com", "new@example.com"] {
+        let body = format!(r#"{{"email":"{email}"}}"#);
+        assert_eq!(call(&tokens[0], "POST", "/api/user/email", &body).await["ok"], 1);
+        assert_eq!(state.user_email(alice), Some(email.to_lowercase()));
+    }
+    assert!(!state.email_exists("old@example.com"));
+    for (email, error) in [("new@example.com", "email already exists"), ("x", "invalid email")] {
+        let body = format!(r#"{{"email":"{email}"}}"#);
+        assert_eq!(call(&tokens[1], "POST", "/api/user/email", &body).await["error"], error);
+    }
+
+    let site =
+        |x: u32, y: u32| format!(r#"{{"room":"{r1}","x":{x},"y":{y},"structureType":"road"}}"#);
+    let mut error = Value::from(());
+    for i in 0..200 {
+        let body = site(3 + i % 40, 3 + i / 40);
+        let answer = call(&tokens[0], "POST", "/api/game/create-construction", &body).await;
+        error = answer.get("error").cloned().unwrap_or_default();
+        state.step_once();
+        if error.as_str() == Some("too many") {
+            break;
+        }
+    }
+    assert_eq!(error, "too many");
+}

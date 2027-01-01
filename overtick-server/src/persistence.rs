@@ -646,9 +646,14 @@ impl WorldStore {
         Ok(out)
     }
 
+    /// In place of any the user had.
     pub(crate) fn save_email(&self, email_lower: &str, user: UserId) -> Result<(), StorageError> {
         let tx = self.db()?.begin_write()?;
-        tx.open_table(EMAIL_TABLE)?.insert(email_lower, user.0)?;
+        {
+            let mut emails = tx.open_table(EMAIL_TABLE)?;
+            emails.retain(|_, owner| owner != user.0)?;
+            emails.insert(email_lower, user.0)?;
+        }
         tx.commit()?;
         Ok(())
     }

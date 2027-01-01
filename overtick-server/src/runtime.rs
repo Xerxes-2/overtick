@@ -128,7 +128,7 @@ pub enum ServerError {
     RoomBusy,
     #[error("invalid flag name")]
     InvalidFlagName,
-    #[error("flag limit reached")]
+    #[error("flags limit exceeded")]
     FlagLimitReached,
     #[error("the ticks stopped after an internal error")]
     TicksStopped,
@@ -2578,22 +2578,35 @@ impl ServerState {
         if trimmed.len() < 3 || trimmed.len() > 32 {
             return Err(ServerError::InvalidUsername);
         }
-        let email = email.map(|e| e.trim().to_ascii_lowercase());
         let _accounts = self.lock_accounts()?;
-        let owner = |e: &String| self.inner.emails.read().ok()?.get(e).copied();
-        // Their own is fine: a crash may have kept the email and lost the name.
-        if email.as_ref().and_then(owner).is_some_and(|owner| owner != user) {
-            return Err(ServerError::Rejected("email already exists"));
-        }
         let old_name = self.set_username(user, trimmed)?;
-        if let Some(email) = email {
-            if let Err(e) = self.with_store(|db| db.save_email(&email, user)) {
-                self.set_username(user, &old_name)?;
-                return Err(e);
-            }
-            self.inner.emails.write().map_err(|_| ServerError::LockPoisoned)?.insert(email, user);
+        if let Some(email) = email
+            && let Err(e) = self.replace_email(user, email)
+        {
+            self.set_username(user, &old_name)?;
+            return Err(e);
         }
         self.mark_unsaved();
+        Ok(())
+    }
+
+    pub fn set_user_email(&self, user: UserId, email: &str) -> Result<(), ServerError> {
+        let _accounts = self.lock_accounts()?;
+        self.replace_email(user, email)
+    }
+
+    /// The caller holds the lock of the accounts.
+    fn replace_email(&self, user: UserId, email: &str) -> Result<(), ServerError> {
+        let email = email.trim().to_ascii_lowercase();
+        let owner = self.inner.emails.read().ok().and_then(|emails| emails.get(&email).copied());
+        // Their own is fine: a crash may have kept the email and lost the name.
+        if owner.is_some_and(|owner| owner != user) {
+            return Err(ServerError::Rejected("email already exists"));
+        }
+        self.with_store(|db| db.save_email(&email, user))?;
+        let mut emails = self.inner.emails.write().map_err(|_| ServerError::LockPoisoned)?;
+        emails.retain(|_, owner| *owner != user);
+        emails.insert(email, user);
         Ok(())
     }
 

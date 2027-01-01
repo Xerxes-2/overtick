@@ -223,7 +223,9 @@ pub const MARKET_MAX_DEALS_PER_TICK: usize = 10;
 pub const MARKET_MAX_MODS_PER_TICK: usize = 50;
 pub const MARKET_ORDER_LIFE_TIME: u64 = 2_592_000_000;
 /// Deterministic tick equivalent of official 30-day `MARKET_ORDER_LIFE_TIME` (at ~3s/tick).
-pub const MARKET_ORDER_LIFE_TIME_TICKS: u32 = 864_000;
+pub const MARKET_ORDER_LIFE_TIME_TICKS: u32 = 30 * MARKET_DAY_TICKS;
+/// A day of the market's history, at 3 s a tick.
+pub const MARKET_DAY_TICKS: u32 = 28_800;
 pub const PIXEL_CPU_COST: u32 = 10_000;
 pub const POWER_LEVEL_MULTIPLY: u32 = 1000;
 pub const POWER_LEVEL_POW: u32 = 2;
