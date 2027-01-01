@@ -20,6 +20,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::{
     auth,
+    connections::SEND_TIMEOUT,
     diff::{format_user_id, parse_user_id},
     gzip::{decode_gz_base64, encode_gz_base64, encode_zlib_base64},
     http_extra::mount_extra_routes,
@@ -31,8 +32,6 @@ use crate::{
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
-/// How long a client may take to read one frame.
-const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Whom HTTP Basic Auth named; only `token_middleware` sets it.
 const BASIC_USER: HeaderName = HeaderName::from_static("x-overtick-basic-user");
 /// Clients send only sign-ins and channel names.
@@ -1345,9 +1344,13 @@ fn parse_inbound_commands(raw: &str, sockjs: bool) -> Vec<String> {
 }
 
 /// Without a limit, a client that stops reading keeps its connection, and what waits for it, for good.
-async fn send_text(socket: &mut WebSocket, text: String) -> bool {
-    let sent = compio::time::timeout(SEND_TIMEOUT, socket.send(Message::Text(text.into())));
+async fn send(socket: &mut WebSocket, message: Message) -> bool {
+    let sent = compio::time::timeout(SEND_TIMEOUT, socket.send(message));
     matches!(sent.await, Ok(Ok(())))
+}
+
+fn heartbeat(sockjs: bool) -> Message {
+    if sockjs { Message::Text("h".into()) } else { Message::Ping(Bytes::new()) }
 }
 
 async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) {
@@ -1378,21 +1381,19 @@ async fn handle_socket(mut socket: WebSocket, state: ServerState, sockjs: bool) 
         let keep_open = match event {
             WsEvent::Outbound(Some(outbound)) => {
                 let framed = format_outbound(&outbound, sockjs, conn.gzip_enabled);
-                send_text(&mut socket, framed).await
+                send(&mut socket, Message::Text(framed.into())).await
             }
             WsEvent::Outbound(None)
             | WsEvent::Inbound(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => false,
             WsEvent::Inbound(Some(Ok(Message::Text(text)))) => {
-                for cmd in parse_inbound_commands(&text, sockjs) {
-                    if tx.is_closed() {
-                        break;
-                    }
-                    handle_ws_command(&state, client_id, &mut conn, &tx, &cmd);
-                }
+                parse_inbound_commands(&text, sockjs)
+                    .iter()
+                    .take_while(|_| !tx.is_closed())
+                    .for_each(|cmd| handle_ws_command(&state, client_id, &mut conn, &tx, cmd));
                 true
             }
             WsEvent::Inbound(Some(Ok(_))) => true,
-            WsEvent::Heartbeat => !sockjs || send_text(&mut socket, "h".to_owned()).await,
+            WsEvent::Heartbeat => send(&mut socket, heartbeat(sockjs)).await,
         };
         if !keep_open {
             break;

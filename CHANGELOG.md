@@ -19,6 +19,12 @@ Up to 0.2.33 all had one version, and are here.
   site, a controller and a source are.
 - The server runs where Linux does not allow io_uring, as in Docker and Podman; it used to stop right after
   it started.
+- Clients that open connections and then do not read or send can no longer fill the memory of the server or
+  take every connection: one that does nothing ends after 150 seconds, one that does not read its answer
+  after 30. Over 1024 connections one that is idle ends, first those that never asked for anything. With
+  64 MiB waiting to be read, who has read nothing for the longest is cut off. The server also raises its
+  limit of open files, where the system lets it. It no longer speaks HTTP/2 without TLS, which nobody
+  needs: a proxy talks HTTP/1.1 to it.
 
 ## 1.0.0 — 2027-01-01
 

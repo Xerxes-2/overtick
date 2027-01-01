@@ -261,6 +261,8 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
     // Changes the environment, so before any thread starts.
     let held = ListenFd::from_env();
     cfg.tick_ms = cfg.tick_ms.max(1);
+    #[cfg(unix)]
+    allow_many_files();
     let store = cfg.db_path.as_ref().map(WorldStore::open).transpose()?;
     // Before any bot: its process would inherit what systemd passed.
     let listener = port::listen(cfg.bind, held)
@@ -291,6 +293,19 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
         };
         tick = state.tick_interval();
         state = start_over(&cfg, next, state)?;
+    }
+}
+
+/// A connection is a file too, and the 256 of macOS are soon taken, which refuses a number too large.
+#[cfg(unix)]
+fn allow_many_files() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let mut limit = getrlimit(Resource::Nofile);
+    let wanted = limit.maximum.map_or(10_240, |max| max.min(10_240));
+    if limit.current.is_some_and(|now| now < wanted) {
+        limit.current = Some(wanted);
+        // It runs with fewer as well.
+        let _ = setrlimit(Resource::Nofile, limit);
     }
 }
 

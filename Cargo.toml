@@ -79,6 +79,7 @@ sha2 = "0.11"
 simd-json = "0.19"
 smallvec = { version = "1", features = ["const_generics", "serde", "union"] }
 smol_str = { version = "0.3", features = ["serde"] }
+socket2 = "0.6"
 strum = { version = "0.28", features = ["derive"] }
 subtle = "2"
 thiserror = "2"

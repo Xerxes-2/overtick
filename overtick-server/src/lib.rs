@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod badge;
+mod connections;
 pub mod diff;
 pub mod gzip;
 mod history;
@@ -36,6 +37,7 @@ use futures_util::future::{Either, select};
 pub use overtick_runtime_v8::serve_bot;
 pub use overtick_runtime_v8::{JsModule, WorkerCommand};
 
+use crate::connections::Limits;
 pub use crate::{
     diff::{RoomDiffTracker, compute_object_diff, serialize_room_objects},
     history_archive::HistoryConfig,
@@ -151,6 +153,7 @@ async fn serve_until_shutdown(
         select(pin!(shutdown()), pin!(broken)).await;
         let _ = stopping.send(());
     };
+    let (listener, app) = connections::guard(listener, app, Limits::default());
     let serving = cyper_axum::serve(listener, app).with_graceful_shutdown(signal).into_future();
     let drained = async move {
         if stopped.await.is_err() {
