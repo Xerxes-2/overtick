@@ -355,6 +355,7 @@ fn server_config(cfg: &ServeArgs) -> ServerConfig {
             .clone()
             .map(|dir| HistoryConfig { dir, keep_ticks: cfg.history_ticks }),
         steam: std::env::var("STEAM_KEY").ok().filter(|k| !k.is_empty()).map(SteamConfig::new),
+        memory_releaser: Some(|| mimalloc::collect(true)),
         ..ServerConfig::default()
     };
     server_cfg.sandbox.cpu_limit = cfg.cpu_limit;

@@ -684,7 +684,8 @@ fn open_database(path: &Path) -> Result<Database, StorageError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
     };
-    let db = Database::create(path)?;
+    // Only a start and a backup read all of it. redb would keep up to 1 GiB.
+    let db = Database::builder().set_cache_size(64 << 20).create(path)?;
     let tx = db.begin_write()?;
     {
         let _ = tx.open_table(META_TABLE)?;

@@ -192,6 +192,16 @@ pub struct ServerConfig {
     pub wasm_only: bool,
     /// Keeps room replays on disk.
     pub history: Option<HistoryConfig>,
+    /// Has the allocator give back what it keeps, when much was freed.
+    pub memory_releaser: Option<fn()>,
+}
+
+impl ServerConfig {
+    fn release_memory(&self) {
+        if let Some(release) = self.memory_releaser {
+            release();
+        }
+    }
 }
 
 impl Default for ServerConfig {
@@ -212,6 +222,7 @@ impl Default for ServerConfig {
             closed_registration: false,
             wasm_only: false,
             history: None,
+            memory_releaser: None,
         }
     }
 }
@@ -529,8 +540,8 @@ fn set_memory_child(parent: &mut Value, key: &str, value: Option<Value>) {
 struct ServerInner {
     config: ServerConfig,
     wasm_engine: WasmEngine,
-    /// Not rayon's global pool: compiling there would hold up the bots of every tick.
-    compile_pool: rayon::ThreadPool,
+    /// One at a time leaves half of the CPUs to the ticks.
+    compiling: Mutex<()>,
     code_changes: Arc<CodeQueues>,
     /// Held while credentials are checked and saved. Their maps are locked only to look or to
     /// change: every request reads them, and a save takes long.
@@ -592,12 +603,6 @@ impl ServerState {
         config: ServerConfig,
     ) -> Result<Self, ServerError> {
         let wasm_engine = WasmEngine::new()?;
-        let cores = thread::available_parallelism().map_or(1, usize::from);
-        let compile_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(cores.div_ceil(2))
-            .thread_name(|i| format!("wasm-compile-{i}"))
-            .build()
-            .map_err(std::io::Error::other)?;
         let mut world = initial_world;
         let mut tokens = BTreeMap::new();
         let mut passwords = BTreeMap::new();
@@ -647,6 +652,7 @@ impl ServerState {
             )?;
             seed_all_v8_segments(&bots, &segments);
         }
+        config.release_memory();
 
         // Season 12 can be turned on for a world that was made without it.
         let changed_rooms =
@@ -662,7 +668,7 @@ impl ServerState {
                 tick_interval_us: AtomicU64::new(200_000),
                 config,
                 wasm_engine,
-                compile_pool,
+                compiling: Mutex::new(()),
                 code_changes: Arc::default(),
                 accounts: Mutex::new(()),
                 password_turn: Mutex::new(()),
@@ -803,9 +809,14 @@ impl ServerState {
     ) -> Result<(), ServerError> {
         turn.wait()?;
         let user = turn.user;
-        let module =
-            self.inner.compile_pool.install(|| self.inner.wasm_engine.compile(wasm_bytes))?;
-        let inst = module.instantiate(self.inner.config.sandbox)?;
+        let config = &self.inner.config;
+        let module = {
+            let _turn = self.inner.compiling.lock().unwrap_or_else(PoisonError::into_inner);
+            let compile = || self.inner.wasm_engine.compile(wasm_bytes);
+            on_passing_threads(cpus().div_ceil(2), compile)?
+        };
+        config.release_memory();
+        let inst = module?.instantiate(config.sandbox)?;
         self.with_store(|db| db.save_user_wasm(user, wasm_bytes))?;
         if let Ok(mut map) = self.inner.user_branches.write() {
             map.remove(&user);
@@ -3193,6 +3204,35 @@ fn warn_unseated(world: &World, user: UserId, error: &dyn std::error::Error) {
     eprintln!("The saved code of `{name}` does not start, so they have no bot: {error}");
 }
 
+/// Compiling takes hundreds of MB, which the allocator keeps for as long as the threads live. In
+/// rayon's global pool it would also hold up the bots of every tick.
+fn on_passing_threads<T: Send>(
+    count: usize,
+    compile: impl FnOnce() -> T + Send,
+) -> Result<T, ServerError> {
+    let mut threads = Vec::new();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(count)
+        .spawn_handler(|thread| {
+            let named = thread::Builder::new().name(format!("wasm-compile-{}", thread.index()));
+            threads.push(named.spawn(|| thread.run())?);
+            Ok(())
+        })
+        .build()
+        .map_err(std::io::Error::other)?;
+    let result = pool.install(compile);
+    drop(pool);
+    // A thread gives up its memory only after its last work.
+    for thread in threads {
+        let _ = thread.join();
+    }
+    Ok(result)
+}
+
+fn cpus() -> usize {
+    thread::available_parallelism().map_or(1, usize::from)
+}
+
 fn reload_persisted_bots(
     db: &WorldStore,
     wasm_engine: &WasmEngine,
@@ -3217,11 +3257,19 @@ fn reload_persisted_bots(
         }
     };
     let mut wasm_players = BTreeSet::new();
-    for (uid, wasm) in db.list_user_wasms()? {
+    let wasms = db.list_user_wasms()?;
+    let compile_all = || -> Vec<_> {
+        let compile = |wasm: &Vec<u8>| wasm_engine.compile(wasm)?.instantiate(config.sandbox);
+        wasms.iter().map(|(_, wasm)| compile(wasm)).collect()
+    };
+    let compiled =
+        if wasms.is_empty() { Vec::new() } else { on_passing_threads(cpus(), compile_all)? };
+    for ((uid, wasm), compiled) in wasms.iter().zip(compiled) {
+        let uid = *uid;
         wasm_players.insert(uid);
-        match wasm_engine.compile(&wasm).and_then(|m| m.instantiate(config.sandbox)) {
+        match compiled {
             Ok(inst) => {
-                seated_wasm.insert(uid, WasmDigest::of(&wasm));
+                seated_wasm.insert(uid, WasmDigest::of(wasm));
                 bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
             }
             Err(e) => warn_unseated(world, uid, &e),

@@ -5,7 +5,6 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs, mem,
     sync::{Mutex, PoisonError, atomic::Ordering},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -268,7 +267,7 @@ impl ServerState {
             load: fs::read_to_string("/proc/loadavg")
                 .ok()
                 .and_then(|load| load.split_whitespace().next()?.parse().ok()),
-            cpus: thread::available_parallelism().map_or(1, usize::from),
+            cpus: super::cpus(),
         }
     }
 }

@@ -9,6 +9,8 @@ What a bot or a server owner has to change, newest first.
 - `overtick admin status` shows what the code of each bot takes of the CPU (`CPU avg`, `CPU max`) apart
   from what it is billed (`billed avg`, `billed max`), which also has 0.2 ms for each intent. The most
   expensive code comes first.
+- The server gives back the memory that compiling a `.wasm` took: with one such bot and two CPUs it holds
+  about 100 MiB after a start, not 265.
 - With many `.wasm` bots a tick is shorter, as JavaScript bots no longer wait until all of those are done.
 
 **Tests and simulators**
