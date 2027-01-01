@@ -142,6 +142,14 @@ impl Store {
         let mut ticks_dir = root.join(&shard);
         if !ticks_dir.exists() && root.join(WAL_NAME).exists() {
             ticks_dir = root;
+        } else if !ticks_dir.exists() {
+            let shards = std::fs::read_dir(&root).into_iter().flatten().flatten();
+            let mut shards: Vec<_> = shards.map(|e| e.file_name().display().to_string()).collect();
+            shards.sort();
+            return Err(BlackboxError::Msg(format!(
+                "no recording of {shard} in {}, which has {shards:?}",
+                root.display()
+            )));
         }
         let wal_path = ticks_dir.join(WAL_NAME);
         let wal_rows = if wal_path.exists() {
@@ -907,6 +915,8 @@ mod tests {
         a.push_tick(mk_row(9, false)).await.unwrap();
         b.push_tick(mk_row(1, true)).await.unwrap();
         assert_eq!((ticks(&a), ticks(&b)), (vec![7, 8, 9], vec![1]));
+        let other = Store::open_readonly(cfg.dir.clone(), "shard9".into()).err().unwrap();
+        assert!(other.to_string().contains("shard1"), "{other}");
 
         std::fs::write(old.join("shard0/t000000002-t000000003.parquet"), b"cut").unwrap();
         assert_eq!(ticks(&a), [7, 8, 9], "a damaged file costs only its ticks");

@@ -25,6 +25,7 @@ use crate::{
         EntityLabels, FrameDecoder, TickFilter, format_global_intent, format_intent,
         intent_mentions_creep,
     },
+    schema::TickRow,
     store::{load_tick_rows, read_terrain},
 };
 
@@ -94,6 +95,8 @@ impl Missing {
 #[derive(Debug, Default)]
 pub struct ReplayReport {
     pub ticks: usize,
+    /// As [`DiffReport::warm_start`].
+    pub warm_start: Option<u32>,
     pub mismatches: Vec<TickHashes>,
     pub details: Vec<TickReplayDetail>,
     pub deaths: Deaths,
@@ -135,6 +138,8 @@ pub struct DiffOptions {
 #[derive(Debug)]
 pub struct DiffReport {
     pub ticks_replayed: usize,
+    /// The first tick, if the recorded bot had a heap from ticks before it, which a replay has not.
+    pub warm_start: Option<u32>,
     pub ticks_compared: usize,
     pub base_live_out_matches: usize,
     pub base_live_mem_matches: usize,
@@ -383,6 +388,10 @@ impl WasmRunner {
     }
 }
 
+fn warm_start(rows: &[TickRow]) -> Option<u32> {
+    rows.first().map(|r| &r.meta).filter(|m| !m.is_cold_start).map(|m| m.tick)
+}
+
 pub fn replay_parquet(
     wasm_path: &Path,
     input_path: &Path,
@@ -392,7 +401,7 @@ pub fn replay_parquet(
     let engine = Engine::default();
     let mut runner = WasmRunner::load(&engine, wasm_path, opts.terrain_dir.as_deref())?;
     let mut decoder = FrameDecoder::default();
-    let mut report = ReplayReport::default();
+    let mut report = ReplayReport { warm_start: warm_start(&rows), ..ReplayReport::default() };
 
     for row in &rows {
         let pkt = decode_record_packet(&row.packet)?;
@@ -461,6 +470,7 @@ pub fn diff_parquet(
 
     let mut report = DiffReport {
         ticks_replayed: 0,
+        warm_start: warm_start(&rows),
         ticks_compared: 0,
         base_live_out_matches: 0,
         base_live_mem_matches: 0,

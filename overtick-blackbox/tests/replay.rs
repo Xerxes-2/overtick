@@ -1,7 +1,11 @@
 #![cfg(feature = "replay")]
 #![allow(clippy::unwrap_used)]
 
-use std::{path::Path, process::Command, sync::Arc};
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+    sync::Arc,
+};
 
 use overtick_blackbox::{
     inspect::TickFilter,
@@ -95,6 +99,7 @@ fn replay_restarts_and_dies_with_the_bot_and_names_rooms_without_terrain() {
 
     let from_keyframe = replay(&rows[9..]);
     assert_eq!((from_keyframe.ticks, from_keyframe.missing.terrain), (3, [home].into()));
+    assert_eq!((whole.warm_start, from_keyframe.warm_start), (None, Some(110)));
 
     let mut without_flags = rows.clone();
     edit_packet(&mut without_flags[7], |p| p.channels.retain(|(ch, _)| *ch != ChannelId::Flags));
@@ -122,6 +127,14 @@ fn replay_restarts_and_dies_with_the_bot_and_names_rooms_without_terrain() {
         cli.args(args).arg("--input").arg(&input).output().unwrap().status.code()
     };
     let bot = wasm.to_str().unwrap();
+    let mut inspect = Command::new(env!("CARGO_BIN_EXE_overtick-blackbox"))
+        .args(["inspect", "--input"])
+        .arg(&input)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(inspect.stdout.take());
+    assert_eq!(inspect.wait().unwrap().code(), Some(0), "as `| head` closes it");
     assert_eq!(exit_code(&["replay", "--wasm", bot, "--from", "110"]), Some(1));
     assert_eq!(exit_code(&["diff", "--base", bot, "--head", bot, "--fail-on-diff"]), Some(1));
     assert_eq!(exit_code(&["diff", "--base", bot, "--head", bot]), Some(0));

@@ -2,6 +2,7 @@
 
 use std::{
     cell::Cell,
+    io::{self, Write as _},
     net::SocketAddr,
     path::{Path, PathBuf},
     rc::Rc,
@@ -18,6 +19,16 @@ use overtick_blackbox::{
     store::{Store, StoreConfig},
 };
 use overtick_types::RoomName;
+
+/// As `println!`, which panics when `head` has read enough.
+macro_rules! say {
+    ($($text:tt)*) => {
+        match writeln!(io::stdout(), $($text)*) {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(e.into()),
+            _ => {}
+        }
+    };
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "overtick-blackbox", about = "24/7 compio + Parquet Screeps wire blackbox")]
@@ -243,7 +254,7 @@ async fn run() -> Result<(), BlackboxError> {
                 limit: Some(limit),
             })?;
             for r in rows {
-                println!(
+                say!(
                     "t{} {} cpu={:.2} bucket={} faults={} refusals={} out={:016x}",
                     r.tick,
                     if r.is_keyframe { "KF" } else { "  " },
@@ -270,9 +281,9 @@ async fn run() -> Result<(), BlackboxError> {
             )?;
             for insp in &rows {
                 if json {
-                    println!("{}", serde_json::to_string(insp)?);
+                    say!("{}", serde_json::to_string(insp)?);
                 } else {
-                    print!("{}", render_inspection(insp));
+                    say!("{}", render_inspection(insp).trim_end_matches('\n'));
                 }
             }
             Ok(())
@@ -328,16 +339,16 @@ async fn run() -> Result<(), BlackboxError> {
 fn run_export(input: &Path, opts: &ExportOptions, out: &Path) -> Result<(), BlackboxError> {
     let export = export_parquet(input, opts)?;
     std::fs::write(out, serde_json::to_vec(&export.world)?)?;
-    println!("t{}: {} rooms with objects into {}", opts.tick, export.rooms, out.display());
+    say!("t{}: {} rooms with objects into {}", opts.tick, export.rooms, out.display());
     if !export.terrain_only.is_empty() {
-        println!("terrain only, out of sight: {}", join_names(&export.terrain_only));
+        say!("terrain only, out of sight: {}", join_names(&export.terrain_only));
     }
-    print_missing_terrain(&export.without_terrain);
+    print_missing_terrain(&export.without_terrain)?;
     for (key, n) in &export.left_out {
-        println!("not recorded: {key} of {n} objects");
+        say!("not recorded: {key} of {n} objects");
     }
     for (room, n) in &export.unknown_obstacles {
-        println!("left out: {n} obstacles of an unknown type in {room}");
+        say!("left out: {n} obstacles of an unknown type in {room}");
     }
     Ok(())
 }
@@ -346,21 +357,26 @@ fn join_names(rooms: &[RoomName]) -> String {
     rooms.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
 }
 
-fn print_missing_terrain(rooms: &[RoomName]) {
+fn print_missing_terrain(rooms: &[RoomName]) -> io::Result<()> {
     if !rooms.is_empty() {
-        println!("terrain not known, try --terrain-dir: {}", join_names(rooms));
+        say!(
+            "terrain not known: {}; --terrain-dir takes what the collector keeps in DATA_DIR/terrain/SHARD",
+            join_names(rooms)
+        );
     }
+    Ok(())
 }
 
 #[cfg(feature = "replay")]
-fn print_missing(missing: &overtick_blackbox::replay::Missing) {
-    print_missing_terrain(&missing.terrain.iter().copied().collect::<Vec<_>>());
+fn print_missing(missing: &overtick_blackbox::replay::Missing) -> io::Result<()> {
+    print_missing_terrain(&missing.terrain.iter().copied().collect::<Vec<_>>())?;
     if !missing.channels.is_empty() {
-        println!(
+        say!(
             "read empty, as the recorded bot did not read them on that tick: {:?}",
             missing.channels
         );
     }
+    Ok(())
 }
 
 #[cfg(feature = "replay")]
@@ -370,13 +386,25 @@ fn panicked(bots: &[(&str, bool)]) -> String {
 }
 
 #[cfg(feature = "replay")]
-fn print_deaths(deaths: &overtick_blackbox::replay::Deaths) {
-    if !deaths.ticks.is_empty() {
-        println!(
-            "died where the recorded bot did not, at {:?}: {} ticks up to its next start left out",
-            deaths.ticks, deaths.skipped
+fn print_warm_start(tick: Option<u32>) -> io::Result<()> {
+    if let Some(tick) = tick {
+        say!(
+            "t{tick} starts with an empty heap, where the recorded bot had one: it may act otherwise. An earlier --from can reach the start of the bot"
         );
     }
+    Ok(())
+}
+
+#[cfg(feature = "replay")]
+fn print_deaths(deaths: &overtick_blackbox::replay::Deaths) -> io::Result<()> {
+    if !deaths.ticks.is_empty() {
+        say!(
+            "died where the recorded bot did not, at {:?}: {} ticks up to its next start left out",
+            deaths.ticks,
+            deaths.skipped
+        );
+    }
+    Ok(())
 }
 
 #[cfg(feature = "replay")]
@@ -387,10 +415,11 @@ fn run_replay(
     allow_mismatch: bool,
 ) -> Result<(), BlackboxError> {
     let report = overtick_blackbox::replay::replay_parquet(wasm, input, &opts)?;
-    println!("replayed {} ticks: {} mismatches", report.ticks, report.mismatches.len());
-    print_missing(&report.missing);
+    say!("replayed {} ticks: {} mismatches", report.ticks, report.mismatches.len());
+    print_warm_start(report.warm_start)?;
+    print_missing(&report.missing)?;
     for m in report.mismatches.iter().take(10) {
-        println!(
+        say!(
             "  DIFFER t{}: out {:016x} != {:016x}, mem {:016x} != {:016x}{}",
             m.tick,
             m.expected_out,
@@ -400,9 +429,9 @@ fn run_replay(
             panicked(&[("live", m.expected_panic), ("here", m.actual_panic)])
         );
     }
-    print_deaths(&report.deaths);
+    print_deaths(&report.deaths)?;
     for d in &report.details {
-        print_replay_detail(d, opts.capture_intents, opts.capture_logs);
+        print_replay_detail(d, opts.capture_intents, opts.capture_logs)?;
     }
     if !allow_mismatch && (!report.mismatches.is_empty() || report.deaths.skipped > 0) {
         std::process::exit(1);
@@ -415,10 +444,10 @@ fn print_replay_detail(
     d: &overtick_blackbox::replay::TickReplayDetail,
     show_intents: bool,
     show_logs: bool,
-) {
+) -> io::Result<()> {
     let h = d.hashes;
     let mark = if h.matches() { "OK" } else { "DIFF" };
-    println!(
+    say!(
         "=== t{} [{mark}] out={:016x} (live {:016x}) mem={:016x} (live {:016x}){} ===",
         h.tick,
         h.actual_out,
@@ -429,17 +458,18 @@ fn print_replay_detail(
     );
     if show_intents {
         for line in &d.intents {
-            println!("  {line}");
+            say!("  {line}");
         }
         for line in &d.global_intents {
-            println!("  [global] {line}");
+            say!("  [global] {line}");
         }
     }
     if show_logs {
         for line in &d.logs {
-            println!("  [log] {line}");
+            say!("  [log] {line}");
         }
     }
+    Ok(())
 }
 
 #[cfg(feature = "replay")]
@@ -452,7 +482,7 @@ fn run_diff(
     fail_on_diff: bool,
 ) -> Result<(), BlackboxError> {
     let report = overtick_blackbox::replay::diff_parquet(base, head, input, &opts)?;
-    println!(
+    say!(
         "replayed {} ticks (compared {}): {} ticks differed (first: {:?}); base matched live out={}/{} mem={}/{}, head matched live out={}/{} mem={}/{}",
         report.ticks_replayed,
         report.ticks_compared,
@@ -467,10 +497,11 @@ fn run_diff(
         report.head_live_mem_matches,
         report.ticks_compared,
     );
-    print_missing(&report.missing);
-    print_deaths(&report.deaths);
+    print_warm_start(report.warm_start)?;
+    print_missing(&report.missing)?;
+    print_deaths(&report.deaths)?;
     for d in report.diffs.iter().take(max_diffs) {
-        println!(
+        say!(
             "=== t{} out base={:016x} head={:016x} (live {:016x}) | mem base={:016x} head={:016x} (live {:016x}){} ===",
             d.tick,
             d.base_out,
@@ -482,16 +513,16 @@ fn run_diff(
             panicked(&[("base", d.base_panic), ("head", d.head_panic), ("live", d.live_panic)])
         );
         for line in &d.base_only {
-            println!("  - {line}");
+            say!("  - {line}");
         }
         for line in &d.head_only {
-            println!("  + {line}");
+            say!("  + {line}");
         }
         for line in &d.base_global_only {
-            println!("  - [global] {line}");
+            say!("  - [global] {line}");
         }
         for line in &d.head_global_only {
-            println!("  + [global] {line}");
+            say!("  + [global] {line}");
         }
     }
     if fail_on_diff && (report.first_diff_tick.is_some() || report.deaths.skipped > 0) {

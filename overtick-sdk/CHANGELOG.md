@@ -15,5 +15,7 @@ version rises when you have to act.
 - New: `SimRunner::last_logs` has what a bot logged in the last tick.
 - `bridge.js`: a wall that will vanish has its `decay_time`, and a bot that started without a room learns its
   own name.
+- `overtick-blackbox`: output can go to `head`; `query` names the shards there are if it has none of that name;
+  `replay` and `diff` say when they start with an empty heap, where the recorded bot had one.
 
 Up to 0.2.33 the changes are in [the changelog of the server](/CHANGELOG.md).
