@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
 use futures_channel::mpsc;
@@ -102,6 +103,27 @@ struct MemorySub {
 }
 
 #[derive(Debug)]
+struct Map2Sub {
+    client_id: u64,
+    channel: String,
+    tx: ClientTx,
+    since: Instant,
+    sent: Option<(Arc<str>, Instant)>,
+}
+
+impl Map2Sub {
+    /// The game colours what a player owns when a frame comes, and learns the colour only after it
+    /// has subscribed, or when its settings change.
+    fn needs(&self, frame: &str, now: Instant) -> bool {
+        let is_new = now.saturating_duration_since(self.since) < Duration::from_secs(2);
+        is_new
+            || self.sent.as_ref().is_none_or(|(sent, at)| {
+                **sent != *frame || now.saturating_duration_since(*at) >= Duration::from_secs(5)
+            })
+    }
+}
+
+#[derive(Debug)]
 struct TerminalGridSub {
     client_id: u64,
     tx: ClientTx,
@@ -115,7 +137,7 @@ pub struct SubscriptionHub {
     /// As whom each has signed in.
     clients: BTreeMap<u64, Option<UserId>>,
     room_subs: BTreeMap<RoomName, Vec<RoomSub>>,
-    map2_subs: BTreeMap<RoomName, Vec<(u64, String, ClientTx)>>,
+    map2_subs: BTreeMap<RoomName, Vec<Map2Sub>>,
     terminal_grid_subs: Vec<TerminalGridSub>,
     map_visual_subs: BTreeMap<UserId, Vec<(u64, String, ClientTx)>>,
     console_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
@@ -318,18 +340,22 @@ impl SubscriptionHub {
         });
     }
 
+    /// The next [`Self::publish_map2`] sends the client its first frame.
     pub fn subscribe_map2(
         &mut self,
         client_id: u64,
         room: RoomName,
         channel: String,
         tx: ClientTx,
+        now: Instant,
     ) {
-        add_channel_sub(&mut self.map2_subs, client_id, room, channel, tx);
+        let list = self.map2_subs.entry(room).or_default();
+        list.retain(|s| s.client_id != client_id || s.channel != channel);
+        list.push(Map2Sub { client_id, channel, tx, since: now, sent: None });
     }
 
     pub fn unsubscribe_map2(&mut self, client_id: u64, room: RoomName) {
-        retain_subs(&mut self.map2_subs, room, |(id, ..)| *id != client_id);
+        retain_subs(&mut self.map2_subs, room, |s| s.client_id != client_id);
     }
 
     /// The next [`Self::publish_terminal_grid`] sends the client its first grid.
@@ -382,7 +408,10 @@ impl SubscriptionHub {
             }
             !list.is_empty()
         });
-        retain_non_empty_tuple(&mut self.map2_subs, client_id);
+        self.map2_subs.retain(|_, list| {
+            list.retain(|s| s.client_id != client_id);
+            !list.is_empty()
+        });
         self.unsubscribe_terminal_grid(client_id);
         retain_non_empty_tuple(&mut self.map_visual_subs, client_id);
         retain_non_empty_pair(&mut self.console_subs, client_id);
@@ -419,10 +448,14 @@ impl SubscriptionHub {
         self.map_visual_subs.keys().copied().collect()
     }
 
-    pub fn publish_map2(&mut self, room: RoomName, frame: &RoomMap2) {
-        let frame = simd_json::serde::to_string(frame).unwrap_or_default();
-        retain_subs(&mut self.map2_subs, room, |(_, channel, tx)| {
-            tx.send(format!("[{},{frame}]", Value::from(channel.as_str()).encode()))
+    pub fn publish_map2(&mut self, room: RoomName, frame: &RoomMap2, now: Instant) {
+        let frame: Arc<str> = simd_json::serde::to_string(frame).unwrap_or_default().into();
+        retain_subs(&mut self.map2_subs, room, |s| {
+            if !s.needs(&frame, now) {
+                return !s.tx.is_closed();
+            }
+            s.sent = Some((Arc::clone(&frame), now));
+            s.tx.send(format!("[{},{frame}]", Value::from(s.channel.as_str()).encode()))
         });
     }
 
@@ -760,9 +793,9 @@ fn add_channel_sub<K: Ord>(
     }
 }
 
-fn retain_subs<K: Ord, S>(map: &mut BTreeMap<K, Vec<S>>, key: K, keep: impl FnMut(&S) -> bool) {
+fn retain_subs<K: Ord, S>(map: &mut BTreeMap<K, Vec<S>>, key: K, keep: impl FnMut(&mut S) -> bool) {
     if let Some(list) = map.get_mut(&key) {
-        list.retain(keep);
+        list.retain_mut(keep);
         if list.is_empty() {
             map.remove(&key);
         }
@@ -780,6 +813,24 @@ fn broadcast_user_sub<K: Ord>(map: &mut BTreeMap<K, Vec<(u64, ClientTx)>>, user:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_room_of_the_map_is_repeated_at_first_and_then_seldom() {
+        let mut hub = SubscriptionHub::default();
+        let (tx, mut rx) = client_channel();
+        let room: RoomName = "W1N1".parse().unwrap();
+        let start = Instant::now();
+        hub.subscribe_map2(1, room, "map".to_owned(), tx, start);
+        let mut sent_at = |ms: u64, x: u8| {
+            let frame = RoomMap2::from([("c".to_owned(), vec![(x, 1)])]);
+            hub.publish_map2(room, &frame, start + Duration::from_millis(ms));
+            rx.try_recv()
+        };
+        assert_eq!(sent_at(0, 1).as_deref(), Some(r#"["map",{"c":[[1,1]]}]"#));
+        let sent = [(200, 1), (1900, 1), (2100, 1), (2200, 2), (2400, 2), (7100, 2), (7300, 2)]
+            .map(|(ms, x)| sent_at(ms, x).is_some());
+        assert_eq!(sent, [true, true, false, true, false, false, true]);
+    }
 
     #[test]
     fn who_signs_out_is_sent_everything_anew() {

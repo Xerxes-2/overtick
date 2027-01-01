@@ -11,6 +11,9 @@ What a bot or a server owner has to change, newest first.
   `The process of the bot ended: signal: …`.
 - `fastest possible` in `overtick admin status` was too low for a slow server with viewers: it counted the
   frames of the game for every tick, not five times a second.
+- The world map of the game and of the web page takes less traffic: a room that did not change is sent
+  every five seconds, not with every frame. At one tick a second, 20 viewers of a grown world get 64%
+  fewer messages and 25% fewer bytes.
 
 ## 0.2.33 — 2027-01-01
 

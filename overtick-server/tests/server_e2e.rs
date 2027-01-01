@@ -624,12 +624,11 @@ async fn sector_place_spawn_map_stats_memory_and_global_intents() {
     let rname: RoomName = room_str.parse().unwrap();
     let cid = state.alloc_client_id();
     let (m_tx, mut m_rx) = client_channel();
-    let map2_init = state.subscribe_map2(cid, rname, m_tx).unwrap();
-    assert!(map2_init.contains_key("c"));
+    state.subscribe_map2(cid, rname, format!("roomMap2:{rname}"), m_tx);
+    assert!(m_rx.try_recv().unwrap().contains("\"c\":["));
 
     state.step_once();
     assert!(state.recent_logs(uid).iter().any(|l| l.starts_with("eval-ok:")));
-    assert!(m_rx.try_recv().is_some());
 
     let (st, _) = http_call(
         app.clone(),

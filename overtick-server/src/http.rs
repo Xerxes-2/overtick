@@ -1538,10 +1538,8 @@ fn handle_subscribe(
     }
     if let Some(room_str) = channel.strip_prefix("roomMap2:")
         && let Some(room) = parse_channel_room(room_str)
-        && let Some(map2) =
-            state.subscribe_map2_channel(client_id, room, channel.to_owned(), tx.clone())
     {
-        tx.send(json!([channel, map2]).encode());
+        state.subscribe_map2(client_id, room, channel.to_owned(), tx.clone());
         return;
     }
     if channel == TERMINAL_GRID_CHANNEL {

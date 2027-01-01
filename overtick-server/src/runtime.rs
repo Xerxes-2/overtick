@@ -62,8 +62,8 @@ use crate::{
     auth,
     badge::escape,
     diff::{
-        RoomMap2, collect_room_users_with_badges, serialize_room_flags_for_user,
-        serialize_room_map2, serialize_room_objects_for_viewer, serialize_terminal_grid,
+        collect_room_users_with_badges, serialize_room_flags_for_user, serialize_room_map2,
+        serialize_room_objects_for_viewer, serialize_terminal_grid,
     },
     history::{HISTORY_CHUNK_SIZE, RoomHistory},
     history_archive::HistoryConfig,
@@ -1949,23 +1949,16 @@ impl ServerState {
         Ok(())
     }
 
-    pub fn subscribe_map2(&self, client_id: u64, room: RoomName, tx: ClientTx) -> Option<RoomMap2> {
-        self.subscribe_map2_channel(client_id, room, format!("roomMap2:{room}"), tx)
-    }
-
-    pub fn subscribe_map2_channel(
-        &self,
-        client_id: u64,
-        room: RoomName,
-        channel: String,
-        tx: ClientTx,
-    ) -> Option<RoomMap2> {
+    /// Sends the first frame at once.
+    pub fn subscribe_map2(&self, client_id: u64, room: RoomName, channel: String, tx: ClientTx) {
         if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
-            hub.subscribe_map2(client_id, room, channel, tx);
+            let now = Instant::now();
+            hub.subscribe_map2(client_id, room, channel, tx, now);
+            // Under the lock, or a later frame could go out before this one.
+            if let Some(state) = self.world().rooms.get(&room) {
+                hub.publish_map2(room, &serialize_room_map2(state), now);
+            }
         }
-        let world = self.inner.world.now().ok()?;
-        let state = world.rooms.get(&room)?;
-        Some(serialize_room_map2(state))
     }
 
     pub fn unsubscribe_map2(&self, client_id: u64, room: RoomName) {
@@ -2858,7 +2851,7 @@ impl ServerState {
             if let Some(room) = world.rooms.get(&room_name)
                 && let Ok(mut hub) = hub.lock()
             {
-                hub.publish_map2(room_name, &serialize_room_map2(room));
+                hub.publish_map2(room_name, &serialize_room_map2(room), Instant::now());
             }
         }
     }

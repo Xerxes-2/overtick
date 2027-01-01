@@ -398,7 +398,7 @@ const loadThings = async () => {
 }
 /** Followed until a frame comes without them, else who left stays on the map. Buildings count too. */
 const showsGuests = name => Object.keys(world.units[name] ?? {}).some(id => !(id in THINGS || id === '3'))
-/** Only of rooms in view where something moves: the server sends each whole, many times a second. */
+/** Only of rooms in view where something moves: the server sends each whole, with every step there. */
 const syncUnits = () => {
   const rooms = Object.keys(world.rooms).filter(name => {
     const { user, guests } = world.rooms[name]
