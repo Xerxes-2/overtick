@@ -73,6 +73,8 @@ enum AdminCommand {
         #[arg(long, value_parser = parse_start, value_name = "TIME")]
         start_at: Option<WorldStart>,
     },
+    /// Show TEXT in the game of every player who is connected now
+    Say { text: String },
     /// Save the world and copy it to a new FILE
     Backup { file: PathBuf },
 }
@@ -244,6 +246,11 @@ fn execute(command: AdminCommand, state: &ServerState, dir: &Path) -> Reply {
             state.set_registration_open(matches!(wanted, Registration::Open));
             registration(state).to_owned()
         }
+        AdminCommand::Say { text } => match state.say(&text) {
+            0 => return Err("no player has the game open".to_owned()),
+            1 => "shown in 1 game".to_owned(),
+            games => format!("shown in {games} games"),
+        },
         AdminCommand::NewWorld { start_at, .. } => announce_new_world(state, start_at.as_ref())?,
         AdminCommand::Backup { .. } => back_up(state, dir)?,
     })

@@ -21,6 +21,8 @@ use crate::{
 
 /// A client that leaves more than this unread is dropped.
 const MAX_UNREAD_BYTES: usize = 16 * 1024 * 1024;
+/// The game opens a dialog with what comes here.
+pub(crate) const SERVER_MESSAGE_CHANNEL: &str = "server-message";
 pub(crate) const TERMINAL_GRID_CHANNEL: &str = "terminalGrid";
 const MAX_MEMORY_SUBS_PER_CLIENT: usize = 100;
 /// The ids of game clients start here, so that an id tells which hub has the client.
@@ -139,6 +141,7 @@ pub struct SubscriptionHub {
     room_subs: BTreeMap<RoomName, Vec<RoomSub>>,
     map2_subs: BTreeMap<RoomName, Vec<Map2Sub>>,
     terminal_grid_subs: Vec<TerminalGridSub>,
+    server_message_subs: Vec<(u64, ClientTx)>,
     map_visual_subs: BTreeMap<UserId, Vec<(u64, String, ClientTx)>>,
     console_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
     cpu_subs: BTreeMap<UserId, Vec<(u64, ClientTx)>>,
@@ -358,6 +361,22 @@ impl SubscriptionHub {
         retain_subs(&mut self.map2_subs, room, |s| s.client_id != client_id);
     }
 
+    pub fn subscribe_server_message(&mut self, client_id: u64, tx: ClientTx) {
+        self.unsubscribe_server_message(client_id);
+        self.server_message_subs.push((client_id, tx));
+    }
+
+    pub fn unsubscribe_server_message(&mut self, client_id: u64) {
+        self.server_message_subs.retain(|(id, _)| *id != client_id);
+    }
+
+    /// Returns how many clients it went to.
+    pub fn publish_server_message(&mut self, text: &str) -> usize {
+        let frame = json!([SERVER_MESSAGE_CHANNEL, text]).encode();
+        self.server_message_subs.retain(|(_, tx)| tx.send(frame.clone()));
+        self.server_message_subs.len()
+    }
+
     /// The next [`Self::publish_terminal_grid`] sends the client its first grid.
     pub fn subscribe_terminal_grid(&mut self, client_id: u64, tx: ClientTx) {
         self.unsubscribe_terminal_grid(client_id);
@@ -413,6 +432,7 @@ impl SubscriptionHub {
             !list.is_empty()
         });
         self.unsubscribe_terminal_grid(client_id);
+        self.unsubscribe_server_message(client_id);
         retain_non_empty_tuple(&mut self.map_visual_subs, client_id);
         retain_non_empty_pair(&mut self.console_subs, client_id);
         retain_non_empty_pair(&mut self.cpu_subs, client_id);

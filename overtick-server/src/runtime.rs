@@ -1972,6 +1972,18 @@ impl ServerState {
         }
     }
 
+    pub fn subscribe_server_message(&self, client_id: u64, tx: ClientTx) {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
+            hub.subscribe_server_message(client_id, tx);
+        }
+    }
+
+    pub fn unsubscribe_server_message(&self, client_id: u64) {
+        if let Ok(mut hub) = self.inner.hubs.of(client_id).lock() {
+            hub.unsubscribe_server_message(client_id);
+        }
+    }
+
     pub fn subscribe_terminal_grid(&self, client_id: u64, tx: ClientTx) {
         let hub = self.inner.hubs.of(client_id);
         if let Ok(mut hub) = hub.lock() {

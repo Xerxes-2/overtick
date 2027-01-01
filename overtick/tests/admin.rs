@@ -175,8 +175,13 @@ fn tokens_come_and_go_while_the_server_runs() {
     );
     send_ws(&mut socket, &format!("auth {first}"));
     read_until(&mut socket, "auth ok");
+    assert!(server.refused(&["say", "hi"]).contains("no player has the game open"));
+    send_ws(&mut socket, "subscribe server-message");
     send_ws(&mut socket, "subscribe room:W1N1");
     read_until(&mut socket, "[\"room:W1N1\"");
+
+    assert_eq!(server.ok(&["say", "Back at \"8\""]), "shown in 1 game");
+    read_until(&mut socket, r#"["server-message","Back at \"8\""]"#);
 
     server.refused(&["revoke", "friend", "no-such-token"]);
     server.ok(&["revoke", "friend", &first[..8]]);

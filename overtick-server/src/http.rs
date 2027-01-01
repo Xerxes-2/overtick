@@ -31,7 +31,7 @@ use crate::{
     http_extra::mount_extra_routes,
     http_game::{blocking, code_change, respond, respond_blocking},
     http_tokens::mount_token_routes,
-    hub::{ClientTx, TERMINAL_GRID_CHANNEL, client_channel},
+    hub::{ClientTx, SERVER_MESSAGE_CHANNEL, TERMINAL_GRID_CHANNEL, client_channel},
     leaderboard::{mount_leaderboard_routes, rank, season_features, season_score},
     runtime::{CodeTurn, FRAME_INTERVAL, MemoryEdit, ServerError, ServerState},
 };
@@ -1544,6 +1544,10 @@ fn handle_unsubscribe(state: &ServerState, client_id: u64, authed_user: Option<U
         state.unsubscribe_map2(client_id, room);
         return;
     }
+    if ch == SERVER_MESSAGE_CHANNEL {
+        state.unsubscribe_server_message(client_id);
+        return;
+    }
     if ch == TERMINAL_GRID_CHANNEL {
         state.unsubscribe_terminal_grid(client_id);
         return;
@@ -1595,6 +1599,10 @@ fn handle_subscribe(
         && let Some(room) = parse_channel_room(room_str)
     {
         state.subscribe_map2(client_id, room, channel.to_owned(), tx.clone());
+        return;
+    }
+    if channel == SERVER_MESSAGE_CHANNEL {
+        state.subscribe_server_message(client_id, tx.clone());
         return;
     }
     if channel == TERMINAL_GRID_CHANNEL {

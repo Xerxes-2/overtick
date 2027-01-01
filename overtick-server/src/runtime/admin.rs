@@ -212,6 +212,11 @@ impl ServerState {
         })?)
     }
 
+    /// Shows `text` in every game that is connected now, and returns how many there are.
+    pub fn say(&self, text: &str) -> usize {
+        self.inner.hubs.each().map(|mut hub| hub.publish_server_message(text)).sum()
+    }
+
     #[must_use]
     pub fn is_registration_open(&self) -> bool {
         self.inner.registration_open.load(Ordering::Relaxed)
