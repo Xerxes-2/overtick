@@ -160,6 +160,17 @@ fn native_and_wasm_colony_bots_are_bit_exact_over_500_ticks() {
 }
 
 #[test]
+fn a_raw_wasm_reads_the_status_of_any_room() {
+    let module = WasmEngine::new().unwrap().compile(build_colony_bot_wasm()).unwrap();
+    let mut bot = module.instantiate(SandboxConfig::default()).unwrap();
+    let (world, home, _, user) = make_test_world();
+    assert_eq!(home.to_string(), "W0N0");
+    let snapshot = WorldSnapshot::for_user_with_memory(&world, user, b"status");
+    let logs = bot.run_snapshot(&snapshot).unwrap().output.logs;
+    assert_eq!(logs[..2], ["W0N0 Some(Normal)", "W99N99 Some(Closed)"]);
+}
+
+#[test]
 fn wasm_tick_bills_intents_and_captures_logs() {
     let wasm_bytes = build_colony_bot_wasm();
     let engine = WasmEngine::new().unwrap();

@@ -6,7 +6,7 @@ use overtick_pathfinder::{
 use overtick_rules::{GlobalPushes, ObjectRooms};
 use overtick_types::{
     BotOutput, CpuInfo, Creep, ErrorCode, ForeignSegment, GlobalIntent, Intent, MarketOrder, ObjId,
-    RoomName, ServerRules, Structure, StructureType, Terrain, TickSnapshot, UserId,
+    RoomName, RoomStatusInfo, ServerRules, Structure, StructureType, Terrain, TickSnapshot, UserId,
     constants::{
         MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH, append_visual, validate_active_segments,
         validate_foreign_segment, validate_raw_memory, validate_segment_id, validate_segment_ids,
@@ -229,8 +229,10 @@ impl<'a> WorldSnapshot<'a> {
     }
 
     #[must_use]
-    pub fn room_status(&self, room: RoomName) -> Option<overtick_types::RoomStatusInfo> {
-        self.world.room_status.get(&room).copied()
+    pub fn room_status(&self, room: RoomName) -> Option<RoomStatusInfo> {
+        let listed = self.world.room_status.get(&room).copied();
+        let is_in_world = self.world.rooms.contains_key(&room);
+        Some(RoomStatusInfo::shown(listed, is_in_world, self.world.time))
     }
 
     #[must_use]

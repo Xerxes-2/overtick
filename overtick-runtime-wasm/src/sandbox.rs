@@ -10,8 +10,8 @@ use overtick_engine::{
 };
 use overtick_rules::{IntentCpu, ObjectRooms};
 use overtick_types::{
-    BotOutput, CpuInfo, ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, RoomStatusKind,
-    TERRAIN_BYTES, Terrain, TickSnapshot, UserId,
+    BotOutput, CpuInfo, ErrorCode, GlobalIntent, Intent, IntentRefusal, RoomName, RoomStatusInfo,
+    RoomStatusKind, TERRAIN_BYTES, Terrain, TickSnapshot, UserId,
     constants::{
         CPU_BUCKET_SIZE, CPU_MAX_PER_TICK, MAP_VISUAL_MAX_LENGTH, ROOM_VISUAL_MAX_LENGTH,
         append_visual, cpu_bucket_after_run, cpu_bucket_after_skip, cpu_loop_timeout_ms,
@@ -896,11 +896,12 @@ fn ext_room_status(mut caller: Caller<'_, HostState>, ptr: i32, out_ptr: i32) ->
     let wx = i16::from_le_bytes([inp[0], inp[1]]);
     let wy = i16::from_le_bytes([inp[2], inp[3]]);
     let room = RoomName::from_coords(wx, wy);
-    let info =
-        caller.data().active.as_ref().and_then(|a| a.snapshot.room_status.get(&room).copied());
-    let Some(info) = info else {
+    let state = caller.data();
+    let Some(snapshot) = state.active.as_ref().map(|a| &a.snapshot) else {
         return -1;
     };
+    let listed = snapshot.room_status.get(&room).copied();
+    let info = RoomStatusInfo::shown(listed, state.terrains.contains_key(&room), snapshot.time);
     let status_byte = match info.status {
         RoomStatusKind::Normal => 0u8,
         RoomStatusKind::Closed => 1u8,

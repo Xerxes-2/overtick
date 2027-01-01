@@ -288,7 +288,7 @@ impl<B: ScreepsBot> Bot for NativeBotAdapter<B> {
 #[cfg(test)]
 mod tests {
     use overtick_engine::{UnlimitedMeter, World};
-    use overtick_types::{Color, OrderType, Pos, ResourceType};
+    use overtick_types::{Color, OrderType, Pos, ResourceType, RoomStatusKind};
 
     use super::*;
 
@@ -303,7 +303,12 @@ mod tests {
         let body = [overtick_types::BodyPartType::Move];
         room.creeps.push(overtick_types::Creep::new(ObjId::from_u64(5), "eye", user, at, &body));
         world.insert_room(room);
+        world.set_room_status("W9N9".parse().unwrap(), RoomStatusKind::Novice, Some(9));
         let snapshot = WorldSnapshot::for_user(&world, user);
+        let status = |name: &str| snapshot.room_status(name.parse().unwrap()).unwrap().status;
+        assert_eq!(status("W1N1"), RoomStatusKind::Normal);
+        assert_eq!(status("W9N9"), RoomStatusKind::Novice);
+        assert_eq!(status("W5N5"), RoomStatusKind::Closed, "not in this world");
         let mut meter = UnlimitedMeter::default();
         let mut sink = IntentSink::new(&snapshot, &mut meter);
         let mut backend = NativeWriteBackend::new(&mut sink);

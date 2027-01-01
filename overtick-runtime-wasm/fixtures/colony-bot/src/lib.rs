@@ -82,6 +82,11 @@ impl ScreepsBot for ColonyBot {
             let saved = std::str::from_utf8(saved).ok();
             self.ticks_run = saved.and_then(|text| text.parse().ok()).unwrap_or(0);
         }
+        if world.raw_memory() == b"status" {
+            for room in ["W0N0", "W99N99"].map(|name| name.parse().unwrap()) {
+                out.log(&format!("{room} {:?}", world.room_status(room).map(|r| r.status)));
+            }
+        }
         self.ticks_run += 1;
         if !self.watching {
             let _ = out.set_raw_memory(self.ticks_run.to_string().as_bytes());

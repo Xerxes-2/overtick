@@ -318,6 +318,13 @@ pub struct RoomStatusInfo {
 }
 
 impl RoomStatusInfo {
+    /// Official `Game.map.getRoomStatus`. `listed`: what the world notes of a room that is not normal.
+    #[must_use]
+    pub fn shown(listed: Option<Self>, is_in_world: bool, time: u32) -> Self {
+        let other = if is_in_world { RoomStatusKind::Normal } else { RoomStatusKind::Closed };
+        listed.unwrap_or(Self { status: other, end_time: None }).at(time)
+    }
+
     /// The status in effect at `time`: expired novice/respawn protection reads as `Normal`.
     #[must_use]
     pub fn at(self, time: u32) -> Self {
