@@ -155,6 +155,21 @@ fn garbage_of_a_tick_is_gone_in_the_next() {
     assert!(used.iter().all(|&later| later < used[0] + 1e6), "{used:?}");
 }
 
+/// V8 then frees a part of its table of functions, with a system call that only some builds make.
+#[test]
+fn a_bot_outlives_its_functions() {
+    let main = "global.ticks = 0; module.exports.loop = () => { ticks++;
+        eval(`[${`() => ${ticks},`.repeat(20000)}]`).forEach((f) => f());
+        for (let i = 0; i < 40; i++) new Array(1e5).fill(i + 0.5);
+        console.log(ticks); };";
+    let world = world();
+    let mut bot = bot(main, V8SandboxConfig::default(), Some(command()));
+    for tick in 1..=30 {
+        let result = bot.run_tick(&world, USER).unwrap();
+        assert_eq!(result.output.logs, [tick.to_string()], "{:?}", result.outcome);
+    }
+}
+
 #[test]
 fn game_and_memory_of_a_tick_are_gone_in_the_next() {
     let world = world();

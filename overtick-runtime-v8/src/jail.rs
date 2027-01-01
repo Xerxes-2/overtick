@@ -97,6 +97,8 @@ fn filter_system_calls(connection: RawFd) -> Result<(), Box<dyn Error>> {
     let private = only_if([(4, Eq, -1), (3, uncounted, 0)])?;
     // As root, these take memory away from the whole host.
     let harmless = only_if([(2, Ne, libc::MADV_HWPOISON), (2, Ne, libc::MADV_SOFT_OFFLINE)])?;
+    // Built with recent Linux headers, V8 names memory again as it frees it, and aborts if refused.
+    let name_memory = only_if([(0, Eq, libc::PR_SET_VMA), (1, Eq, libc::PR_SET_VMA_ANON_NAME)])?;
     let mut rules: BTreeMap<_, _> = ALLOWED.iter().map(|&call| (call, Vec::new())).collect();
     rules.extend([
         (libc::SYS_tgkill, vec![only_if([(0, Eq, own)])?]),
@@ -104,6 +106,7 @@ fn filter_system_calls(connection: RawFd) -> Result<(), Box<dyn Error>> {
         (libc::SYS_write, streams),
         (libc::SYS_mmap, vec![private]),
         (libc::SYS_madvise, vec![harmless]),
+        (libc::SYS_prctl, vec![name_memory]),
     ]);
     let filter = SeccompFilter::new(
         rules,

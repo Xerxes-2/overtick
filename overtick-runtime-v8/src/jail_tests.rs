@@ -57,6 +57,13 @@ fn locked() {
     // SAFETY: refused, and there is no memory at zero.
     assert_eq!(unsafe { libc::madvise(ptr::null_mut(), 4096, libc::MADV_HWPOISON) }, -1);
     assert_eq!(io::Error::last_os_error().kind(), refused);
+    // SAFETY: neither changes what is in memory, and nothing is mapped at zero.
+    let prctl = |option| unsafe { libc::prctl(option, 0, 0, 4096, c"v8".as_ptr()) };
+    assert_eq!(prctl(libc::PR_SET_VMA), -1);
+    // From the kernel, not from the filter: there is no memory to name.
+    assert_ne!(io::Error::last_os_error().kind(), refused);
+    assert_eq!(prctl(libc::PR_SET_DUMPABLE), -1);
+    assert_eq!(io::Error::last_os_error().kind(), refused);
     let sum: u64 = vec![1; 1 << 20].iter().sum();
     assert_eq!(sum, 1 << 20);
     println!("still computes");

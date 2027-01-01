@@ -2,6 +2,14 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- On arm64 Linux, JavaScript bots with much code could lose their process, and so their `global`, when V8
+  freed memory: the lock refused a call that V8 makes there. The bot then got the error
+  `The process of the bot ended: signal: …`.
+
 ## 0.2.33 — 2027-01-01
 
 **Servers**
