@@ -86,7 +86,7 @@ v8 = "158"
 wasm-bindgen = "0.2"
 wasmparser = "0.264"
 # Pinned to the `wasm-bindgen` of `overtick-screeps/fixtures/pathfinder-bot`.
-wasm-bindgen-cli-support = "=0.2.131"
+wasm-bindgen-cli-support = "=0.2.132"
 wasmtime = { version = "52", default-features = false, features = ["cranelift", "parallel-compilation", "runtime", "std"] }
 wide = { version = "1", default-features = false }
 
