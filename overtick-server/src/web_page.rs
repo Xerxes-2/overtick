@@ -6,6 +6,7 @@ use axum::{Router, extract::State, response::Html, routing::get};
 use overtick_engine::World;
 use overtick_types::{
     AttackType, EventKind, RoomEvent, RoomState, Structure, StructureData, UserId,
+    constants::CONTROLLER_LEVELS,
 };
 use simd_json::{OwnedValue as Value, json, owned::Object as Map, prelude::*};
 
@@ -28,7 +29,9 @@ async fn page(State(state): State<ServerState>) -> Html<String> {
     } else {
         ""
     };
-    Html(include_str!("web_page.html").replace("<!-- season -->", season))
+    let levels = CONTROLLER_LEVELS.map(|needed| needed.to_string()).join(",");
+    let page = include_str!("web_page.html").replace("<!-- season -->", season);
+    Html(page.replace("/* CONTROLLER_LEVELS */", &levels))
 }
 
 /// The game's `map-stats` needs an account, and the names of the rooms.
@@ -118,4 +121,13 @@ fn fighters(room: &RoomState) -> BTreeSet<UserId> {
         .filter(|[by, target]| by != target && !by.is_npc() && !target.is_npc())
         .flatten()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_page_has_the_places_that_are_filled_in() {
+        let page = include_str!("web_page.html");
+        assert!(page.contains("<!-- season -->") && page.contains("[/* CONTROLLER_LEVELS */]"));
+    }
 }

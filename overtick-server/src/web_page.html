@@ -421,7 +421,7 @@ const syncUnits = () => {
 
 // ---- One room
 
-const room = { name: null, objects: {}, before: {}, turns: {}, flows: [], deaths: [], users: {}, time: 0, at: 0, pace: 1000, moves: false, replay: null, missedAt: -Infinity }
+const room = { name: null, objects: {}, before: {}, turns: {}, flows: [], reactions: [], marks: [], users: {}, time: 0, at: 0, pace: 1000, moves: false, replay: null, missedAt: -Infinity }
 const roomCanvas = $('#room canvas')
 const SPEEDS = [1, 3, 10]
 let speed = 0
@@ -486,6 +486,43 @@ const flows = () => {
   }
   return found
 }
+const LAST = 900
+const fresh = now => room.marks.filter(({ at }) => now - at < LAST)
+/** What came, went or grew with this tick. Each is shown for `LAST` ms, however short the tick. */
+const news = now => {
+  const { before, objects } = room, found = []
+  const note = (kind, id, o) => found.push({ kind, id, o, at: now })
+  for (const [id, o] of Object.entries(objects)) {
+    const was = before[id]
+    if (isCreep(o) && was?.spawning && !o.spawning) note('born', id, o)
+    if (o.type === 'controller' && o.level > was?.level) note('risen', id, o)
+    if (o.type === 'source' && o.energy > was?.energy && o.energy === o.energyCapacity) note('filled', id, o)
+    const died = before[o.creepId ?? o.powerCreepId]
+    if (died && !was) note('died', id, died)
+  }
+  for (const [id, o] of Object.entries(before)) {
+    if (objects[id] || isCreep(o)) continue
+    const built = o.type === 'constructionSite' && Object.values(objects).find(is => is.type === o.structureType && isAt(is, o))
+    if (built) note('built', id, built)
+    // A road is worn away too often.
+    else if (o.hitsMax && o.type !== 'road') note('broken', id, o)
+  }
+  return found
+}
+/** In the colours of what the labs hold, or held before the tick. */
+const reactions = () => {
+  const labs = Object.entries(room.objects).filter(([, o]) => o.type === 'lab')
+  const shade = at => {
+    const [id, lab] = labs.find(([, o]) => isAt(o, at)) ?? []
+    return { x: at.x, y: at.y, fill: resourceColor(mineralIn(lab) ?? mineralIn(room.before[id]) ?? '') }
+  }
+  return labs.flatMap(([, lab]) => {
+    const { runReaction, reverseReaction } = lab.actionLog ?? {}, log = runReaction ?? reverseReaction
+    if (!log) return []
+    const others = [{ x: log.x1, y: log.y1 }, { x: log.x2, y: log.y2 }].map(shade)
+    return { lab: shade(lab), others, isBack: !runReaction }
+  })
+}
 /** `isWhole`: what is not in `changes` is gone. */
 const advance = (changes, time, isWhole = false) => {
   const now = performance.now()
@@ -497,9 +534,10 @@ const advance = (changes, time, isWhole = false) => {
   const creeps = Object.entries(room.objects).filter(([, o]) => isCreep(o))
   room.flows = flows()
   room.turns = Object.fromEntries(creeps.map(([id, o]) => [id, turn(id, o)]))
-  room.deaths = Object.values(room.objects).map(o => room.before[o.creepId ?? o.powerCreepId]).filter(o => o && !room.objects[o._id])
+  room.reactions = reactions()
+  room.marks = [...fresh(now), ...news(now)]
   room.time = time
-  room.moves = room.flows.length || room.deaths.length || Object.entries(room.objects).some(([id, o]) => {
+  room.moves = room.flows.length || Object.entries(room.objects).some(([id, o]) => {
     const { from, to } = room.turns[id] ?? {}, was = room.before[id]
     return from !== to || isStep(was, o) || o.hits < was?.hits || Object.values(o.actionLog ?? {}).some(Boolean)
   })
@@ -521,7 +559,7 @@ const showTime = () => {
 
 const channel = () => 'room:shard0/' + room.name
 const clear = () => {
-  Object.assign(room, { objects: {}, before: {}, turns: {}, flows: [], deaths: [], at: 0 })
+  Object.assign(room, { objects: {}, before: {}, turns: {}, flows: [], reactions: [], marks: [], at: 0 })
   redraw()
 }
 const goLive = () => {
@@ -718,7 +756,8 @@ const drawGlow = (g, fill, x, y, r) => {
     const canvas = glows[fill] = Object.assign(document.createElement('canvas'), { width: 64, height: 64 }), g = canvas.getContext('2d')
     const light = g.createRadialGradient(32, 32, 0, 32, 32, 32)
     light.addColorStop(0, fill)
-    light.addColorStop(1, 'transparent')
+    // Not `transparent`, which is black and shows as a dark rim.
+    light.addColorStop(1, fill.slice(0, 7) + '00')
     g.fillStyle = light
     g.fillRect(0, 0, 64, 64)
   }
@@ -757,14 +796,21 @@ const drawStock = (g, o, wide, high) => {
     g.fillRect(-wide / 2, y -= tall * n / total, wide, tall * n / total)
   }
 }
+const mineralIn = lab => Object.keys(lab?.store ?? {}).find(what => what !== 'energy' && lab.store[what])
+/** What each level takes, from the server. */
+const LEVELS = [/* CONTROLLER_LEVELS */]
 /** Each around 0, 0. */
 const SHAPES = {
-  source(g) {
+  source(g, o) {
+    const r = .62 * Math.sqrt(o.energy / o.energyCapacity || 0)
+    box(g, 0, 0, .7, .7, .18)
+    g.strokeStyle = ENERGY + '66'
+    body(g, DARKER)
     g.fillStyle = ENERGY
-    box(g, 0, 0, .62, .62, .16)
+    box(g, 0, 0, r, r, r / 4)
     g.fill()
     g.fillStyle = '#fff8d8'
-    box(g, 0, 0, .3, .3, .1)
+    box(g, 0, 0, r / 2, r / 2, r / 6)
     g.fill()
   },
   mineral(g, o) {
@@ -788,12 +834,17 @@ const SHAPES = {
     g.strokeStyle = DARKER
     body(g)
     g.lineWidth = .16
-    for (let i = 0; i < 8; i++) {
+    const wide = Math.PI / 4 - .16
+    const segment = (i, much, stroke) => {
+      const start = (i / 4 - .5) * Math.PI + .08
       g.beginPath()
-      g.arc(0, 0, .64, (i / 4 - .5) * Math.PI + .08, (i / 4 - .25) * Math.PI - .08)
-      g.strokeStyle = i < o.level ? color(o.user) : '#ffffff1c'
+      g.arc(0, 0, .64, start, start + wide * much)
+      g.strokeStyle = stroke
       g.stroke()
     }
+    for (let i = 0; i < 8; i++) segment(i, 1, i < o.level ? color(o.user) : '#ffffff1c')
+    const need = o.level && LEVELS[o.level]
+    if (need) segment(o.level, Math.min(1, o.progress / need), color(o.user, .6))
     g.fillStyle = '#fff'
     g.font = 'bold .7px system-ui'
     g.fillText(o.level || '', 0, .05)
@@ -835,7 +886,7 @@ const SHAPES = {
     body(g)
     box(g, 0, .42, .8, .2, .05)
     body(g)
-    const what = Object.keys(o.store ?? {}).find(what => what !== 'energy' && o.store[what])
+    const what = mineralIn(o)
     if (what) dot(g, 0, -.08, .34 * Math.sqrt(part(o, what)), resourceColor(what))
     g.fillStyle = ENERGY
     g.fillRect(-.34, .37, .68 * part(o, 'energy'), .1)
@@ -929,9 +980,16 @@ const SHAPES = {
     g.strokeStyle = '#7fb8ff'
     SHAPES.terminal(g, {})
   },
-  constructionSite(g) {
-    circle(g, 0, 0, .3)
-    g.globalAlpha = .7
+  constructionSite(g, o) {
+    g.globalAlpha = .3
+    SHAPES[o.structureType]?.(g, {})
+    g.strokeStyle = color(o.user)
+    g.lineWidth = .1
+    circle(g, 0, 0, .42)
+    g.stroke()
+    g.globalAlpha = 1
+    g.beginPath()
+    g.arc(0, 0, .42, -Math.PI / 2, (2 * o.progress / o.progressTotal - .5) * Math.PI)
     g.stroke()
   },
   tombstone(g) {
@@ -957,12 +1015,19 @@ const drawThing = (g, o) => {
   g.restore()
 }
 /** What moves between two ticks as well. */
-const drawPulse = (g, { type, x, y }) => {
+const drawPulse = (g, { type, x, y, spawning }, t) => {
   const beat = Math.sin(performance.now() / (type === 'nuke' ? 200 : 150))
   if (type === 'spawn') {
     g.globalAlpha = .6 + .4 * beat
-    dot(g, x, y, .42, ENERGY)
+    dot(g, x, y, .36, ENERGY)
     g.globalAlpha = 1
+    const { needTime, spawnTime } = spawning
+    g.beginPath()
+    g.arc(x, y, .53, -Math.PI / 2, (2 * within(1 - (spawnTime - room.time - t) / needTime) - .5) * Math.PI)
+    g.strokeStyle = ENERGY
+    g.lineWidth = .14
+    g.lineCap = 'butt'
+    g.stroke()
     return
   }
   circle(g, x, y, 1 + beat * .5)
@@ -1002,9 +1067,9 @@ const drawNight = (g, all) => {
   n.fillRect(0, 0, 150, 150)
   n.globalCompositeOperation = 'destination-out'
   n.setTransform(3, 0, 0, 3, 1.5, 1.5)
-  for (const { type, x, y } of all) if (LIGHTS[type]) drawGlow(n, '#000', x, y, LIGHTS[type])
+  for (const { type, x, y } of all) if (LIGHTS[type]) drawGlow(n, '#000000', x, y, LIGHTS[type])
   g.drawImage(night, -.5, -.5, 50, 50)
-  for (const o of all) if (o.type === 'source') drawGlow(g, ENERGY + '38', o.x, o.y, 2.6)
+  for (const o of all) if (o.type === 'source' && o.energy) drawGlow(g, ENERGY + '38', o.x, o.y, 1 + 1.6 * o.energy / o.energyCapacity)
 }
 /** Both halves of an arc around `middle`, from `start` to `end` of it. */
 const arcs = (g, middle, start, end) => {
@@ -1127,6 +1192,20 @@ const drawPlus = (g, { x, y }, t) => {
   drawLine(g, { x: x + .25, y: y - .4 - t * .5 }, { x: x + .65, y: y - .4 - t * .5 })
   drawLine(g, { x: x + .45, y: y - .6 - t * .5 }, { x: x + .45, y: y - .2 - t * .5 })
 }
+const drawReaction = (g, { lab, others, isBack }, t) => {
+  for (const other of others) {
+    g.fillStyle = other.fill
+    drawStream(g, isBack ? lab : other, isBack ? other : lab, t)
+  }
+  g.fillStyle = lab.fill
+  for (let i = 0; i < 5; i++) {
+    // Once the first of the streams arrive.
+    const up = within(t * 5 - 3 - i * .25)
+    if (!up || up === 1) continue
+    circle(g, lab.x + .2 * Math.sin(i * 2.4 + up * 4), lab.y - .1 - .9 * up, .11 * (1 - up) + .03)
+    g.fill()
+  }
+}
 const drawActions = (g, o, from, t) => {
   g.lineCap = 'round'
   for (const [action, target] of Object.entries(o.actionLog ?? {})) {
@@ -1160,16 +1239,81 @@ const drawActions = (g, o, from, t) => {
   g.fillStyle = '#14161a'
   g.fillText(say.message, from.x, from.y - 1.12)
 }
-const drawDeath = (g, { x, y, user }, t) => {
-  g.fillStyle = g.strokeStyle = color(user, 1 - t)
-  g.lineWidth = .1
-  circle(g, x, y, .5 + t * .7)
+const drawWave = (g, { x, y }, r, stroke) => {
+  circle(g, x, y, r)
+  g.strokeStyle = stroke
+  g.lineWidth = .14
   g.stroke()
+}
+/** `at` tells for each how far it is turned and how far out it is. */
+const drawSparks = (g, o, r, at) => {
   for (let i = 0; i < 8; i++) {
-    const angle = i * Math.PI / 4 + .4, far = .3 + 1.1 * Math.sqrt(t)
-    circle(g, x + Math.cos(angle) * far, y + Math.sin(angle) * far, .13 * (1 - t))
+    const [turn, far] = at(i), angle = i * Math.PI / 4 + turn
+    circle(g, o.x + Math.cos(angle) * far, o.y + Math.sin(angle) * far, r)
     g.fill()
   }
+}
+/** `t` goes from 0 to 1. A creep that is born is drawn by `drawRoom`, as it moves. */
+const MARKS = {
+  born(g, o, t) {
+    g.globalAlpha = 1 - t
+    drawGlow(g, ENERGY, o.x, o.y, .8 + 1.2 * t)
+  },
+  built(g, o, t) {
+    const land = within(t * 2.5), size = 1 + .7 * (1 - land) ** 2
+    if (land < 1) {
+      g.save()
+      g.translate(o.x, o.y)
+      g.scale(size, size)
+      drawThing(g, { ...o, x: 0, y: 0 })
+      g.restore()
+      return
+    }
+    const after = within((t - .4) / .6)
+    drawWave(g, o, .5 + .9 * after, color(o.user, 1 - after))
+    g.fillStyle = ENERGY
+    g.globalAlpha = 1 - after
+    drawSparks(g, o, .06, i => [grain(o.x, o.y, i), .5 + Math.sqrt(after) * (.5 + grain(o.x, o.y, i + 8))])
+  },
+  broken(g, o, t) {
+    g.fillStyle = '#8b93a1'
+    for (let i = 0; i < 3; i++) {
+      g.globalAlpha = .3 * (1 - t)
+      circle(g, o.x + .4 * (grain(o.x, o.y, i) - .5), o.y - t * (.3 + .3 * i), .25 + .55 * t)
+      g.fill()
+    }
+    g.globalAlpha = 1 - t * t
+    for (let i = 0; i < 9; i++) {
+      const angle = (i + grain(o.x, o.y, i)) * 2 * Math.PI / 9, far = .15 + Math.sqrt(t) * (.5 + .9 * grain(o.x, o.y, i + 9))
+      g.save()
+      g.translate(o.x + Math.cos(angle) * far, o.y + Math.sin(angle) * far + .5 * t * t)
+      g.rotate(angle + 5 * t)
+      g.fillStyle = i % 3 ? '#7b8392' : color(o.user)
+      g.fillRect(-.1, -.07, .2, .14)
+      g.restore()
+    }
+    g.globalAlpha = within(1 - t * 4)
+    drawGlow(g, '#ffffff', o.x, o.y, 1.1)
+  },
+  risen(g, o, t) {
+    for (const late of [0, .2]) {
+      const way = within((t - late) / .8)
+      if (way) drawWave(g, o, .85 + 5 * Math.sqrt(way), color(o.user, 1 - way))
+    }
+    g.globalAlpha = 1 - t
+    g.fillStyle = '#fff'
+    g.font = `bold ${.7 + 2 * Math.sqrt(t)}px system-ui`
+    g.fillText(o.level, o.x, o.y + .05)
+  },
+  filled(g, o, t) {
+    g.globalAlpha = 1 - t
+    drawGlow(g, ENERGY, o.x, o.y, 1 + 3 * Math.sqrt(t))
+  },
+  died(g, o, t) {
+    drawWave(g, o, .5 + t * .7, color(o.user, 1 - t))
+    g.fillStyle = color(o.user, 1 - t)
+    drawSparks(g, o, .13 * (1 - t), () => [.4, .3 + 1.1 * Math.sqrt(t)])
+  },
 }
 const neighbour = dx => {
   const [x, y] = position(room.name), name = roomAt(x + dx, y)
@@ -1202,10 +1346,11 @@ let drawnAt = 0
 const drawRoom = now => {
   if ($('#room').hidden) return
   const objects = Object.entries(room.objects), all = objects.map(([, o]) => o), pulses = all.filter(isPulsing)
-  const done = Math.min(1, (performance.now() - room.at) / room.pace)
+  const time = performance.now(), done = Math.min(1, (time - room.at) / room.pace)
   // Thirty a second are enough for a step a tick.
   if (!isStale && now - drawnAt < 30) return drawNext()
-  if (pulses.length || room.moves && done < 1) drawNext()
+  room.marks = fresh(time)
+  if (pulses.length || room.marks.length || room.moves && done < 1) drawNext()
   drawnAt = now
   const things = all.filter(o => !isCreep(o))
   const { g, width, height } = sized(roomCanvas), size = Math.min(width, height) / 50
@@ -1228,7 +1373,7 @@ const drawRoom = now => {
   g.translate(.5, .5)
   g.textAlign = 'center'
   g.textBaseline = 'middle'
-  pulses.forEach(o => drawPulse(g, o))
+  pulses.forEach(o => drawPulse(g, o, done))
   /** On its way from where it was, and for a moment close to what it hits or digs. */
   const place = (id, o) => {
     const was = room.before[id], { from, to } = room.turns[id], { attack, harvest } = o.actionLog ?? {}
@@ -1238,9 +1383,20 @@ const drawRoom = now => {
   }
   const creeps = objects.filter(([, o]) => isCreep(o) && !o.spawning).map(([id, o]) => [id, o, place(id, o)])
   const places = Object.fromEntries(creeps.map(([id, , at]) => [id, at]))
-  creeps.forEach(([id, o, at]) => drawCreep(g, o, at, o.hits < room.before[id]?.hits ? .6 * (1 - done) : 0))
+  const newborn = Object.fromEntries(room.marks.filter(({ kind }) => kind === 'born').map(({ id, at }) => [id, within((time - at) / LAST * 2)]))
+  for (const [id, o, at] of creeps) {
+    g.save()
+    if (id in newborn) {
+      const t = newborn[id], size = t * (1 + .9 * Math.sin(Math.PI * t))
+      g.translate(at.x, at.y)
+      g.scale(size, size)
+      g.translate(-at.x, -at.y)
+    }
+    drawCreep(g, o, at, o.hits < room.before[id]?.hits ? .6 * (1 - done) : 0)
+    g.restore()
+  }
   if (done < 1) {
-    room.deaths.forEach(o => drawDeath(g, o, done))
+    room.reactions.forEach(reaction => drawReaction(g, reaction, done))
     for (const { from, to } of room.flows) {
       g.fillStyle = resourceColor(from.what)
       drawStream(g, places[from.id] ?? from.o, places[to.id] ?? to.o, done)
@@ -1248,6 +1404,10 @@ const drawRoom = now => {
   }
   creeps.forEach(([, o, at]) => drawActions(g, o, at, done))
   things.forEach(o => drawActions(g, o, o, done))
+  for (const { kind, id, o, at } of room.marks) {
+    MARKS[kind](g, kind === 'born' ? places[id] ?? o : o, (time - at) / LAST)
+    g.globalAlpha = 1
+  }
 }
 
 const tileAt = event => {

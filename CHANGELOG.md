@@ -14,6 +14,9 @@ Up to 0.2.33 all had one version, and are here.
   `carry`, and what a creep holds in its middle.
 - That room also looks better: round rock and swamps, light around what stands there, ramparts and walls
   that join, and a shape of its own for each structure, which shows what it holds.
+- It shows more of what happens: a creep that is born, a structure that is built or destroyed, a reaction
+  in a lab, a controller that rises and a source that fills again, and how far a spawn, a construction
+  site, a controller and a source are.
 
 ## 1.0.0 — 2027-01-01
 
