@@ -6,7 +6,7 @@ version rises when you or your players have to act, the second with something ne
 Rust bots, simulators and `overtick-blackbox` have [a changelog of their own](/overtick-sdk/CHANGELOG.md).
 Up to 0.2.33 all had one version, and are here.
 
-## Unreleased
+## 1.0.0 — 2027-01-01
 
 The server has a version of its own from here on, so that it no longer gives those who write bots a new
 release that changes nothing for them. Nothing has to change on a server.
