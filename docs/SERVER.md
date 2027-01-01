@@ -166,6 +166,7 @@ sudo overtick admin --db /var/lib/overtick/world.redb status
 | `token NAME` | Prints a new token |
 | `revoke NAME` | Ends all of a player's tokens and their password |
 | `revoke NAME PREFIX` | Ends only the token that starts with `PREFIX` |
+| `say "TEXT"` | Opens a dialog in the game of every player who is connected |
 | `pause`, `resume` | Holds the world still, and lets it go on |
 | `tick-ms N` | Another speed |
 | `registration closed`, `registration open` | Whether anyone new can make an account |

@@ -23,13 +23,14 @@ Up to 0.2.33 all had one version, and are here.
   traffic. A proxy has nothing to add.
 - The server runs where Linux does not allow io_uring, as in Docker and Podman; it used to stop right after
   it started.
-- Clients that open connections and then do not read or send can no longer fill the memory of the server or
-  take every connection: one that does nothing ends after 150 seconds, one that does not read its answer
-  after 30. Over 1024 connections one that is idle ends, first those that never asked for anything. With 64
-  MiB waiting to be read, who has read nothing for the longest is cut off. Who has not signed in can send 64
-  KiB in one request instead of 8 MiB, and one that arrives at less than 8 KiB a second ends after two
-  minutes. The server also raises its limit of open files, where the system lets it. It no longer speaks
-  HTTP/2 without TLS, which nobody needs: a proxy talks HTTP/1.1 to it.
+- Clients that open connections and then do not read or send can no longer fill the memory of the server
+  or take every connection: one that does nothing ends after 150 seconds, one that does not read its
+  answer after 30. With 1024 connections, or half the limit of open files if that is less, each new one
+  ends another: first those that never asked for anything, signed-in players last. With 64 MiB waiting to
+  be read, who has read nothing for the longest is cut off. Who has not signed in can send 64 KiB in one
+  request instead of 8 MiB, and one that arrives at less than 8 KiB a second ends after two minutes. The
+  server also raises its limit of open files, where the system lets it. It no longer speaks HTTP/2 without
+  TLS: a proxy has to talk HTTP/1.1 to it, as they do unless you set it otherwise.
 - A new world has no rooms any more that are walled off from the rest. Before, about a quarter of the seeds
   of `--sector` had some. Those seeds now give another map; your world stays as it is.
 - With `--director` an invader stronghold comes to every sector without one within 100 ticks, as on the
@@ -49,12 +50,14 @@ Up to 0.2.33 all had one version, and are here.
 
 **JavaScript bots**
 
-- A tick fails, as on the official server, if an `async` function or a promise throws and nothing catches
-  it: the error is in the console, and the intents and Memory of the tick are lost. There was no error.
+- Look at the console of your bot after the upgrade. A tick fails, as on the official server, if an `async`
+  function or a promise throws and nothing catches it: the error is in the console, and the intents and
+  Memory of the tick are lost. There was no error, and the tick counted.
 - Errors have the right line, which was two too high, so source maps work. A syntax error names its module
   and line.
 - A class that extends a game class, such as `class Miner extends Creep`, keeps its own type and methods.
-- `screeps-profiler` no longer measures every `pos.x`, which made a tick many times slower.
+- `screeps-profiler` no longer measures every `pos.x`, which made a tick many times slower: as officially, a
+  bot cannot redefine `x`, `y` and `roomName` of `RoomPosition` or `memory` of a game class any more.
 - `find` takes its type as a string too, and filters work in a bot that replaces the global `_`.
 - Work after the loop, such as a `toJSON` in Memory, has a second instead of five, and takes from the CPU
   bucket when it runs out of time.
