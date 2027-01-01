@@ -3225,6 +3225,50 @@ fn raw_memory_set_reparses_lazily_and_oversized_memory_is_dropped_silently() {
     assert!(huge.output.logs.is_empty());
 }
 
+/// V8 drops the optimized code that reads a global whose property is defined anew.
+#[test]
+fn memory_stays_the_same_property_unless_the_bot_replaces_it() {
+    let (world, user) = runtime_parity_world(1);
+    let source = r#"
+    let first, ticks = 0;
+    module.exports.loop = function() {
+      const { get, set } = Object.getOwnPropertyDescriptor(global, 'Memory');
+      first = first || get;
+      const before = get === first && !set;
+      Memory.n = (Memory.n || 0) + 1;
+      const after = Object.getOwnPropertyDescriptor(global, 'Memory').get === first;
+      console.log(before, after, Memory === RawMemory._parsed, Memory.n);
+      if (++ticks === 2) {
+        delete global.Memory;
+        global.Memory = RawMemory._parsed = { n: 10 };
+      } else if (ticks === 3) {
+        const set = () => { throw new Error('ran after the loop'); };
+        Object.defineProperty(global, 'Memory', { set });
+      }
+    };"#;
+    let mut bot = V8BotInstance::from_main_js(source, V8SandboxConfig::default()).unwrap();
+    let mut memory = Vec::new();
+    for n in [1, 2, 11, 12, 13] {
+        let snapshot = overtick_engine::WorldSnapshot::for_user(&world, user);
+        let terrains = std::sync::Arc::new(snapshot.all_terrains());
+        let tick = bot
+            .run_owned_snapshot_with_console(snapshot.to_tick_snapshot(), terrains, memory, &[])
+            .unwrap();
+        assert_eq!(tick.outcome, V8TickOutcome::Ok);
+        assert_eq!(tick.output.logs, [format!("true true true {n}")]);
+        memory = tick.output.raw_memory.unwrap();
+    }
+
+    let pins = "module.exports.loop = () =>
+        Object.defineProperty(global, 'Memory', { configurable: false });";
+    let mut bot = V8BotInstance::from_main_js(pins, V8SandboxConfig::default()).unwrap();
+    assert_eq!(bot.run_tick(&world, user).unwrap().outcome, V8TickOutcome::Ok);
+    let V8TickOutcome::Exception(error) = bot.run_tick(&world, user).unwrap().outcome else {
+        panic!("as on official servers, the bot cannot pin it");
+    };
+    assert!(error.contains("Cannot redefine property: Memory"), "{error}");
+}
+
 #[test]
 fn console_formatting_and_commands_follow_engine_console() {
     let (world, user) = runtime_parity_world(1);

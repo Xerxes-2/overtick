@@ -3,7 +3,7 @@
 'use strict';
 
 const _JSON_parse = JSON.parse;
-const { set: _set, defineProperty: _defineProperty } = Reflect;
+const { set: _set, defineProperty: _defineProperty, getOwnPropertyDescriptor: _getOwnPropertyDescriptor } = Reflect;
 const lodash = globalThis._;
 // Rust gets the ones made here: a bot's own could be of any size, and counted only once.
 const { Float64Array, Uint8Array } = globalThis;
@@ -2881,6 +2881,32 @@ function hydrateMarket(snap) {
 
 let __loadedSegments = Object.create(null);
 
+// This tick's, once it is read: `RawMemory.set` only drops `_parsed`.
+let __memory = null;
+
+// Official game.js turns the getter into a value at the first read. That makes V8 throw away all
+// optimized code that reads `Memory`, on every tick.
+function __readMemory() {
+  if (__memory) return __memory.parsed;
+  let parsed;
+  try {
+    parsed = JSON.parse(host.get_raw_memory() || '{}');
+    if (parsed && typeof parsed === 'object') Object.setPrototypeOf(parsed, null);
+  } catch (_) {
+    parsed = null;
+  }
+  globalThis.RawMemory._parsed = parsed;
+  __memory = { parsed };
+  return parsed;
+}
+
+// A bot may have put its own in place.
+function __restoreMemory() {
+  const { get, set, enumerable, configurable } = _getOwnPropertyDescriptor(globalThis, 'Memory') || {};
+  if (get === __readMemory && !set && enumerable && configurable) return true;
+  return _defineProperty(globalThis, 'Memory', { configurable: true, enumerable: true, get: __readMemory, set: undefined });
+}
+
 function runTick(snapshotJson, consoleJson) {
   __defaultCostMatrixCache = Object.create(null);
   __terrains = new Map();
@@ -2889,24 +2915,8 @@ function runTick(snapshotJson, consoleJson) {
   const rawForeign = host.get_foreign_segment();
   globalThis.RawMemory.foreignSegment = rawForeign ? JSON.parse(rawForeign) : undefined;
   delete globalThis.RawMemory._parsed;
-  // Official game.js pins the first parse as a read-only value, so `Memory = x` never sticks;
-  // `RawMemory.set` only drops `_parsed`.
-  Object.defineProperty(globalThis, 'Memory', {
-    configurable: true,
-    enumerable: true,
-    get() {
-      let parsed;
-      try {
-        parsed = JSON.parse(host.get_raw_memory() || '{}');
-        if (parsed && typeof parsed === 'object') Object.setPrototypeOf(parsed, null);
-      } catch (_) {
-        parsed = null;
-      }
-      globalThis.RawMemory._parsed = parsed;
-      Object.defineProperty(globalThis, 'Memory', { configurable: true, enumerable: true, value: parsed });
-      return parsed;
-    },
-  });
+  __memory = null;
+  if (!__restoreMemory()) throw new TypeError('Cannot redefine property: Memory');
 
   const snap = _JSON_parse(snapshotJson);
   __usernames = snap.usernames || Object.create(null);
@@ -3157,7 +3167,8 @@ function finishTick() {
   // V8 collects the garbage between ticks, and would copy all that these still hold.
   _set(globalThis, 'Game', undefined);
   _set(globalThis.RawMemory, '_parsed', undefined);
-  _defineProperty(globalThis, 'Memory', { configurable: true, enumerable: true, value: undefined });
+  __memory = { parsed: undefined };
+  __restoreMemory();
 }
 
 return { registerModule, registerBinaryModule, runTick, finishTick };

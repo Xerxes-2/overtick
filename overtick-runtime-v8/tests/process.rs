@@ -158,18 +158,19 @@ fn garbage_of_a_tick_is_gone_in_the_next() {
 #[test]
 fn game_and_memory_of_a_tick_are_gone_in_the_next() {
     let world = world();
-    for holder in ["Game", "Memory"] {
+    let pin = "Object.defineProperty(global, 'Memory', { configurable: true, value: big })";
+    for hold in ["Game.big = big", "Memory.big = big", pin] {
         let main = format!(
             "module.exports.loop = () => {{
             console.log(Game.cpu.getHeapStatistics().used_heap_size);
-            {holder}.big = Array.from({{ length: 50000 }}, (_, i) => ({{ i }})); }};"
+            const big = Array.from({{ length: 50000 }}, (_, i) => ({{ i }})); {hold}; }};"
         );
         let mut bot = bot(&main, V8SandboxConfig::default(), Some(command()));
         let used = [(); 8].map(|()| {
             let logs = bot.run_tick(&world, USER).unwrap().output.logs;
             logs[0].parse::<f64>().unwrap()
         });
-        assert!(used.iter().all(|&later| later < used[0] + 1e6), "{holder}: {used:?}");
+        assert!(used.iter().all(|&later| later < used[0] + 1e6), "{hold}: {used:?}");
     }
 }
 

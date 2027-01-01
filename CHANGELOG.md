@@ -9,6 +9,8 @@ What a bot or a server owner has to change, newest first.
 - `overtick admin status | head` no longer ends with a panic.
 - With more bots than threads a tick is shorter, as the bots that take the longest run first: with 40
   grown bots they take about 30 ms together on 8 cores, not 32.
+- JavaScript bots take less CPU (7% with 27 grown ones), as V8 no longer compiles the code that reads
+  `Memory` anew on every tick. A bot that replaces `Memory` itself each tick gains little.
 
 ## 0.2.32 — 2027-01-01
 
