@@ -37,9 +37,9 @@ overtick-wire = { path = "overtick-wire", version = "=0.2.34" }
 overtick-pathfinder = { path = "overtick-pathfinder", version = "=0.2.34" }
 overtick-engine = { path = "overtick-engine", version = "=0.2.34" }
 overtick-sdk = { path = "overtick-sdk", version = "=0.2.34" }
-overtick-runtime-wasm = { path = "overtick-runtime-wasm", version = "=1.0.0" }
-overtick-runtime-v8 = { path = "overtick-runtime-v8", version = "=1.0.0" }
-overtick-server = { path = "overtick-server", version = "=1.0.0" }
+overtick-runtime-wasm = { path = "overtick-runtime-wasm", version = "=1.1.0" }
+overtick-runtime-v8 = { path = "overtick-runtime-v8", version = "=1.1.0" }
+overtick-server = { path = "overtick-server", version = "=1.1.0" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 arrow-array = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }

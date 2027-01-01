@@ -7,7 +7,7 @@ Rust bots and `overtick-blackbox` have [a changelog of their own](/overtick-sdk/
 [simulators](/overtick-engine/CHANGELOG.md).
 Up to 0.2.33 all had one version, and are here.
 
-## Unreleased
+## 1.1.0 — 2027-01-02
 
 **Servers**
 
