@@ -2201,7 +2201,7 @@ impl ServerState {
         self.publish_logs(batch.logs_by_user);
         self.inner.hubs.publish_cpu(batch.cpu_by_user);
         self.publish_state(&self.inner.hubs.tools);
-        self.catch_up_the_game();
+        clock.game_frames = self.catch_up_the_game();
         clock.end("sending");
 
         self.save_on_tick(new_time);
@@ -2753,11 +2753,13 @@ impl ServerState {
         self.publish_terminal_grid(hub);
     }
 
-    /// Between ticks too: the next one may take long.
-    pub(crate) fn catch_up_the_game(&self) {
-        if self.inner.hubs.game_is_due(Instant::now()) {
+    /// Between ticks too: the next one may take long. Returns the time it took.
+    pub(crate) fn catch_up_the_game(&self) -> Option<Duration> {
+        let start = Instant::now();
+        self.inner.hubs.game_is_due(start).then(|| {
             self.publish_to_game();
-        }
+            start.elapsed()
+        })
     }
 
     pub(crate) fn publish_to_game(&self) {

@@ -178,16 +178,17 @@ the flags of `serve` decide what it starts with.
 
 **Is it fast enough?** In `status`, the time from tick to tick stays near the
 wanted one while the work in a tick is shorter than that; `fastest possible` is
-the rate at which there would be no pause between ticks. The work is split:
-`bots` runs the code, `world` applies the rules, `replays`, `sending` and
-`saving` are for the history, the connections and the database, whose disk works
-beside the ticks. The bots are in the order of their CPU per tick that they ran.
-As in the game, most intents add 0.2 ms to that, and bots run side by side, so
-`bots` can be shorter. They are `skipped` with an empty bucket, or if they do not
-start. A player has a connection for each window of the game and each tool; who
-only watches the web page is not signed in. The memory of the server is without
-the processes of JavaScript bots, which the table has. `watch -n 2` before the
-command keeps it on the screen.
+the rate at which there would be no pause between ticks. That can be higher than
+the work in a tick suggests, as the game and the web page get at most five
+frames a second. The work is split: `bots` runs the code, `world` applies the
+rules, `replays`, `sending` and `saving` are for the history, the connections
+and the database, whose disk works beside the ticks. The bots are in the order
+of their CPU per tick that they ran. As in the game, most intents add 0.2 ms to
+that, and bots run side by side, so `bots` can be shorter. They are `skipped`
+with an empty bucket, or if they do not start. A player has a connection for
+each window of the game and each tool; who only watches the web page is not
+signed in. The memory of the server is without the processes of JavaScript bots,
+which the table has. `watch -n 2` before the command keeps it on the screen.
 
 **A new world.** `new-world` generates another map with the map flags the server
 runs with, or the size in `--sectors WxH`; `--seed N` picks one again. Accounts,

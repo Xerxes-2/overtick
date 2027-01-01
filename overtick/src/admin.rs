@@ -290,8 +290,9 @@ fn costs(p: &Performance) -> String {
     for (name, timing) in &p.phases {
         row(&format!("  {name}"), Some(*timing));
     }
-    let fastest =
-        p.work.map_or_else(|| "?".to_owned(), |w| format!("{:.1}", 1.0 / w.average.as_secs_f64()));
+    let fastest = p
+        .shortest_period
+        .map_or_else(|| "?".to_owned(), |period| format!("{:.1}", 1.0 / period.as_secs_f64()));
     let load = p.load.map_or_else(|| "?".to_owned(), |load| format!("{load:.2}"));
     let save = p.last_save.map_or_else(|| "none yet".to_owned(), |t| format!("{} ms", ms(t)));
     let _ = write!(

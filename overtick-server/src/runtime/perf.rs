@@ -10,19 +10,21 @@ use std::{
 
 use overtick_types::{UserId, UserState};
 
-use super::ServerState;
+use super::{FRAME_INTERVAL, ServerState};
 use crate::hub::SubscriptionHub;
 
 const KEPT_TICKS: usize = 100;
 
 pub(super) struct TickClock {
     lap: Instant,
+    /// What the frames for the game took, in a tick that sent any.
+    pub game_frames: Option<Duration>,
     work: Vec<(&'static str, Duration)>,
 }
 
 impl TickClock {
     pub(super) fn start() -> Self {
-        Self { lap: Instant::now(), work: Vec::new() }
+        Self { lap: Instant::now(), game_frames: None, work: Vec::new() }
     }
 
     /// Every tick has the same phases.
@@ -49,8 +51,15 @@ pub(super) type BotRuns = BTreeMap<UserId, BotRun>;
 struct TickCost {
     /// Since the tick before, unless the world was paused.
     period: Option<Duration>,
+    game_frames: Option<Duration>,
     work: Vec<(&'static str, Duration)>,
     bots: BotRuns,
+}
+
+impl TickCost {
+    fn total(&self) -> Duration {
+        self.work.iter().map(|(_, time)| time).sum()
+    }
 }
 
 /// The newest ticks, the oldest first.
@@ -64,7 +73,8 @@ impl PerfLog {
         if self.ticks.len() == KEPT_TICKS {
             self.ticks.pop_front();
         }
-        self.ticks.push_back(TickCost { period, work: clock.work, bots });
+        let TickClock { game_frames, work, .. } = clock;
+        self.ticks.push_back(TickCost { period, game_frames, work, bots });
     }
 
     pub(super) fn clear(&mut self) {
@@ -96,6 +106,20 @@ impl PerfLog {
             *count += 1;
         }
         sums.into_iter().map(|(user, (sum, count))| (user, sum / count)).collect()
+    }
+
+    /// How long a tick would take if the next one started at once. More ticks do not bring the game
+    /// more frames, so that fewer of them have any.
+    fn shortest_period(&self) -> Option<Duration> {
+        let own = |t: &TickCost| t.total().saturating_sub(t.game_frames.unwrap_or_default());
+        let own = Timing::of(self.ticks.iter().map(own))?.average;
+        let frames = Timing::of(self.ticks.iter().filter_map(|t| t.game_frames));
+        let frames = frames.map_or(Duration::ZERO, |t| t.average);
+        if own + frames >= FRAME_INTERVAL {
+            return Some(own + frames);
+        }
+        let rest = (FRAME_INTERVAL - frames).div_duration_f64(FRAME_INTERVAL);
+        Some(own.div_f64(rest))
     }
 
     fn processes(&self) -> BTreeMap<UserId, u32> {
@@ -201,6 +225,8 @@ pub struct Performance {
     /// From the start of a tick to the start of the next.
     pub period: Option<Timing>,
     pub work: Option<Timing>,
+    /// From tick to tick, if there were no pause between them.
+    pub shortest_period: Option<Duration>,
     pub phases: Vec<(&'static str, Timing)>,
     /// The most expensive first.
     pub bots: Vec<BotCost>,
@@ -248,7 +274,8 @@ impl ServerState {
         };
         let phases = phases.iter().enumerate().filter_map(phase).collect();
         let period = Timing::of(ticks.iter().filter_map(|t| t.period));
-        let work = Timing::of(ticks.iter().map(|t| t.work.iter().map(|(_, time)| time).sum()));
+        let work = Timing::of(ticks.iter().map(TickCost::total));
+        let shortest_period = log.shortest_period();
         bots.retain_mut(|bot| {
             // The rest of a player whose new bot is a `.wasm` holds nothing back.
             bot.rests = self.rest_left(bot.user).filter(|_| !log.ran_last(bot.user));
@@ -267,6 +294,7 @@ impl ServerState {
             ticks,
             period,
             work,
+            shortest_period,
             phases,
             bots,
             rooms,
@@ -333,5 +361,31 @@ mod tests {
         assert_eq!(bot.billed, CpuCost { average: 151.0 / 51.0, longest: 101.0 });
         assert_eq!(bot.compute, CpuCost { average: 75.5 / 51.0, longest: 50.5 });
         assert_eq!(Timing::of(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn frames_of_the_game_count_as_often_as_they_go_out() {
+        const MS: Duration = Duration::from_millis(1);
+        let shortest = |own: u32, frames: u32, every: usize| {
+            let mut log = PerfLog::default();
+            for i in 0_usize..20 {
+                let game_frames = i.is_multiple_of(every).then_some(MS * frames);
+                let work = vec![("bots", MS * own), ("sending", game_frames.unwrap_or_default())];
+                let clock = TickClock { game_frames, work, ..TickClock::start() };
+                log.record(None, clock, BotRuns::new());
+            }
+            log.shortest_period().unwrap().as_secs_f64() * 1000.0
+        };
+        // Of each 200 ms, 20 are for the frames: 180 are left for ticks of 30 ms.
+        for every in [1, 6] {
+            assert!((shortest(30, 20, every) - 200.0 / 6.0).abs() < 1e-3);
+        }
+        assert!((shortest(190, 30, 1) - 220.0).abs() < 1e-3, "every tick has frames");
+        assert!((shortest(30, 250, 1) - 280.0).abs() < 1e-3);
+        assert_eq!(PerfLog::default().shortest_period(), None);
+        let world = overtick_engine::World::new(1);
+        let state = ServerState::new(world, None, crate::ServerConfig::default()).unwrap();
+        state.step_once();
+        assert!(state.inner.perf.lock().unwrap().ticks[0].game_frames.is_some());
     }
 }

@@ -9,6 +9,8 @@ What a bot or a server owner has to change, newest first.
 - On arm64 Linux, JavaScript bots with much code could lose their process, and so their `global`, when V8
   freed memory: the lock refused a call that V8 makes there. The bot then got the error
   `The process of the bot ended: signal: …`.
+- `fastest possible` in `overtick admin status` was too low for a slow server with viewers: it counted the
+  frames of the game for every tick, not five times a second.
 
 ## 0.2.33 — 2027-01-01
 
