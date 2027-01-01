@@ -2,7 +2,8 @@
 
 use std::{
     fmt::Write as _,
-    fs, io,
+    fs,
+    io::{self, Write as _},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -394,17 +395,19 @@ pub(crate) fn run(args: &AdminArgs) -> Result<(), CliError> {
         simd_json::serde::from_slice::<Reply>(&mut bytes)
             .map_err(|e| CliError::Connection(io::Error::other(e)))
     })?;
-    let text = reply.map_err(CliError::Refused)?;
+    let mut text = reply.map_err(CliError::Refused)?;
     if let AdminCommand::Backup { file } = &args.command {
         let copy = dir.join(text);
         let fetched = fetch_backup(&copy, file);
         let _ = fs::remove_file(&copy);
         fetched.map_err(|source| CliError::WriteFile { path: file.clone(), source })?;
-        println!("saved {}", file.display());
-    } else {
-        println!("{text}");
+        text = format!("saved {}", file.display());
     }
-    Ok(())
+    match writeln!(io::stdout(), "{text}") {
+        // `| head` has read enough.
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(CliError::Print(e)),
+        _ => Ok(()),
+    }
 }
 
 /// Never replaces a file. Only its owner can read the new one, since it holds every token.

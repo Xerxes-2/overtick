@@ -2,6 +2,12 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- `overtick admin status | head` no longer ends with a panic.
+
 ## 0.2.32 — 2027-01-01
 
 **Servers**

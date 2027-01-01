@@ -81,13 +81,14 @@ fn serve_with(test: &str, prepare: impl FnOnce(&ServerState), flags: &[&str]) ->
 }
 
 impl Server {
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_overtick"));
+        command.args(["admin", "--db"]).arg(self.dir.join("world.redb")).args(args);
+        command
+    }
+
     fn admin(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_overtick"))
-            .args(["admin", "--db"])
-            .arg(self.dir.join("world.redb"))
-            .args(args)
-            .output()
-            .expect("overtick runs")
+        self.command(args).output().expect("overtick runs")
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -234,6 +235,15 @@ fn the_world_is_managed_while_the_server_runs() {
     assert!(register("stranger").contains("registration is closed"));
     server.ok(&["registration", "open"]);
     assert!(register("guest").contains("\"token\""));
+}
+
+#[test]
+fn a_reader_that_stops_early_is_no_error() {
+    let server = serve("admin-pipe");
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let out = server.command(&["status"]).stdout(writer).output().expect("overtick runs");
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
 }
 
 #[test]

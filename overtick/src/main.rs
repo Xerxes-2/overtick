@@ -49,6 +49,8 @@ enum CliError {
     },
     #[error("failed to start compio runtime: {0}")]
     RuntimeInit(#[source] std::io::Error),
+    #[error("failed to print the answer: {0}")]
+    Print(#[source] std::io::Error),
     #[error(transparent)]
     Wasm(#[from] WasmError),
     #[error(transparent)]
