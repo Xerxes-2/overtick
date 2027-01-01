@@ -2,12 +2,12 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
-  # For a tag pushed before this workflow existed.
+    tags: ["v*", "overtick-sdk-v*"]
+  # To try again, should the run of a tag fail.
   workflow_dispatch:
     inputs:
       tag:
-        description: An existing tag, such as v0.2.0
+        description: An existing tag, such as v1.0.0
         required: true
 
 permissions:
@@ -26,4 +26,5 @@ jobs:
         run: |
           ./scripts/release-notes.sh "$TAG" > "$RUNNER_TEMP/notes.md"
           # GitHub attaches the source archives itself.
-          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" \
+            --latest="$([[ "$TAG" == v* ]] && echo true || echo false)"

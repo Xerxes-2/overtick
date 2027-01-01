@@ -1,8 +1,18 @@
 # Changelog
 
-What a bot or a server owner has to change, newest first.
+What the owner of a server or of a JavaScript bot has to change, newest first. The first number of a
+version rises when you or your players have to act, the second with something new, the third with fixes.
+
+Rust bots, simulators and `overtick-blackbox` have [a changelog of their own](/overtick-sdk/CHANGELOG.md).
+Up to 0.2.33 all had one version, and are here.
 
 ## Unreleased
+
+The server has a version of its own from here on, so that it no longer gives those who write bots a new
+release that changes nothing for them. Nothing has to change on a server.
+
+- If you use the crate `overtick-server`, its version is `1` now. That of `overtick-sdk` and
+  `overtick-engine` stays at `0.2`.
 
 **Servers**
 

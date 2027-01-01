@@ -33,7 +33,9 @@ sentence, one place for a fact to two, and short reports to long ones.
   delete it.
 - Only `ARCHITECTURE.md`, `AGENTS.md`, `README.md`, and `CHANGELOG.md` live at
   root unless asked.
-- What a bot or server owner has to change goes in `CHANGELOG.md` with the change.
+- What the owner of a server or of a JavaScript bot has to change goes in `CHANGELOG.md`
+  with the change; for Rust bots, simulators and `overtick-blackbox` it is
+  `overtick-sdk/CHANGELOG.md`.
 
 ## Verification & Gates
 
@@ -79,4 +81,6 @@ to ship.
    command that then runs the gate on it, merged with `main`. That one prints the
    command to squash it, which needs your own `Reviewed` line. CI is one more look,
    not a condition.
-5. Release (tag, crates.io) only when asked.
+5. Release (tag, crates.io) only when asked, and only the line that changed
+   (`ARCHITECTURE.md` §1). `./scripts/release-notes.sh TAG` must pass on the local tag
+   before it is pushed.

@@ -42,7 +42,6 @@
           craneLib = (crane.mkLib pkgs).overrideToolchain (
             p: p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml
           );
-          inherit ((lib.importTOML ./Cargo.toml).workspace.package) version;
           sourceWithout =
             isExcluded:
             lib.cleanSourceWith {
@@ -61,7 +60,7 @@
               ".scratch"
             ];
           ownCrates = lib.filter (p: !(p ? source)) (lib.importTOML ./Cargo.lock).package;
-          lockEntry = v: p: "name = \"${p.name}\"\nversion = \"${v}\"\n";
+          lockEntry = p: v: "name = \"${p.name}\"\nversion = \"${v}\"\n";
           common = args // {
             strictDeps = true;
             # `scripts/check.sh` runs the tests; here they would compile everything a second time,
@@ -69,7 +68,7 @@
             doCheck = false;
             cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ./Cargo.lock; };
           };
-          # A release changes every version of ours, so the layer of dependencies sees none:
+          # A release changes versions of ours, so the layer of dependencies sees none:
           # Cargo takes a missing one as 0.0.0.
           isOwnVersion =
             path:
@@ -88,7 +87,7 @@
               dummySrc = craneLib.mkDummySrc {
                 src = sourceWithout (rel: isUnused rel || rel == "Cargo.lock" || lib.hasSuffix "/fixtures" rel);
                 cargoLock = pkgs.writeText "Cargo.lock" (
-                  builtins.replaceStrings (map (lockEntry version) ownCrates) (map (lockEntry "0.0.0") ownCrates) (
+                  builtins.replaceStrings (map (p: lockEntry p p.version) ownCrates) (map (p: lockEntry p "0.0.0") ownCrates) (
                     builtins.readFile ./Cargo.lock
                   )
                 );
@@ -100,7 +99,6 @@
         craneLib.buildPackage (
           common
           // {
-            inherit version;
             src = sourceWithout isUnused;
             cargoArtifacts = dependencies;
           }
@@ -109,6 +107,7 @@
         pkgs: features:
         mkCrate pkgs {
           pname = if features == [ ] then "overtick-blackbox" else "overtick-blackbox-replay";
+          inherit ((pkgs.lib.importTOML ./Cargo.toml).workspace.package) version;
           cargoExtraArgs =
             "--locked -p overtick-blackbox"
             + pkgs.lib.optionalString (features != [ ]) " --features ${pkgs.lib.concatStringsSep "," features}";
@@ -168,6 +167,7 @@
         pkgs:
         mkCrate pkgs {
           pname = "overtick";
+          inherit ((pkgs.lib.importTOML ./overtick/Cargo.toml).package) version;
           cargoExtraArgs = "--locked -p overtick --features pointer-compression";
           env = v8Env pkgs;
           meta = with pkgs.lib; {

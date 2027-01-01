@@ -56,12 +56,21 @@ What outside code may lean on, by reader:
   `rules` and `host` are the whole promise; `types` lists each game type by
   name, so an addition to `overtick-types` is not published by accident.
 - **Simulators and rigs** add `overtick-engine` and the SDK's `native` feature.
-  These may change, with the replacement named in `CHANGELOG.md`.
+  These may change, with the replacement named in the changelog.
 - Every other crate, and the SDK's hidden `wire` and `wasm_abi`, is internal.
 
-All crates share one version, and a release is a `v*` tag. Before 1.0 a break
-raises the minor version, in `Cargo.toml` and its `=` requirements, in the first
-commit that breaks; `scripts/api-check.sh` compares with the last tag.
+Two lines of versions, so that each reader sees only releases that matter:
+
+- **Library**: `overtick-types`, `-rules`, `-wire`, `-pathfinder`, `-engine` and
+  `-sdk`, tagged `overtick-sdk-v*`. Before 1.0 a break raises the minor version;
+  `scripts/api-check.sh` compares with the last tag.
+- **Server**: `overtick`, `overtick-server` and the two runtimes, tagged `v*`. The
+  major version says that an owner or the players have to act, the minor one that
+  something is new. The Rust API of these crates follows no such rule.
+
+What breaks raises the version, and its `=` requirements, in the commit that
+breaks. A server takes bots of any SDK with its `WIRE_MAGIC`: a change that an
+older bot or server cannot read needs a new one, and a major version of the server.
 
 ## 2. Core Data Model
 

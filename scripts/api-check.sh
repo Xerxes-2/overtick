@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-baseline="$(git describe --tags --abbrev=0 --match 'v*')"
+baseline="$(git describe --tags --abbrev=0 --match 'overtick-sdk-v*')"
 echo "baseline $baseline"
 # `overtick-types` and `overtick-pathfinder` by name: a break there does not show in the SDK's
 # re-exports.

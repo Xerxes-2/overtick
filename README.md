@@ -116,9 +116,8 @@ const { createBridge } = require("bridge");
 module.exports.loop = createBridge(require("my_bot"));
 ```
 
-The bot and `bridge.js` must be of the same overtick release: they share a binary
-format that is versioned together. The one that fits comes with `overtick-sdk`,
-next to its `Cargo.toml`:
+The bot and `bridge.js` must be of the same version of `overtick-sdk`: they share a
+binary format. The one that fits comes with the crate, next to its `Cargo.toml`:
 
 ```bash
 cp "$(cargo metadata --format-version 1 | jq -r '.packages[]
@@ -200,7 +199,8 @@ cargo run --release -p overtick-blackbox --features replay -- diff \
 
 ---
 
-[CHANGELOG.md](/CHANGELOG.md) says what to change when you upgrade.
+What to change when you upgrade: [for servers and JavaScript bots](/CHANGELOG.md),
+[for Rust bots and simulators](/overtick-sdk/CHANGELOG.md).
 
 Contributing: [ARCHITECTURE.md](/ARCHITECTURE.md) has the design, and
 [AGENTS.md](/AGENTS.md#shipping-a-change) how a change is reviewed, checked and
