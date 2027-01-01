@@ -6,6 +6,13 @@ version rises when you or your players have to act, the second with something ne
 Rust bots, simulators and `overtick-blackbox` have [a changelog of their own](/overtick-sdk/CHANGELOG.md).
 Up to 0.2.33 all had one version, and are here.
 
+## Unreleased
+
+**Servers**
+
+- The room of the web page draws creeps as the game does: the same order and size of the parts, no ring for
+  `carry`, and what a creep holds in its middle.
+
 ## 1.0.0 — 2027-01-01
 
 The server has a version of its own from here on, so that it no longer gives those who write bots a new

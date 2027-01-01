@@ -571,9 +571,7 @@ const STRUCTURES = {
   portal: '#5b7cff', powerBank: '#ff3355', invaderCore: '#e0533d', keeperLair: '#444', terminalNode: '#7fb8ff',
 }
 // The colours of the game.
-const PARTS = {
-  attack: '#f93842', ranged_attack: '#5d80b2', heal: '#65fd62', claim: '#b99cfb', work: '#ffe56d', tough: '#ffffff', carry: '#777777', move: '#a9b7c6',
-}
+const PARTS = { move: '#aab7c5', work: '#fde574', attack: '#f72e41', ranged_attack: '#7fa7e5', heal: '#56cf5e', claim: '#b99cfb' }
 const ACTIONS = {
   attack: ['shot', '#ff4d3d'], rangedAttack: ['shot', '#5f8dff'], heal: ['shot', '#56e06f'], rangedHeal: ['shot', '#56e06f'],
   build: ['beam', '#ffe066'], repair: ['beam', '#ffe066'], upgradeController: ['stream', '#ffe066'], transferEnergy: ['stream', '#ffe066'],
@@ -679,33 +677,40 @@ const drawThing = (g, o) => {
 }
 /** Both halves of an arc around `middle`, from `start` to `end` of it. */
 const arcs = (g, middle, start, end) => {
-  for (const side of [1, -1]) {
+  // In one stroke where they meet, or a gap shows.
+  for (const [from, to] of start ? [[start, end], [-end, -start]] : [[-end, end]]) {
     g.beginPath()
-    g.arc(0, 0, .43, middle + side * start, middle + side * end, side < 0)
+    g.arc(0, 0, .41, middle + from, middle + to)
     g.stroke()
   }
 }
-/** Around a creep that looks to the right: `move` behind it, the rest from the front on, lost hits dim. */
+/** As the game does, around a creep that looks to the right: `move` behind it, the rest from the front on, the fewest hits first. */
 const drawBody = (g, body) => {
-  const kinds = {}
-  for (const { type, hits } of body) {
-    const kind = kinds[type] ??= { count: 0, hits: 0 }
-    kind.count++
-    kind.hits += hits / 100
-  }
-  // Fifty parts fill the ring. The root leaves those of a small creep large enough to see.
-  const part = Math.PI * Math.sqrt(body.length / 50) / body.length
+  const all = {}
+  for (const { type, hits } of body) if (hits) all[type] = (all[type] ?? 0) + hits
   let front = 0
-  for (const [type, fill] of Object.entries(PARTS)) {
-    const { count, hits } = kinds[type] ?? {}
-    if (!count) continue
-    const isMove = type === 'move', middle = isMove ? Math.PI : 0, start = isMove ? 0 : front
-    g.strokeStyle = fill
-    g.globalAlpha = .25
-    arcs(g, middle, start + hits * part, start + count * part)
-    g.globalAlpha = 1
-    if (hits) arcs(g, middle, start, start + hits * part)
-    if (!isMove) front += count * part
+  for (const [type, hits] of Object.entries(all).sort(([, a], [, b]) => a - b)) {
+    if (!PARTS[type]) continue
+    // Fifty whole parts fill the ring.
+    const isMove = type === 'move', start = isMove ? 0 : front, end = start + hits / 5000 * Math.PI
+    g.strokeStyle = PARTS[type]
+    arcs(g, isMove ? Math.PI : 0, start, end)
+    if (!isMove) front = end
+  }
+  if (all.tough) {
+    circle(g, 0, 0, .55)
+    g.strokeStyle = '#ffffff33'
+    g.lineWidth = .1
+    g.stroke()
+  }
+}
+/** As the game does: energy in the middle, power around it, then the rest. */
+const drawLoad = (g, o, x, y) => {
+  const { energy, power } = o.store ?? {}
+  for (const [fill, store] of [['#ffffff', o.store], ['#f41f33', power && { energy, power }], ['#ffe56d', { energy }]]) {
+    circle(g, x, y, .2 * fullness({ ...o, store }))
+    g.fillStyle = fill
+    g.fill()
   }
 }
 const drawCreep = (g, o, { x, y, angle }, lost) => {
@@ -713,10 +718,10 @@ const drawCreep = (g, o, { x, y, angle }, lost) => {
   g.translate(x, y)
   g.rotate(angle)
   g.lineCap = 'butt'
-  circle(g, 0, 0, .51)
-  g.fillStyle = '#0b0c0e'
+  circle(g, 0, 0, .5)
+  g.fillStyle = '#202020'
   g.fill()
-  g.lineWidth = .15
+  g.lineWidth = .18
   if (o.body) drawBody(g, o.body)
   else {
     g.strokeStyle = '#ff5470'
@@ -724,10 +729,14 @@ const drawCreep = (g, o, { x, y, angle }, lost) => {
   }
   g.restore()
   circle(g, x, y, .32)
+  g.fillStyle = '#000'
+  g.fill()
+  circle(g, x, y, .29)
   g.strokeStyle = color(o.user)
-  g.lineWidth = .07
+  g.lineWidth = .05
   g.stroke()
-  drawBadge(g, o.user, x, y, .54)
+  drawBadge(g, o.user, x, y, .52)
+  drawLoad(g, o, x, y)
   if (!lost) return
   circle(g, x, y, .51)
   g.fillStyle = '#ff2b2b'
@@ -928,9 +937,9 @@ roomCanvas.onpointermove = event => {
     o.type + (o.level ? ' ' + o.level : ''),
     o.user && 'of ' + nameOf(o.user),
     o.hits && `${o.hits.toLocaleString()} hits`,
-    ...Object.keys(PARTS).map(type => {
-      const parts = o.body?.filter(part => part.type === type) ?? [], whole = parts.filter(part => part.hits).length
-      return parts.length && `${whole < parts.length ? whole + ' of ' : ''}${parts.length} ${type}`
+    ...[...new Set(o.body?.map(part => part.type))].map(type => {
+      const parts = o.body.filter(part => part.type === type), whole = parts.filter(part => part.hits).length
+      return `${whole < parts.length ? whole + ' of ' : ''}${parts.length} ${type}`
     }),
     ...Object.entries(o.store ?? {}).filter(([, n]) => n).map(([what, n]) => `${n.toLocaleString()} ${what}`),
   ].filter(Boolean).join(', ')).join('\n'))
