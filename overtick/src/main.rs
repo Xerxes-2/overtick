@@ -55,6 +55,12 @@ enum CliError {
     Wasm(#[from] WasmError),
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error("failed to open {path}: {source}")]
+    OpenDb {
+        path: PathBuf,
+        #[source]
+        source: StorageError,
+    },
     #[error(transparent)]
     Server(#[from] ServerError),
     #[error("failed to load {path}: {source}")]
@@ -69,6 +75,8 @@ enum CliError {
     UnknownUser(String),
     #[error("no server is running on {0}: {1}")]
     NoServer(PathBuf, #[source] std::io::Error),
+    #[error("only the system user that runs the server on {0} can manage it")]
+    NotOwner(PathBuf),
     #[error("lost the server: {0}")]
     Connection(#[source] std::io::Error),
     #[error("{0}")]
@@ -263,7 +271,7 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
     cfg.tick_ms = cfg.tick_ms.max(1);
     #[cfg(unix)]
     allow_many_files();
-    let store = cfg.db_path.as_ref().map(WorldStore::open).transpose()?;
+    let store = cfg.db_path.as_deref().map(open_store).transpose()?;
     // Before any bot: its process would inherit what systemd passed.
     let listener = port::listen(cfg.bind, held)
         .map_err(|source| ServerError::Bind { addr: cfg.bind, source })?;
@@ -352,7 +360,7 @@ fn start_over(cfg: &ServeArgs, next: NextWorld, old: ServerState) -> Result<Serv
         Err(e) => eprintln!("THERE IS NO NEW WORLD, the old one goes on: {e}"),
     }
     drop(old);
-    let store = cfg.db_path.as_deref().map(WorldStore::open).transpose()?;
+    let store = cfg.db_path.as_deref().map(open_store).transpose()?;
     let state = ServerState::new(World::new(1), store, server_config(cfg))?;
     state.set_paused(paused);
     state.set_registration_open(open);
@@ -446,6 +454,10 @@ fn generate_serve_world(cfg: &ServeArgs, seed: u64, sectors: Option<(u8, u8)>) -
         return generate_sector_world(sc);
     }
     build_colony_world(cfg.rooms, UserId(1))
+}
+
+fn open_store(path: &Path) -> Result<WorldStore, CliError> {
+    WorldStore::open(path).map_err(|source| CliError::OpenDb { path: path.to_owned(), source })
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, CliError> {

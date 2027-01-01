@@ -34,6 +34,10 @@ Up to 0.2.33 all had one version, and are here.
 - In the game "Random Room" and a new email address work, the market's history has dates with the newest
   first, and the limits of construction sites and flags are explained.
 - The map no longer shows the pictures of the world before `new-world`.
+- A database that is in use, a `--history-dir` that cannot be made and `overtick admin` run by another
+  system user are named in the error. `resume` and `new-world` say what the world still waits for.
+- `overtick admin backup` leaves no copy beside the database if it is interrupted, and a long one no longer
+  logs "SAVE FAILED". After one disk error, accounts and code are saved again without a restart.
 
 **JavaScript bots**
 

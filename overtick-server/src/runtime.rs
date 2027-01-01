@@ -1097,7 +1097,12 @@ impl ServerState {
         {
             return Ok(());
         }
-        self.commit_branches(user, branches, None)
+        self.commit_branches(user, branches, None)?;
+        if let Ok(mut times) = self.inner.branch_timestamps.write() {
+            times.remove(&(user, branch.to_owned()));
+        }
+        self.mark_unsaved();
+        Ok(())
     }
 
     /// Flags `branch` as `activeSim` (`sim == true`) or `activeWorld`, re-seating the world bot.

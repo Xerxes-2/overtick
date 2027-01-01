@@ -4144,6 +4144,7 @@ fn the_code_of_a_player_is_bounded() {
     assert_eq!(state.resolve_branch(alice, Some("e")), None, "a refused branch does not show");
     state.clone_user_branch(&turn(&state, alice), None, "a", Some(script("z"))).unwrap();
     state.delete_user_branch(&turn(&state, alice), "b").unwrap();
+    assert_eq!(state.branch_timestamp(alice, "b"), 0);
 }
 
 #[test]

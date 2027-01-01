@@ -27,7 +27,9 @@ pub(crate) struct HistoryArchive {
 
 impl HistoryArchive {
     pub(crate) fn open(config: HistoryConfig) -> io::Result<Self> {
-        fs::create_dir_all(&config.dir)?;
+        fs::create_dir_all(&config.dir).map_err(|e| {
+            io::Error::new(e.kind(), format!("no replays in {}: {e}", config.dir.display()))
+        })?;
         Ok(Self { config, failing: false })
     }
 

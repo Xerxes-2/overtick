@@ -1,6 +1,7 @@
 //! `overtick admin`: commands to a running server, over a local socket beside its `--db` file.
 
 use std::{
+    ffi::OsStr,
     fmt::Write as _,
     fs,
     io::{self, Write as _},
@@ -98,7 +99,7 @@ pub(crate) async fn listen(db: &Path) -> io::Result<AdminListener> {
     if dir.exists() {
         for entry in fs::read_dir(&dir)? {
             let name = entry?.file_name();
-            if name == SOCKET || name.to_string_lossy().starts_with(BACKUP_PREFIX) {
+            if name == SOCKET || is_backup(&name) {
                 fs::remove_file(dir.join(name))?;
             }
         }
@@ -106,6 +107,10 @@ pub(crate) async fn listen(db: &Path) -> io::Result<AdminListener> {
         create_private_dir(&dir)?;
     }
     Ok(AdminListener { socket: UnixListener::bind(dir.join(SOCKET)).await?, dir })
+}
+
+fn is_backup(name: &OsStr) -> bool {
+    name.to_string_lossy().starts_with(BACKUP_PREFIX)
 }
 
 pub(crate) struct AdminListener {
@@ -156,6 +161,8 @@ async fn answer(
         }),
         _ => None,
     };
+    let is_backup = matches!(command, Ok(AdminCommand::Backup { .. }));
+    let copies = dir.clone();
     let reply: Reply = match command {
         Ok(AdminCommand::NewWorld { sectors: None, .. }) if !has_map => {
             Err("the flags of `serve` name no map: give a size, such as `--sectors 1x1`".to_owned())
@@ -169,7 +176,15 @@ async fn answer(
         }
         Err(_) => Err("the server is of another version; restart it".to_owned()),
     };
-    send(&mut stream, &reply).await?;
+    let sent = send(&mut stream, &reply).await;
+    if let (true, Ok(copy)) = (is_backup, &reply) {
+        // The client removes it as it opens it, unless it is stopped before.
+        if sent.is_ok() {
+            compio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let _ = fs::remove_file(copies.join(copy));
+    }
+    sent?;
     // Last, since it ends the connections.
     if let (Some(next), true) = (next_world, reply.is_ok()) {
         state.end_world(next);
@@ -216,7 +231,10 @@ fn execute(command: AdminCommand, state: &ServerState, dir: &Path) -> Reply {
         }
         AdminCommand::Resume => {
             state.set_paused(false);
-            "resumed".to_owned()
+            match state.start() {
+                Some(start) => format!("no longer paused, but the world starts at {}", start.text),
+                None => "resumed".to_owned(),
+            }
         }
         AdminCommand::TickMs { ms } => {
             state.set_tick_interval(Duration::from_millis(ms));
@@ -226,25 +244,38 @@ fn execute(command: AdminCommand, state: &ServerState, dir: &Path) -> Reply {
             state.set_registration_open(matches!(wanted, Registration::Open));
             registration(state).to_owned()
         }
-        AdminCommand::NewWorld { start_at, .. } => {
-            if start_at.is_some_and(|start| start.at <= SystemTime::now()) {
-                return Err("that start has passed".to_owned());
-            }
-            // With a disk that takes nothing, the server would stop instead.
-            state.flush_snapshot().map_err(|e| format!("this world cannot be saved: {e}"))?;
-            "a new world comes in a few seconds; the server's log says where the old one is"
-                .to_owned()
-        }
-        AdminCommand::Backup { .. } => {
-            let copy = dir
-                .join(format!("{BACKUP_PREFIX}{}", generate_token().map_err(|e| e.to_string())?));
-            state.backup(&copy).map_err(|e| {
-                let _ = fs::remove_file(&copy);
-                refused(e)
-            })?;
-            copy.file_name().map_or_default(|n| n.to_string_lossy().into_owned())
-        }
+        AdminCommand::NewWorld { start_at, .. } => announce_new_world(state, start_at.as_ref())?,
+        AdminCommand::Backup { .. } => back_up(state, dir)?,
     })
+}
+
+fn announce_new_world(state: &ServerState, start_at: Option<&WorldStart>) -> Reply {
+    let is_ahead = |start: &WorldStart| start.at > SystemTime::now();
+    if start_at.is_some_and(|start| !is_ahead(start)) {
+        return Err("that start has passed".to_owned());
+    }
+    let stands_still = match start_at.or(state.config().start.as_ref()) {
+        _ if start_at.is_none() && state.is_paused() => {
+            " It stands still until `overtick admin resume`.".to_owned()
+        }
+        Some(start) if is_ahead(start) => format!(" It starts at {}.", start.text),
+        _ => String::new(),
+    };
+    // With a disk that takes nothing, the server would stop instead.
+    state.flush_snapshot().map_err(|e| format!("this world cannot be saved: {e}"))?;
+    Ok(format!(
+        "A new world comes in a few seconds; the server's log says where the old one is.\
+         {stands_still}"
+    ))
+}
+
+fn back_up(state: &ServerState, dir: &Path) -> Reply {
+    let copy = dir.join(format!("{BACKUP_PREFIX}{}", generate_token().map_err(|e| e.to_string())?));
+    state.backup(&copy).map_err(|e| {
+        let _ = fs::remove_file(&copy);
+        e.to_string()
+    })?;
+    Ok(copy.file_name().map_or_default(|n| n.to_string_lossy().into_owned()))
 }
 
 fn revoke(state: &ServerState, user: UserId, prefix: Option<&str>) -> Result<String, ServerError> {
@@ -397,9 +428,11 @@ pub(crate) fn run(args: &AdminArgs) -> Result<(), CliError> {
     let rt = compio::runtime::Runtime::new().map_err(CliError::RuntimeInit)?;
     let dir = admin_dir(&args.db_path);
     let reply = rt.block_on(async {
-        let mut stream = UnixStream::connect(dir.join(SOCKET))
-            .await
-            .map_err(|e| CliError::NoServer(args.db_path.clone(), e))?;
+        let mut stream =
+            UnixStream::connect(dir.join(SOCKET)).await.map_err(|e| match e.kind() {
+                io::ErrorKind::PermissionDenied => CliError::NotOwner(args.db_path.clone()),
+                _ => CliError::NoServer(args.db_path.clone(), e),
+            })?;
         send(&mut stream, &args.command).await.map_err(CliError::Connection)?;
         let mut bytes = receive(&mut stream).await.map_err(CliError::Connection)?;
         simd_json::serde::from_slice::<Reply>(&mut bytes)
@@ -422,14 +455,15 @@ pub(crate) fn run(args: &AdminArgs) -> Result<(), CliError> {
 
 /// Never replaces a file. Only its owner can read the new one, since it holds every token.
 fn fetch_backup(copy: &Path, file: &Path) -> io::Result<()> {
+    let mut from = fs::File::open(copy)?;
+    // Gone at once, so that nothing stays if this is interrupted.
+    let _ = fs::remove_file(copy);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut to = options.open(file)?;
-    let copied = fs::File::open(copy)
-        .and_then(|mut from| io::copy(&mut from, &mut to))
-        .and_then(|_| to.sync_all());
+    let copied = io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
     if copied.is_err() {
         let _ = fs::remove_file(file);
     }

@@ -5,8 +5,8 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -361,15 +361,63 @@ fn a_new_world_has_its_own_size_and_start() {
     let past = [&past[..], &["--sectors", "1x1"]].concat();
     assert!(server.refused(&past).contains("has passed"));
 
-    server.ok(&["new-world", "--sectors", "1x1", "--start-at", "2999-01-01T00:00Z"]);
+    let new_world = ["new-world", "--sectors", "1x1", "--start-at", "2999-01-01T00:00Z"];
+    assert!(server.ok(&new_world).ends_with("It starts at 2999-01-01T00:00Z."));
     let since = Instant::now();
     while !(server.admin(&["status"]).status.success() && is_new()) {
         assert!(since.elapsed() < Duration::from_secs(30), "no new world");
         thread::sleep(Duration::from_millis(50));
     }
     assert!(server.ok(&["status"]).starts_with("tick 1: starts in"));
+    assert!(server.ok(&["resume"]).ends_with("the world starts at 2999-01-01T00:00Z"));
     let version = server.http("GET", "/api/version", "", "");
     assert!(version.contains("World start: 2999-01-01T00:00Z"), "{version}");
+}
+
+#[test]
+fn an_interrupted_backup_leaves_no_copy() {
+    let server = serve("admin-backup");
+    let dir = server.dir.join("world.redb.admin");
+    let ask = || {
+        let mut client = UnixStream::connect(dir.join("socket")).expect("a server");
+        client.write_all(br#"{"Backup":{"file":"x"}}"#).expect("a command");
+        client
+    };
+    drop(ask());
+    // This one goes only when it has the answer.
+    let mut told = ask();
+    told.shutdown(Shutdown::Write).expect("an end");
+    let mut reply = String::new();
+    told.read_to_string(&mut reply).expect("an answer");
+    assert!(reply.contains("backup-"), "{reply}");
+    let since = Instant::now();
+    // The copy may take a moment to appear.
+    thread::sleep(Duration::from_millis(300));
+    while fs::read_dir(&dir).expect("a directory").count() > 1 {
+        assert!(since.elapsed() < Duration::from_secs(20), "a copy stays");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_start_that_fails_names_the_file() {
+    let server = serve("admin-in-use");
+    fs::write(server.dir.join("file"), "x").expect("a file");
+    let other_db = server.dir.join("other.redb");
+    let error = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_overtick"))
+            .args(["serve", "--bind", "127.0.0.1:0"])
+            .args(flags)
+            .current_dir(&server.dir)
+            .output()
+            .expect("overtick runs");
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let in_use = error(&["--db", "world.redb"]);
+    assert!(in_use.contains("open world.redb: ") && in_use.contains("already open"), "{in_use}");
+    let no_history = error(&["--db", &other_db.to_string_lossy(), "--history-dir", "file"]);
+    assert!(no_history.contains("no replays in file: "), "{no_history}");
 }
 
 #[test]

@@ -29,6 +29,8 @@ pub(super) struct PeriodicSave {
     /// Since when the last one, still being written, has kept back the next.
     overdue: Mutex<Option<Instant>>,
     writer: Mutex<Option<JoinHandle<()>>>,
+    /// A backup takes as long as the file is large, and keeps back the saves meanwhile.
+    pub(super) is_copying: AtomicBool,
     pub(super) is_failing: AtomicBool,
     /// Zero before the first.
     pub(super) last_write_us: AtomicU64,
@@ -89,6 +91,8 @@ impl ServerState {
         };
         if is_begun {
             *overdue = None;
+        } else if self.inner.periodic_save.is_copying.load(Ordering::Relaxed) {
+            *overdue = Some(Instant::now());
         } else if overdue.get_or_insert_with(Instant::now).elapsed() > STUCK {
             self.report_save(self.time(), Err("the disk is still busy with the last save"));
         }
@@ -299,6 +303,41 @@ mod tests {
         assert_eq!(state.step_once(), 8);
         wait_for_the_thread(&state);
         assert_eq!(store.lock().unwrap().load_world().unwrap().unwrap().time, 8);
+        std::fs::remove_file(&db).unwrap();
+    }
+
+    #[test]
+    fn only_a_backup_may_keep_the_disk_busy_for_long() {
+        let (db, state) = saved_every(1, "copying");
+        let store = state.inner.store.as_ref().unwrap();
+        let disk = store.lock().unwrap();
+        let save = &state.inner.periodic_save;
+        let long_ago = Instant::now().checked_sub(2 * STUCK).unwrap();
+        for is_copying in [true, false] {
+            save.is_copying.store(is_copying, Ordering::Relaxed);
+            *save.overdue.lock().unwrap() = Some(long_ago);
+            state.step_once();
+            assert_eq!(state.is_save_failing(), !is_copying);
+        }
+        drop(disk);
+        std::fs::remove_file(&db).unwrap();
+    }
+
+    #[test]
+    fn an_account_is_saved_after_the_disk_failed_once() {
+        let (db, state) = saved_every(0, "reopen");
+        let fails_once = std::cell::Cell::new(true);
+        let save = |db: &WorldStore| {
+            if fails_once.replace(false) {
+                Err(StorageError::LockPoisoned)
+            } else {
+                db.save_email("a@b.cd", UserId(7))
+            }
+        };
+        state.with_store(save).unwrap();
+        drop(state);
+        let emails = WorldStore::open(&db).unwrap().list_emails().unwrap();
+        assert_eq!(emails, [("a@b.cd".to_owned(), UserId(7))]);
         std::fs::remove_file(&db).unwrap();
     }
 

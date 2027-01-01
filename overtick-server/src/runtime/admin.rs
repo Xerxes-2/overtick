@@ -92,7 +92,13 @@ impl ServerState {
 
     /// Writes a copy of the world as it is now to `to`, a path without a file.
     pub fn backup(&self, to: &Path) -> Result<(), ServerError> {
-        self.copy_world(&mut *self.lock_store()?, to)?;
+        let mut db = self.lock_store()?;
+        let is_copying = &self.inner.periodic_save.is_copying;
+        is_copying.store(true, Ordering::Relaxed);
+        let copied = self.copy_world(&mut db, to);
+        is_copying.store(false, Ordering::Relaxed);
+        drop(db);
+        copied?;
         // The copy looks like one after a crash; opening it repairs it.
         drop(WorldStore::open(to)?);
         Ok(())
@@ -194,12 +200,16 @@ impl ServerState {
 
     pub(super) fn with_store(
         &self,
-        f: impl FnOnce(&WorldStore) -> Result<(), crate::StorageError>,
+        f: impl Fn(&WorldStore) -> Result<(), crate::StorageError>,
     ) -> Result<(), ServerError> {
         let Some(store) = &self.inner.store else {
             return Ok(());
         };
-        Ok(f(&*store.lock().map_err(|_| ServerError::LockPoisoned)?)?)
+        let mut db = store.lock().map_err(|_| ServerError::LockPoisoned)?;
+        Ok(f(&db).or_else(|_| {
+            db.reopen()?;
+            f(&db)
+        })?)
     }
 
     #[must_use]
