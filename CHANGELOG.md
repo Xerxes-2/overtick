@@ -29,6 +29,8 @@ Up to 0.2.33 all had one version, and are here.
   of `--sector` had some. Those seeds now give another map; your world stays as it is.
 - `overtick admin new-world` asks for `--sectors` if the server runs without `--sector` or `--sectors`. It
   used to make the 4 rooms of the demo, where nobody can place a spawn.
+- A second Ctrl-C, one during `new-world`, or on Linux a terminal that closes no longer ends the server
+  before its last save, which lost up to 20 ticks. Under `nohup` it goes on, as before.
 
 ## 1.0.0 — 2027-01-01
 

@@ -24,7 +24,7 @@ use overtick_wire::{
     intent::{decode_tick_batch, encode_tick_batch},
 };
 use signal_hook::{
-    consts::{SIGINT, SIGTERM},
+    consts::{SIGHUP, SIGINT, SIGTERM},
     flag,
 };
 
@@ -509,8 +509,9 @@ fn capped_outcome(outcome: V8TickOutcome) -> V8TickOutcome {
 /// first line of the bot runs.
 pub fn serve_bot() -> Result<(), V8Error> {
     let lost = |e: io::Error| V8Error::Process(format!("lost the server: {e}"));
-    // Ctrl-C and service managers signal every process, but the server runs ticks until it is done.
-    for signal in [SIGINT, SIGTERM] {
+    // Ctrl-C, a terminal that closes and service managers signal every process, but the server runs
+    // ticks until it is done.
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
         flag::register(signal, Arc::default()).map_err(lost)?;
     }
     let stdin = std::os::fd::AsFd::as_fd(&io::stdin()).try_clone_to_owned().map_err(lost)?;

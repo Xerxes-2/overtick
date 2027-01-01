@@ -50,9 +50,10 @@ pub use crate::{
     steam::SteamConfig,
 };
 
-/// Runs the HTTP/SockJS server and background simulation tick thread until Ctrl-C, SIGTERM or
+/// Runs the HTTP/SockJS server and background simulation tick thread until Ctrl-C, SIGTERM, SIGHUP or
 /// [`ServerState::end_world`], keeping the single-threaded `compio` I/O loop unblocked during bot
-/// runs and snapshots.
+/// runs and snapshots. The process keeps the handlers of the signals: after one of them, another
+/// call ends at once.
 pub async fn serve(
     state: ServerState,
     listener: std::net::TcpListener,
@@ -130,7 +131,7 @@ fn run_ticks(state: &ServerState, stop: &AtomicBool) {
 }
 
 /// Runs the HTTP/SockJS server without an internal tick loop (driven externally via
-/// `ServerState::sync_world_snapshot`), flushing a final snapshot on Ctrl-C or SIGTERM.
+/// `ServerState::sync_world_snapshot`), flushing a final snapshot on a signal, as [`serve`] does.
 pub async fn serve_passive(state: ServerState, bind_addr: SocketAddr) -> Result<(), ServerError> {
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -149,8 +150,9 @@ async fn serve_until_shutdown(
 ) -> std::io::Result<()> {
     const DRAIN: Duration = Duration::from_secs(3);
     let (stopping, stopped) = futures_channel::oneshot::channel();
+    let shutdown = shutdown();
     let signal = async move {
-        select(pin!(shutdown()), pin!(broken)).await;
+        select(pin!(shutdown), pin!(broken)).await;
         let _ = stopping.send(());
     };
     let (listener, app) = connections::guard(listener, app, Limits::default());
@@ -167,14 +169,41 @@ async fn serve_until_shutdown(
     }
 }
 
-/// Ctrl-C, or SIGTERM as `systemctl stop`, `docker stop` and `kill` send it.
-async fn shutdown() {
+/// Ctrl-C, SIGTERM as `systemctl stop`, `docker stop` and `kill` send it, or SIGHUP of a terminal
+/// that closes. From the call on, none of them ends the process before the last save.
+fn shutdown() -> impl Future<Output = ()> {
     #[cfg(unix)]
     {
-        let ctrl_c = pin!(compio::signal::ctrl_c());
-        let term = pin!(compio::signal::unix::signal(libc::SIGTERM));
-        let _ = select(ctrl_c, term).await;
+        use signal_hook::{consts, flag};
+        // For good: compio takes its handlers away after the first signal, and the next one, or one
+        // while `new-world` is at work, would end the process.
+        static STOP: std::sync::LazyLock<Arc<AtomicBool>> = std::sync::LazyLock::new(|| {
+            let stop = Arc::default();
+            let hang_up = (!is_hang_up_ignored()).then_some(consts::SIGHUP);
+            for signal in [consts::SIGINT, consts::SIGTERM].into_iter().chain(hang_up) {
+                // Without a handler the signal ends the process, as it does by default.
+                let _ = flag::register(signal, Arc::clone(&stop));
+            }
+            stop
+        });
+        let stop = Arc::clone(&STOP);
+        async move {
+            while !stop.load(Ordering::Relaxed) {
+                compio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
     #[cfg(not(unix))]
-    let _ = compio::signal::ctrl_c().await;
+    async {
+        let _ = compio::signal::ctrl_c().await;
+    }
+}
+
+/// As `nohup` does; a handler would end that.
+#[cfg(unix)]
+fn is_hang_up_ignored() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let ignored = status.lines().find_map(|line| line.strip_prefix("SigIgn:"));
+    // Without `/proc` nobody knows, so the signal keeps its effect.
+    ignored.is_none_or(|mask| u64::from_str_radix(mask.trim(), 16).is_ok_and(|m| m & 1 == 1))
 }
