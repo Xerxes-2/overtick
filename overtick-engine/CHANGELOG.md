@@ -3,7 +3,7 @@
 What changes for simulators, newest first. Before 1.0 the second number of a version rises when you have to
 act. Bots have [a changelog of their own](/overtick-sdk/CHANGELOG.md).
 
-## Unreleased
+## 0.2.34 — 2027-01-02
 
 - This crate has versions of its own. With `overtick-sdk` from 0.2.34 on, `cargo update` brings a newer engine
   without a newer SDK.

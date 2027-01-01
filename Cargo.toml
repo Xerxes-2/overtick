@@ -24,19 +24,19 @@ exclude = [
 
 [workspace.package]
 # Of the SDK and what it is made of; the engine and the crates of the server name theirs.
-version = "0.2.33"
+version = "0.2.34"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Xerxes-2/overtick"
 
 [workspace.dependencies]
 # Exact, as the internal crates break in any release.
-overtick-types = { path = "overtick-types", version = "=0.2.33" }
-overtick-rules = { path = "overtick-rules", version = "=0.2.33" }
-overtick-wire = { path = "overtick-wire", version = "=0.2.33" }
-overtick-pathfinder = { path = "overtick-pathfinder", version = "=0.2.33" }
-overtick-engine = { path = "overtick-engine", version = "=0.2.33" }
-overtick-sdk = { path = "overtick-sdk", version = "=0.2.33" }
+overtick-types = { path = "overtick-types", version = "=0.2.34" }
+overtick-rules = { path = "overtick-rules", version = "=0.2.34" }
+overtick-wire = { path = "overtick-wire", version = "=0.2.34" }
+overtick-pathfinder = { path = "overtick-pathfinder", version = "=0.2.34" }
+overtick-engine = { path = "overtick-engine", version = "=0.2.34" }
+overtick-sdk = { path = "overtick-sdk", version = "=0.2.34" }
 overtick-runtime-wasm = { path = "overtick-runtime-wasm", version = "=1.0.0" }
 overtick-runtime-v8 = { path = "overtick-runtime-v8", version = "=1.0.0" }
 overtick-server = { path = "overtick-server", version = "=1.0.0" }

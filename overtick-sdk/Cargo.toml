@@ -19,7 +19,7 @@ blackbox = ["dep:base64", "dep:flate2"]
 
 [dependencies]
 # Not `=` as elsewhere, so that a simulator gets a newer engine without a new SDK.
-overtick-engine = { path = "../overtick-engine", version = "0.2.33", optional = true }
+overtick-engine = { path = "../overtick-engine", version = "0.2.34", optional = true }
 overtick-pathfinder.workspace = true
 overtick-rules = { workspace = true, optional = true }
 overtick-types.workspace = true
