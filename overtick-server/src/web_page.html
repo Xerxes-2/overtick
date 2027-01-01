@@ -565,28 +565,132 @@ const replayFrom = async time => {
   step()
 }
 
-const STRUCTURES = {
-  extension: '#d9b84a', tower: '#cfd6e4', storage: '#d9b84a', terminal: '#7fb8ff', container: '#a98d4f', link: '#8fe0d0',
-  lab: '#c08bff', factory: '#d88a5a', observer: '#9aa4b5', nuker: '#ff6b6b', powerSpawn: '#ff5470', extractor: '#777f8c',
-  portal: '#5b7cff', powerBank: '#ff3355', invaderCore: '#e0533d', keeperLair: '#444', terminalNode: '#7fb8ff',
-}
 // The colours of the game.
+const RESOURCES = { energy: '#ffe56d', power: '#f41f33', U: '#50d7f9', K: '#a071ff', L: '#00f4a2', Z: '#fdd388', G: '#ffffff', X: '#ff7a7a', O: '#cccccc', H: '#9aa0a8' }
+/** A compound has the colour of its mineral. */
+const resourceColor = what => RESOURCES[what] ?? RESOURCES[/^[A-Z0-9]+$/.test(what) && what.match(/[UKLZG]/)?.[0]] ?? '#c9a07a'
+const ENERGY = RESOURCES.energy, DARK = '#1b1e24', DARKER = '#0b0c0e', LIT = '#c9d1de'
 const PARTS = { move: '#aab7c5', work: '#fde574', attack: '#f72e41', ranged_attack: '#7fa7e5', heal: '#56cf5e', claim: '#b99cfb' }
 const ACTIONS = {
   attack: ['shot', '#ff4d3d'], rangedAttack: ['shot', '#5f8dff'], heal: ['shot', '#56e06f'], rangedHeal: ['shot', '#56e06f'],
-  build: ['beam', '#ffe066'], repair: ['beam', '#ffe066'], upgradeController: ['stream', '#ffe066'], transferEnergy: ['stream', '#ffe066'],
-  reserveController: ['beam', '#c08bff'], attackController: ['beam', '#ff4d3d'], harvest: ['dig', '#ffe066'], power: ['beam', '#ff5470'],
+  build: ['beam', ENERGY], repair: ['beam', ENERGY], upgradeController: ['stream', ENERGY], transferEnergy: ['stream', ENERGY],
+  reserveController: ['beam', '#c08bff'], attackController: ['beam', '#ff4d3d'], harvest: ['dig', ENERGY], power: ['beam', '#ff5470'],
 }
 const circle = (g, x, y, r) => { g.beginPath(); g.arc(x, y, r, 0, 7) }
 const fullness = ({ store, storeCapacity, storeCapacityResource }) => {
   const sum = all => Object.values(all ?? {}).reduce((a, b) => a + (b ?? 0), 0)
   return Math.min(1, sum(store) / (storeCapacity || sum(storeCapacityResource) || 1))
 }
+/** Of one resource, where each has room of its own. */
+const part = (o, what) => Math.min(1, (o.store?.[what] ?? 0) / (o.storeCapacityResource?.[what] || 1))
 
+// ---- Shapes that grow together over cells
+
+const AROUND = [[1, 0], [0, 1], [-1, 0], [0, -1]]
+/** Around the cells where `has` holds, corners rounded. Cells that only touch at a corner stay apart: a creep fits between. */
+const outline = has => {
+  // An edge is a number: where it starts, in rows of 53 corners, and which way `AROUND` it goes.
+  const edges = new Set(), path = new Path2D(), steps = [4, 53 * 4, -4, -53 * 4]
+  for (let y = -1; y <= 50; y++) for (let x = -1; x <= 50; x++) {
+    if (!has(x, y)) continue
+    // Clockwise.
+    const corner = (x + 1 + (y + 1) * 53) * 4
+    if (!has(x, y - 1)) edges.add(corner)
+    if (!has(x + 1, y)) edges.add(corner + 4 + 1)
+    if (!has(x, y + 1)) edges.add(corner + 4 + 53 * 4 + 2)
+    if (!has(x - 1, y)) edges.add(corner + 53 * 4 + 3)
+  }
+  const after = edge => {
+    const way = edge % 4, end = edge - way + steps[way]
+    return [1, 0, 3].map(turn => end + (way + turn) % 4).find(next => edges.has(next))
+  }
+  const ends = edge => {
+    const [dx, dy] = AROUND[edge % 4], at = edge >> 2, x = at % 53 - 1.5, y = Math.floor(at / 53) - 1.5
+    return [x, y, x + dx / 2, y + dy / 2]
+  }
+  for (const first of edges) {
+    path.moveTo(...ends(first).slice(2))
+    let edge = first
+    do {
+      edge = after(edge)
+      edges.delete(edge)
+      path.quadraticCurveTo(...ends(edge))
+    } while (edge !== first)
+    path.closePath()
+  }
+  return path
+}
+const cellsOf = objects => {
+  const cells = new Set(objects.map(o => o.x + o.y * 50))
+  return (x, y) => x >= 0 && x < 50 && cells.has(x + y * 50)
+}
+
+// ---- The ground of a room
+
+/** The same for each room every time, and no two cells alike. */
+const grain = (x, y, salt) => {
+  const n = Math.sin(x * 127.1 + y * 311.7 + salt * 74.7) * 43758.5453
+  return n - Math.floor(n)
+}
+const terrains = new Map()
+/** Drawn once for a size: nothing of it changes. */
+const terrainOf = (name, side) => {
+  const tile = image(`assets/map/shard0/${name}.png`)
+  if (!isReady(tile)) return
+  if (terrains.get(name)?.width === side) return terrains.get(name)
+  const canvas = Object.assign(document.createElement('canvas'), { width: side, height: side }), g = canvas.getContext('2d')
+  terrains.set(name, canvas)
+  g.imageSmoothingEnabled = false
+  g.drawImage(tile, 0, 0, 50, 50)
+  const { data } = g.getImageData(0, 0, 50, 50)
+  // The rock goes on past the edge of the room. Ranges, as some browsers blur what a page reads back.
+  const red = (x, y) => data[4 * (Math.max(0, Math.min(49, x)) + 50 * Math.max(0, Math.min(49, y)))]
+  const isNear = (x, y) => Math.min(x, y) >= -1 && Math.max(x, y) <= 50
+  const isWall = (x, y) => isNear(x, y) && red(x, y) < 16, isSwamp = (x, y) => isNear(x, y) && red(x, y) >= 16 && red(x, y) < 39
+  const walls = outline(isWall), swamps = outline(isSwamp), cell = side / 50
+  g.scale(cell, cell)
+  g.translate(.5, .5)
+  g.fillStyle = '#36383e'
+  g.fillRect(-1, -1, 52, 52)
+  const spots = (is, count, fill, least, most) => {
+    g.fillStyle = fill
+    for (let y = 0; y < 50; y++) for (let x = 0; x < 50; x++) for (let i = 0; is(x, y) && i < count; i++) {
+      g.beginPath()
+      g.ellipse(x - .5 + grain(x, y, i), y - .5 + grain(x, y, i + 9), least + (most - least) * grain(x, y, i + 18), least, 3 * grain(x, y, i + 27), 0, 7)
+      g.fill()
+    }
+  }
+  const inside = (path, draw) => {
+    g.save()
+    g.clip(path)
+    draw()
+    g.restore()
+  }
+  spots((x, y) => red(x, y) >= 39, 2, '#ffffff08', .05, .14)
+  g.fillStyle = '#2d3822'
+  g.fill(swamps)
+  inside(swamps, () => {
+    spots(isSwamp, 2, '#1a231370', .2, .45)
+    g.strokeStyle = '#12180ecc'
+    g.lineWidth = .3
+    g.stroke(swamps)
+  })
+  g.shadowColor = '#000'
+  g.shadowBlur = cell * .9
+  g.shadowOffsetY = cell * .2
+  g.fillStyle = '#14161a'
+  g.fill(walls)
+  g.shadowColor = 'transparent'
+  inside(walls, () => {
+    spots(isWall, 1, '#ffffff05', .1, .5)
+    g.strokeStyle = '#4b515d'
+    g.lineWidth = .16
+    g.stroke(walls)
+  })
+  return canvas
+}
 const drawRoads = (g, objects) => {
   const roads = new Set(objects.filter(o => o.type === 'road').map(o => o.x + o.y * 50))
-  g.strokeStyle = g.fillStyle = '#5a606b'
-  g.lineWidth = .3
   g.lineCap = 'round'
   g.beginPath()
   for (const at of roads) {
@@ -599,81 +703,308 @@ const drawRoads = (g, objects) => {
       g.lineTo(x + dx, y + dy)
     }
   }
+  for (const [stroke, width] of [['#1d1f24', .46], ['#5a606b', .32]]) {
+    g.strokeStyle = stroke
+    g.lineWidth = width
+    g.stroke()
+  }
+}
+
+// ---- What stands in a room
+
+const glows = {}
+const drawGlow = (g, fill, x, y, r) => {
+  if (!glows[fill]) {
+    const canvas = glows[fill] = Object.assign(document.createElement('canvas'), { width: 64, height: 64 }), g = canvas.getContext('2d')
+    const light = g.createRadialGradient(32, 32, 0, 32, 32, 32)
+    light.addColorStop(0, fill)
+    light.addColorStop(1, 'transparent')
+    g.fillStyle = light
+    g.fillRect(0, 0, 64, 64)
+  }
+  g.drawImage(glows[fill], x - r, y - r, 2 * r, 2 * r)
+}
+const polygon = (g, points) => {
+  g.beginPath()
+  points.forEach(([x, y]) => g.lineTo(x, y))
+  g.closePath()
+}
+const box = (g, x, y, wide, high, round = .08) => {
+  g.beginPath()
+  g.roundRect(x - wide / 2, y - high / 2, wide, high, round)
+}
+const ring = (g, sides, r, turn = 0) => polygon(g, Array.from({ length: sides }, (_, i) => {
+  const angle = (i + turn) * 2 * Math.PI / sides
+  return [r * Math.cos(angle), r * Math.sin(angle)]
+}))
+const body = (g, fill = DARK) => {
+  g.fillStyle = fill
+  g.fill()
   g.stroke()
 }
-const drawThing = (g, o) => {
-  const { type, x, y } = o
-  g.fillStyle = STRUCTURES[type] ?? '#888'
-  g.strokeStyle = color(o.user)
-  g.lineWidth = .12
-  if (type === 'constructedWall') {
-    g.fillStyle = '#3c424d'
-    g.fillRect(x - .5, y - .5, 1, 1)
-  } else if (type === 'rampart') {
-    g.fillStyle = color(o.user, .22)
-    g.fillRect(x - .5, y - .5, 1, 1)
-  } else if (type === 'source') {
-    g.fillStyle = '#ffe066'
-    g.shadowColor = '#ffe066'
-    g.shadowBlur = 12
-    g.fillRect(x - .3, y - .3, .6, .6)
-    g.shadowBlur = 0
-  } else if (type === 'mineral' || type === 'deposit') {
-    circle(g, x, y, .5)
-    g.fillStyle = '#e8ecf3'
+const dot = (g, x, y, r, fill) => {
+  circle(g, x, y, r)
+  g.fillStyle = fill
+  g.fill()
+}
+/** What is stored, in layers from the bottom on, the most of it below. */
+const drawStock = (g, o, wide, high) => {
+  const all = Object.entries(o.store ?? {}).filter(([, n]) => n).sort(([, a], [, b]) => b - a)
+  const total = all.reduce((sum, [, n]) => sum + n, 0), tall = high * fullness(o)
+  let y = high / 2
+  for (const [what, n] of all) {
+    g.fillStyle = resourceColor(what)
+    g.fillRect(-wide / 2, y -= tall * n / total, wide, tall * n / total)
+  }
+}
+/** Each around 0, 0. */
+const SHAPES = {
+  source(g) {
+    g.fillStyle = ENERGY
+    box(g, 0, 0, .62, .62, .16)
     g.fill()
-    g.fillStyle = '#14161a'
+    g.fillStyle = '#fff8d8'
+    box(g, 0, 0, .3, .3, .1)
+    g.fill()
+  },
+  mineral(g, o) {
+    dot(g, 0, 0, .5, DARK)
+    g.strokeStyle = resourceColor(o.mineralType)
+    g.stroke()
+    g.fillStyle = g.strokeStyle
     g.font = 'bold .6px system-ui'
-    g.fillText(o.mineralType ?? '◆', x, y + .04)
-  } else if (type === 'controller') {
-    circle(g, x, y, .75)
-    g.fillStyle = '#1b1e24'
+    g.fillText(o.mineralType, 0, .04)
+  },
+  deposit(g, o) {
+    g.strokeStyle = { silicon: '#50d7f9', metal: '#c9a07a', biomass: '#84c94b', mist: '#d9a0ff' }[o.depositType] ?? LIT
+    ring(g, 6, .6)
+    body(g)
+    ring(g, 6, .3, .5)
+    g.fillStyle = g.strokeStyle
     g.fill()
-    g.stroke()
+  },
+  controller(g, o) {
+    ring(g, 8, .85, .5)
+    g.strokeStyle = DARKER
+    body(g)
+    g.lineWidth = .16
+    for (let i = 0; i < 8; i++) {
+      g.beginPath()
+      g.arc(0, 0, .64, (i / 4 - .5) * Math.PI + .08, (i / 4 - .25) * Math.PI - .08)
+      g.strokeStyle = i < o.level ? color(o.user) : '#ffffff1c'
+      g.stroke()
+    }
     g.fillStyle = '#fff'
-    g.font = 'bold .8px system-ui'
-    g.fillText(o.level || '', x, y + .05)
-  } else if (type === 'spawn') {
-    circle(g, x, y, .7)
-    g.fillStyle = '#1b1e24'
+    g.font = 'bold .7px system-ui'
+    g.fillText(o.level || '', 0, .05)
+  },
+  spawn(g, o) {
+    circle(g, 0, 0, .7)
+    body(g)
+    dot(g, 0, 0, .5, DARKER)
+    if (!o.spawning) dot(g, 0, 0, .42 * Math.sqrt(fullness(o)), ENERGY)
+  },
+  extension(g, o) {
+    circle(g, 0, 0, .38)
+    body(g)
+    dot(g, 0, 0, .28 * Math.sqrt(fullness(o)), ENERGY)
+  },
+  tower(g, o) {
+    circle(g, 0, 0, .55)
+    body(g)
+    g.fillStyle = LIT
+    box(g, 0, -.42, .28, .56, .06)
     g.fill()
-    g.stroke()
-    circle(g, x, y, .42)
-    g.fillStyle = '#ffe066'
-    g.globalAlpha = o.spawning ? .6 + .4 * Math.sin(performance.now() / 150) : .3 + .7 * fullness(o)
+    box(g, 0, .02, .56, .5)
     g.fill()
-    g.globalAlpha = 1
-  } else if (type === 'extension' || type === 'lab' || type === 'tower' || type === 'link') {
-    circle(g, x, y, .38)
-    g.fillStyle = '#1b1e24'
+    g.fillStyle = DARK
+    box(g, 0, .02, .42, .36, .04)
     g.fill()
-    g.stroke()
-    circle(g, x, y, .3 * Math.sqrt(fullness(o)))
-    g.fillStyle = STRUCTURES[type]
+    drawStock(g, o, .42, .36)
+  },
+  link(g, o) {
+    polygon(g, [[0, -.52], [.36, 0], [0, .52], [-.36, 0]])
+    body(g)
+    const r = Math.sqrt(fullness(o))
+    polygon(g, [[0, -.36 * r], [.25 * r, 0], [0, .36 * r], [-.25 * r, 0]])
+    g.fillStyle = ENERGY
     g.fill()
-  } else if (type === 'constructionSite') {
-    circle(g, x, y, .3)
+  },
+  lab(g, o) {
+    circle(g, 0, -.08, .46)
+    body(g)
+    box(g, 0, .42, .8, .2, .05)
+    body(g)
+    const what = Object.keys(o.store ?? {}).find(what => what !== 'energy' && o.store[what])
+    if (what) dot(g, 0, -.08, .34 * Math.sqrt(part(o, what)), resourceColor(what))
+    g.fillStyle = ENERGY
+    g.fillRect(-.34, .37, .68 * part(o, 'energy'), .1)
+  },
+  storage(g, o) {
+    polygon(g, [[-.5, -.68], [.5, -.68], [.62, -.5], [.62, .5], [.5, .68], [-.5, .68], [-.62, .5], [-.62, -.5]])
+    body(g)
+    drawStock(g, o, .9, 1.06)
+  },
+  terminal(g, o) {
+    ring(g, 8, .78, .5)
+    body(g)
+    g.fillStyle = LIT
+    for (const [x, y] of AROUND) {
+      polygon(g, [[x * .62, y * .62], [x * .5 + y * .2, y * .5 + x * .2], [x * .5 - y * .2, y * .5 - x * .2]])
+      g.fill()
+    }
+    g.fillStyle = DARKER
+    g.fillRect(-.4, -.4, .8, .8)
+    drawStock(g, o, .8, .8)
+  },
+  factory(g, o) {
+    polygon(g, Array.from({ length: 32 }, (_, i) => {
+      const r = i % 4 < 2 ? .74 : .6, angle = (i + .5) * Math.PI / 16
+      return [r * Math.cos(angle), r * Math.sin(angle)]
+    }))
+    body(g)
+    g.fillStyle = DARKER
+    g.fillRect(-.33, -.33, .66, .66)
+    drawStock(g, o, .66, .66)
+  },
+  container(g, o) {
+    box(g, 0, 0, .56, .7)
+    g.strokeStyle = '#8b93a1'
+    body(g)
+    drawStock(g, o, .44, .58)
+  },
+  observer(g) {
+    circle(g, 0, 0, .46)
+    body(g)
+    dot(g, .14, -.06, .2, LIT)
+  },
+  nuker(g, o) {
+    polygon(g, [[0, -1.1], [.3, -.3], [.52, .46], [-.52, .46], [-.3, -.3]])
+    body(g)
+    for (const [y, what] of [[.3, 'energy'], [.08, 'G']]) {
+      g.fillStyle = DARKER
+      g.fillRect(-.27, y - .06, .54, .12)
+      g.fillStyle = resourceColor(what)
+      g.fillRect(-.27, y - .06, .54 * part(o, what), .12)
+    }
+  },
+  powerSpawn(g, o) {
+    circle(g, 0, 0, .7)
+    body(g)
+    circle(g, 0, 0, .5)
+    g.strokeStyle = RESOURCES.power
+    body(g, DARKER)
+    dot(g, 0, 0, .38 * Math.sqrt(part(o, 'energy')), ENERGY)
+    dot(g, 0, 0, .3 * Math.sqrt(part(o, 'power')), RESOURCES.power)
+  },
+  extractor(g) {
+    for (let i = 0; i < 3; i++) {
+      g.beginPath()
+      g.arc(0, 0, .72, i * Math.PI * 2 / 3, i * Math.PI * 2 / 3 + 1.5)
+      g.stroke()
+    }
+  },
+  powerBank(g) {
+    ring(g, 8, .8, .5)
+    g.strokeStyle = RESOURCES.power
+    body(g)
+    dot(g, 0, 0, .46, RESOURCES.power)
+  },
+  invaderCore(g) {
+    ring(g, 6, .8)
+    body(g, '#3a1512')
+    ring(g, 6, .42)
+    g.fillStyle = '#ff6b4a'
+    g.fill()
+  },
+  keeperLair(g) {
+    dot(g, 0, 0, .7, '#08090b')
+    dot(g, 0, 0, .34, '#4a1c1c')
+  },
+  portal(g) {
+    drawGlow(g, '#4f7dff', 0, 0, 1.3)
+    dot(g, 0, 0, .3, '#dfe8ff')
+  },
+  terminalNode(g) {
+    g.strokeStyle = '#7fb8ff'
+    SHAPES.terminal(g, {})
+  },
+  constructionSite(g) {
+    circle(g, 0, 0, .3)
     g.globalAlpha = .7
     g.stroke()
-    g.globalAlpha = 1
-  } else if (type === 'tombstone' || type === 'ruin') {
-    g.strokeStyle = '#8b93a180'
-    g.strokeRect(x - .2, y - .25, .4, .5)
-  } else if (type === 'nuke') {
-    circle(g, x, y, 1 + Math.sin(performance.now() / 200) * .5)
-    g.strokeStyle = '#ff3355'
-    g.stroke()
-  } else if (o.resourceType) {
-    circle(g, x, y, .18)
-    g.fillStyle = o.resourceType === 'energy' ? '#ffe066' : '#e8ecf3'
-    g.fill()
-  } else {
-    const r = type === 'storage' || type === 'terminal' || type === 'powerBank' ? .6 : .38
+  },
+  tombstone(g) {
+    g.strokeStyle = '#8b93a1'
     g.beginPath()
-    g.roundRect(x - r, y - r, 2 * r, 2 * r, .15)
-    g.fill()
-    if (o.user) g.stroke()
+    g.roundRect(-.2, -.3, .4, .55, [.2, .2, 0, 0])
+    g.stroke()
+  },
+  ruin(g) {
+    g.strokeStyle = '#8b93a1'
+    polygon(g, [[-.3, .3], [-.3, -.1], [-.1, .05], [.05, -.3], [.3, -.05], [.3, .3]])
+    g.stroke()
+  },
+}
+const drawThing = (g, o) => {
+  g.save()
+  g.translate(o.x, o.y)
+  g.strokeStyle = color(o.user)
+  g.lineWidth = .1
+  g.lineCap = 'butt'
+  if (SHAPES[o.type]) SHAPES[o.type](g, o)
+  else if (o.resourceType) dot(g, 0, 0, .18, resourceColor(o.resourceType))
+  g.restore()
+}
+/** What moves between two ticks as well. */
+const drawPulse = (g, { type, x, y }) => {
+  const beat = Math.sin(performance.now() / (type === 'nuke' ? 200 : 150))
+  if (type === 'spawn') {
+    g.globalAlpha = .6 + .4 * beat
+    dot(g, x, y, .42, ENERGY)
+    g.globalAlpha = 1
+    return
   }
+  circle(g, x, y, 1 + beat * .5)
+  g.strokeStyle = '#ff3355'
+  g.lineWidth = .12
+  g.stroke()
+}
+const drawWalls = (g, all) => {
+  const path = outline(cellsOf(all.filter(o => o.type === 'constructedWall')))
+  g.fillStyle = '#4a505c'
+  g.fill(path)
+  g.strokeStyle = '#7b8392'
+  g.lineWidth = .08
+  g.stroke(path)
+}
+const drawRamparts = (g, all) => {
+  const ramparts = all.filter(o => o.type === 'rampart')
+  for (const user of new Set(ramparts.map(o => o.user))) {
+    const path = outline(cellsOf(ramparts.filter(o => o.user === user)))
+    g.fillStyle = color(user, .16)
+    g.fill(path)
+    for (const [width, alpha] of [[.34, .16], [.1, .75]]) {
+      g.strokeStyle = color(user, alpha)
+      g.lineWidth = width
+      g.stroke(path)
+    }
+  }
+}
+/** How far each shines, over the dark of the room. */
+const LIGHTS = { source: 5, controller: 5, spawn: 5, mineral: 3, deposit: 4, tower: 3.5, extension: 2, lab: 2.5, link: 2.5, storage: 4, terminal: 4, factory: 3.5, nuker: 3.5, powerSpawn: 4, observer: 2, container: 2, powerBank: 5, invaderCore: 5, portal: 4, terminalNode: 5, rampart: 2, constructionSite: 2 }
+const night = Object.assign(document.createElement('canvas'), { width: 150, height: 150 })
+const drawNight = (g, all) => {
+  const n = night.getContext('2d')
+  n.resetTransform()
+  n.globalCompositeOperation = 'copy'
+  n.fillStyle = '#05070c66'
+  n.fillRect(0, 0, 150, 150)
+  n.globalCompositeOperation = 'destination-out'
+  n.setTransform(3, 0, 0, 3, 1.5, 1.5)
+  for (const { type, x, y } of all) if (LIGHTS[type]) drawGlow(n, '#000', x, y, LIGHTS[type])
+  g.drawImage(night, -.5, -.5, 50, 50)
+  for (const o of all) if (o.type === 'source') drawGlow(g, ENERGY + '38', o.x, o.y, 2.6)
 }
 /** Both halves of an arc around `middle`, from `start` to `end` of it. */
 const arcs = (g, middle, start, end) => {
@@ -707,7 +1038,7 @@ const drawBody = (g, body) => {
 /** As the game does: energy in the middle, power around it, then the rest. */
 const drawLoad = (g, o, x, y) => {
   const { energy, power } = o.store ?? {}
-  for (const [fill, store] of [['#ffffff', o.store], ['#f41f33', power && { energy, power }], ['#ffe56d', { energy }]]) {
+  for (const [fill, store] of [['#ffffff', o.store], [RESOURCES.power, power && { energy, power }], [ENERGY, { energy }]]) {
     circle(g, x, y, .2 * fullness({ ...o, store }))
     g.fillStyle = fill
     g.fill()
@@ -847,22 +1178,25 @@ const neighbour = dx => {
 /** What stands still between two ticks. */
 const ground = document.createElement('canvas')
 const isPulsing = o => o.type === 'nuke' || o.type === 'spawn' && o.spawning
-const isLast = o => o.type === 'rampart'
-const drawGround = (g, all, things, wide) => {
-  g.imageSmoothingEnabled = false
-  const terrain = image(`assets/map/shard0/${room.name}.png`)
-  if (isReady(terrain)) g.drawImage(terrain, 0, 0, 50, 50)
-  g.globalAlpha = .4
-  for (let far = Math.ceil((wide - 1) / 2), dx = -far; dx <= far; dx++) {
-    const beside = dx && neighbour(dx) && image(`assets/map/shard0/${neighbour(dx)}.png`)
-    if (beside && isReady(beside)) g.drawImage(beside, dx * 50, 0, 50, 50)
+const drawGround = (g, all, wide, side) => {
+  g.translate(.5, .5)
+  const far = Math.ceil((wide - 1) / 2), shown = new Map([[room.name, 0]])
+  for (let dx = -far; dx <= far; dx++) if (dx && neighbour(dx)) shown.set(neighbour(dx), dx)
+  for (const name of terrains.keys()) if (!shown.has(name)) terrains.delete(name)
+  for (const [name, dx] of shown) {
+    // In steps, or a window that is resized draws them anew with every frame.
+    const terrain = terrainOf(name, Math.ceil(side / 100) * 100)
+    g.globalAlpha = dx ? .4 : 1
+    if (terrain) g.drawImage(terrain, dx * 50 - .5, -.5, 50, 50)
   }
   g.globalAlpha = 1
-  g.translate(.5, .5)
   g.textAlign = 'center'
   g.textBaseline = 'middle'
   drawRoads(g, all)
-  things.forEach(o => drawThing(g, o))
+  drawWalls(g, all)
+  all.forEach(o => drawThing(g, o))
+  drawNight(g, all)
+  drawRamparts(g, all)
 }
 let drawnAt = 0
 const drawRoom = now => {
@@ -873,9 +1207,7 @@ const drawRoom = now => {
   if (!isStale && now - drawnAt < 30) return drawNext()
   if (pulses.length || room.moves && done < 1) drawNext()
   drawnAt = now
-  const things = all.filter(o => !isCreep(o) && o.type !== 'road').sort((a, b) => isLast(a) - isLast(b))
-  // With the rampart over a spawn.
-  const pulsing = things.filter(o => pulses.some(p => isAt(p, o)))
+  const things = all.filter(o => !isCreep(o))
   const { g, width, height } = sized(roomCanvas), size = Math.min(width, height) / 50
   const fit = g => {
     g.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0)
@@ -888,7 +1220,7 @@ const drawRoom = now => {
     Object.assign(ground, { width: across, height: down })
     const g = ground.getContext('2d')
     fit(g)
-    drawGround(g, all, things.filter(o => !pulsing.includes(o)), width / size / 50)
+    drawGround(g, things, width / size / 50, 50 * size * devicePixelRatio)
   }
   g.resetTransform()
   g.drawImage(ground, 0, 0)
@@ -896,7 +1228,7 @@ const drawRoom = now => {
   g.translate(.5, .5)
   g.textAlign = 'center'
   g.textBaseline = 'middle'
-  pulsing.forEach(o => drawThing(g, o))
+  pulses.forEach(o => drawPulse(g, o))
   /** On its way from where it was, and for a moment close to what it hits or digs. */
   const place = (id, o) => {
     const was = room.before[id], { from, to } = room.turns[id], { attack, harvest } = o.actionLog ?? {}
@@ -910,7 +1242,7 @@ const drawRoom = now => {
   if (done < 1) {
     room.deaths.forEach(o => drawDeath(g, o, done))
     for (const { from, to } of room.flows) {
-      g.fillStyle = from.what === 'energy' ? '#ffe066' : '#e8ecf3'
+      g.fillStyle = resourceColor(from.what)
       drawStream(g, places[from.id] ?? from.o, places[to.id] ?? to.o, done)
     }
   }

@@ -12,6 +12,8 @@ Up to 0.2.33 all had one version, and are here.
 
 - The room of the web page draws creeps as the game does: the same order and size of the parts, no ring for
   `carry`, and what a creep holds in its middle.
+- That room also looks better: round rock and swamps, light around what stands there, ramparts and walls
+  that join, and a shape of its own for each structure, which shows what it holds.
 
 ## 1.0.0 — 2027-01-01
 
