@@ -43,7 +43,7 @@ overtick-server = { path = "overtick-server", version = "=1.1.0" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 arrow-array = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }
-axum = { version = "0.8", default-features = false, features = ["http1", "matched-path", "original-uri", "query"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "query"] }
 base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
@@ -51,7 +51,7 @@ clap = { version = "4", features = ["derive"] }
 compio = { version = "0.19", features = ["io", "macros", "net", "polling", "runtime", "signal", "time"] }
 compio-ws = { version = "0.4", features = ["rustls", "webpki-roots", "ring"] }
 cyper = { version = "0.9", default-features = false, features = ["rustls", "json"] }
-cyper-axum = { version = "0.9", features = ["ws"] }
+cyper-axum = "0.9"
 flate2 = { version = "1", default-features = false }
 fs4 = { version = "1", default-features = false }
 futures-channel = "0.3"

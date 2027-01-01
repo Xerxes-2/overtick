@@ -2738,7 +2738,6 @@ dependencies = [
  "overtick-rules",
  "overtick-runtime-v8",
  "overtick-runtime-wasm",
- "overtick-sdk",
  "overtick-types",
  "overtick-wire",
  "postcard",
