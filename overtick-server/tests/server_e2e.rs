@@ -156,6 +156,14 @@ async fn http_call(app: axum::Router, req: Request<Body>) -> (StatusCode, Value)
     let is_live = parts.uri.path().starts_with("/api/") || head.contains("\nx-token: ");
     assert_eq!(head.contains("cache-control: no-store"), is_live, "{}: {head}", parts.uri);
     let mut body_buf = resp[sep + 4..].to_vec();
+    let is_gzip = head.contains("content-encoding: gzip");
+    if is_gzip {
+        let packed = std::mem::take(&mut body_buf);
+        let mut plain = flate2::read::GzDecoder::new(packed.as_slice());
+        std::io::Read::read_to_end(&mut plain, &mut body_buf).unwrap();
+    }
+    let takes_gzip = parts.headers.contains_key("accept-encoding");
+    assert_eq!(is_gzip, takes_gzip && body_buf.len() >= 1400, "{}: {head}", parts.uri);
     let json_body: Value = if body_buf.is_empty() {
         Value::Static(simd_json::StaticNode::Null)
     } else {
@@ -4437,4 +4445,64 @@ async fn the_game_gets_the_answers_that_it_waits_for() {
         }
     }
     assert_eq!(error, "too many");
+}
+
+#[compio::test]
+async fn answers_are_compressed_for_who_takes_it() {
+    let (world, ..) = make_server_world(UserId(10));
+    let app = build_router(ServerState::new(world, None, ServerConfig::default()).unwrap());
+    let get = async |uri: &str, accepted: Option<&str>| {
+        let mut req = Request::builder().uri(uri);
+        if let Some(accepted) = accepted {
+            req = req.header("accept-encoding", accepted);
+        }
+        // Checks how the answer came.
+        http_call(app.clone(), req.body(Body::empty()).unwrap()).await.1
+    };
+    for uri in ["/api/game/room-terrain?room=W0N0&encoded=1", "/api/game/room-terrain?room=W0N0"] {
+        assert_eq!(get(uri, Some("gzip, br")).await, get(uri, None).await);
+    }
+}
+
+#[compio::test]
+async fn the_best_room_of_a_player_comes_first() {
+    let alice = UserId(10);
+    let (mut world, r1, _) = make_server_world(alice);
+    let best: RoomName = "E8N8".parse().unwrap();
+    let mut room = world.rooms[&r1].clone();
+    room.name = best;
+    for controller in &mut room.structures {
+        controller.owner = Some(alice);
+        if let StructureData::Controller { level, .. } = &mut controller.data {
+            *level = 8;
+        }
+    }
+    world.insert_room(room);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let uri = format!("/api/user/rooms?id={}", overtick_server::diff::format_user_id(alice));
+    let req = Request::builder().uri(uri);
+    let rooms = http_call(build_router(state), req.body(Body::empty()).unwrap()).await.1;
+    assert_eq!(rooms["rooms"][0], best.to_string().as_str(), "{rooms}");
+}
+
+#[compio::test]
+async fn an_upload_with_an_old_token_is_told_so() {
+    use std::io::{Read as _, Write as _};
+    let (world, ..) = make_server_world(UserId(10));
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hour = Duration::from_secs(3600);
+    compio::runtime::spawn(overtick_server::serve(state, listener, hour)).detach();
+    let upload = move || {
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let length = 3_000_000;
+        let head = format!("Host: x\r\nX-Token: old\r\nContent-Length: {length}");
+        write!(client, "POST /api/user/code HTTP/1.1\r\n{head}\r\n\r\n").unwrap();
+        client.write_all(&vec![b' '; length]).unwrap();
+        let mut answer = [0; 12];
+        client.read_exact(&mut answer).unwrap();
+        answer
+    };
+    assert_eq!(&compio::runtime::spawn_blocking(upload).await.unwrap(), b"HTTP/1.1 401");
 }

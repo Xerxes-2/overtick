@@ -17,6 +17,8 @@ Up to 0.2.33 all had one version, and are here.
 - It shows more of what happens: a creep that is born, a structure that is built or destroyed, a reaction
   in a lab, a controller that rises and a source that fills again, and how far a spawn, a construction
   site, a controller and a source are.
+- Answers are compressed for who takes gzip: the web page and the game need about a third of the
+  traffic. A proxy has nothing to add.
 - The server runs where Linux does not allow io_uring, as in Docker and Podman; it used to stop right after
   it started.
 - Clients that open connections and then do not read or send can no longer fill the memory of the server or

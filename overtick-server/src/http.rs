@@ -27,7 +27,7 @@ use crate::{
     auth,
     connections::SEND_TIMEOUT,
     diff::{format_user_id, parse_user_id},
-    gzip::{decode_gz_base64, encode_gz_base64, encode_zlib_base64},
+    gzip::{compress, decode_gz_base64, encode_gz_base64, encode_zlib_base64},
     http_extra::mount_extra_routes,
     http_game::{blocking, code_change, respond, respond_blocking},
     http_tokens::mount_token_routes,
@@ -144,6 +144,7 @@ pub fn build_router(state: ServerState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), token_middleware))
         .layer(cors)
         .layer(middleware::from_fn(uncached))
+        .layer(middleware::from_fn(compress))
         .with_state(state)
 }
 
