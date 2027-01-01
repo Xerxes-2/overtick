@@ -25,6 +25,8 @@ Up to 0.2.33 all had one version, and are here.
   64 MiB waiting to be read, who has read nothing for the longest is cut off. The server also raises its
   limit of open files, where the system lets it. It no longer speaks HTTP/2 without TLS, which nobody
   needs: a proxy talks HTTP/1.1 to it.
+- A new world has no rooms any more that are walled off from the rest. Before, about a quarter of the seeds
+  of `--sector` had some. Those seeds now give another map; your world stays as it is.
 
 ## 1.0.0 — 2027-01-01
 

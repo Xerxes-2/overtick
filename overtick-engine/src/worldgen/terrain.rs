@@ -14,7 +14,7 @@
 //! NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
 //! OF THIS SOFTWARE.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use overtick_types::{Pos, ROOM_SIZE, RoomName, Terrain, TileTerrain};
 
@@ -257,7 +257,7 @@ pub(super) fn plan_exits(seed: u64, rooms: &[RoomName]) -> BTreeMap<RoomName, Ex
         let mut fresh = Vec::new();
         let mut sealed = Vec::new();
         for (side, dx, dy) in SIDES {
-            let neighbor = RoomName::from_coords(name.wx + dx, name.wy + dy);
+            let neighbor = beside(name, dx, dy);
             match planned.get(&neighbor) {
                 None => {}
                 Some(Some(theirs)) => exits[side] = theirs[(side + 2) % 4],
@@ -280,7 +280,45 @@ pub(super) fn plan_exits(seed: u64, rooms: &[RoomName]) -> BTreeMap<RoomName, Ex
         }
         planned.insert(name, Some(exits));
     }
-    planned.into_iter().map(|(name, exits)| (name, exits.unwrap_or_default())).collect()
+    let mut planned =
+        planned.into_iter().map(|(name, exits)| (name, exits.unwrap_or_default())).collect();
+    open_pockets(seed, &mut planned);
+    planned
+}
+
+fn open_pockets(seed: u64, planned: &mut BTreeMap<RoomName, Exits>) {
+    while let Some((name, side, neighbor)) = sealed_way_out(planned) {
+        let mut rng = SplitMix64::new(mix64(room_seed(seed, name) ^ side as u64));
+        let exit = roll_exit(&mut rng);
+        for (room, side) in [(name, side), (neighbor, (side + 2) % 4)] {
+            planned.entry(room).or_default()[side] = exit;
+        }
+    }
+}
+
+fn beside(name: RoomName, dx: i16, dy: i16) -> RoomName {
+    RoomName::from_coords(name.wx + dx, name.wy + dy)
+}
+
+/// A sealed border between the rooms that can be walked to from the first and one that cannot.
+fn sealed_way_out(planned: &BTreeMap<RoomName, Exits>) -> Option<(RoomName, usize, RoomName)> {
+    let mut reached: BTreeSet<RoomName> = planned.keys().next().copied().into_iter().collect();
+    let mut queue: Vec<RoomName> = reached.iter().copied().collect();
+    while let Some(name) = queue.pop() {
+        for (side, dx, dy) in SIDES {
+            let neighbor = beside(name, dx, dy);
+            if planned[&name][side] != 0 && reached.insert(neighbor) {
+                queue.push(neighbor);
+            }
+        }
+    }
+    let borders = reached
+        .iter()
+        .flat_map(|&name| SIDES.map(|(side, dx, dy)| (name, side, beside(name, dx, dy))));
+    let mut sealed = borders.filter(|(name, side, other)| {
+        planned.contains_key(other) && !reached.contains(other) && may_seal(*name, *side, *other)
+    });
+    sealed.next()
 }
 
 /// `map.js` `_genExit`: an opening with up to two gaps.

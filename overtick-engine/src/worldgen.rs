@@ -107,16 +107,20 @@ pub const fn classify_room(room: RoomName) -> RoomKind {
     }
 }
 
+fn room_names(cfg: SectorConfig) -> Vec<RoomName> {
+    (0..cfg.height.cast_signed())
+        .flat_map(|dy| (0..cfg.width.cast_signed()).map(move |dx| (dx, dy)))
+        .map(|(dx, dy)| RoomName::from_coords(cfg.origin_wx + dx, cfg.origin_wy + dy))
+        .collect()
+}
+
 /// Generates a deterministic Screeps world covering `width × height` rooms starting at
 /// `(origin_wx, origin_wy)`, with matching inter-room exits, natural terrain, Sources,
 /// Minerals, Controllers, KeeperLairs, and active `TerminalNode`s.
 #[must_use]
 pub fn generate_sector_world(cfg: SectorConfig) -> World {
     let mut world = World::new(1);
-    let names: Vec<RoomName> = (0..cfg.height.cast_signed())
-        .flat_map(|dy| (0..cfg.width.cast_signed()).map(move |dx| (dx, dy)))
-        .map(|(dx, dy)| RoomName::from_coords(cfg.origin_wx + dx, cfg.origin_wy + dy))
-        .collect();
+    let names = room_names(cfg);
     let rooms: Vec<RoomState> = plan_exits(cfg.seed, &names)
         .into_par_iter()
         .map(|(name, exits)| generate_room(name, exits, cfg))
@@ -532,6 +536,8 @@ impl SplitMix64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use overtick_types::{ROOM_SIZE, StructureType};
 
     use super::*;
@@ -836,6 +842,28 @@ mod tests {
             assert!((0.31..0.42).contains(&mean(&walls[0])), "{}", mean(&walls[0]));
             assert!((0.15..0.3).contains(&mean(&walls[1])), "{}", mean(&walls[1]));
             assert!((0.2..0.4).contains(&sealed), "{sealed}");
+        }
+    }
+
+    #[test]
+    fn every_room_can_be_walked_to() {
+        let small = (0..400).map(|seed| (1, seed));
+        for (sectors, seed) in small.chain((0..40).map(|seed| (3, seed))) {
+            let cfg = SectorConfig::multi_sector(sectors, sectors, seed);
+            let exits = plan_exits(seed, &room_names(cfg));
+            let mut reached = BTreeSet::from([RoomName::from_coords(0, -1)]);
+            let mut queue: Vec<_> = reached.iter().copied().collect();
+            while let Some(name) = queue.pop() {
+                let sides = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+                for (side, (dx, dy)) in sides.into_iter().enumerate() {
+                    let neighbor = RoomName::from_coords(name.wx + dx, name.wy + dy);
+                    if exits[&name][side] != 0 && reached.insert(neighbor) {
+                        assert_eq!(exits[&name][side], exits[&neighbor][(side + 2) % 4]);
+                        queue.push(neighbor);
+                    }
+                }
+            }
+            assert_eq!(reached.len(), exits.len(), "{sectors}x{sectors}, seed {seed}");
         }
     }
 }
