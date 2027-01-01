@@ -92,8 +92,10 @@ async fn limit_unread(
             let chunk = chunk.map_err(io::Error::other)?;
             arrived += chunk.len();
             let time = limits.receiving + Duration::from_secs((arrived / limits.slowest) as u64);
-            let held = unread.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
-            let chunk = Bytes::from_owner(Waiting(chunk, Arc::clone(&unread)));
+            // What a chunk of one byte takes until the request is complete.
+            let size = chunk.len().max(256);
+            let held = unread.fetch_add(size, Ordering::Relaxed) + size;
+            let chunk = Bytes::from_owner(Waiting(chunk, size, Arc::clone(&unread)));
             if held > limits.unread || since.elapsed() > time {
                 return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
@@ -103,7 +105,8 @@ async fn limit_unread(
     next.run(req).await
 }
 
-struct Waiting(Bytes, Arc<AtomicUsize>);
+/// Counted with this size.
+struct Waiting(Bytes, usize, Arc<AtomicUsize>);
 
 impl AsRef<[u8]> for Waiting {
     fn as_ref(&self) -> &[u8] {
@@ -113,7 +116,7 @@ impl AsRef<[u8]> for Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.1.fetch_sub(self.0.len(), Ordering::Relaxed);
+        self.2.fetch_sub(self.1, Ordering::Relaxed);
     }
 }
 
@@ -145,8 +148,9 @@ async fn limit_unsent(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     parts.headers.insert(header::CONTENT_LENGTH, body.len().into());
-    unsent.fetch_add(body.len(), Ordering::Relaxed);
-    let mut rest = Bytes::from_owner(Waiting(body, unsent));
+    let size = body.len();
+    unsent.fetch_add(size, Ordering::Relaxed);
+    let mut rest = Bytes::from_owner(Waiting(body, size, unsent));
     let chunks = std::iter::from_fn(move || {
         (!rest.is_empty()).then(|| Ok::<_, Infallible>(rest.split_to(CHUNK.min(rest.len()))))
     });

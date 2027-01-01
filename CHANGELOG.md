@@ -24,10 +24,11 @@ Up to 0.2.33 all had one version, and are here.
   it started.
 - Clients that open connections and then do not read or send can no longer fill the memory of the server or
   take every connection: one that does nothing ends after 150 seconds, one that does not read its answer
-  after 30. Over 1024 connections one that is idle ends, first those that never asked for anything. With
-  64 MiB waiting to be read, who has read nothing for the longest is cut off. The server also raises its
-  limit of open files, where the system lets it. It no longer speaks HTTP/2 without TLS, which nobody
-  needs: a proxy talks HTTP/1.1 to it.
+  after 30. Over 1024 connections one that is idle ends, first those that never asked for anything. With 64
+  MiB waiting to be read, who has read nothing for the longest is cut off. Who has not signed in can send 64
+  KiB in one request instead of 8 MiB, and one that arrives at less than 8 KiB a second ends after two
+  minutes. The server also raises its limit of open files, where the system lets it. It no longer speaks
+  HTTP/2 without TLS, which nobody needs: a proxy talks HTTP/1.1 to it.
 - A new world has no rooms any more that are walled off from the rest. Before, about a quarter of the seeds
   of `--sector` had some. Those seeds now give another map; your world stays as it is.
 - With `--director` an invader stronghold comes to every sector without one within 100 ticks, as on the

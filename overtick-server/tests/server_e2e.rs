@@ -4495,14 +4495,20 @@ async fn an_upload_with_an_old_token_is_told_so() {
     let hour = Duration::from_secs(3600);
     compio::runtime::spawn(overtick_server::serve(state, listener, hour)).detach();
     let upload = move || {
-        let mut client = std::net::TcpStream::connect(addr).unwrap();
-        let length = 3_000_000;
-        let head = format!("Host: x\r\nX-Token: old\r\nContent-Length: {length}");
-        write!(client, "POST /api/user/code HTTP/1.1\r\n{head}\r\n\r\n").unwrap();
-        client.write_all(&vec![b' '; length]).unwrap();
-        let mut answer = [0; 12];
-        client.read_exact(&mut answer).unwrap();
-        answer
+        let chunk = format!("{:x}\r\n", 3_000_000);
+        [
+            ("Content-Length: 3000000", "", ""),
+            ("Transfer-Encoding: chunked", &chunk, "\r\n0\r\n\r\n"),
+        ]
+        .map(|(length, start, end)| {
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            let head = format!("Host: x\r\nX-Token: old\r\n{length}\r\n\r\n");
+            let body = " ".repeat(3_000_000);
+            write!(client, "POST /api/user/code HTTP/1.1\r\n{head}{start}{body}{end}").unwrap();
+            let mut answer = [0; 12];
+            client.read_exact(&mut answer).unwrap();
+            answer
+        })
     };
-    assert_eq!(&compio::runtime::spawn_blocking(upload).await.unwrap(), b"HTTP/1.1 401");
+    assert_eq!(compio::runtime::spawn_blocking(upload).await.unwrap(), [*b"HTTP/1.1 401"; 2]);
 }

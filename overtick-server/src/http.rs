@@ -5,7 +5,7 @@ use std::{
 
 use axum::{
     Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
@@ -37,6 +37,8 @@ use crate::{
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Of who has not signed in: enough for the forms that do that.
+const MAX_ANONYMOUS_BODY_BYTES: usize = 64 * 1024;
 /// Whom HTTP Basic Auth named; only `token_middleware` sets it.
 const BASIC_USER: HeaderName = HeaderName::from_static("x-overtick-basic-user");
 /// Clients send only sign-ins and channel names.
@@ -140,7 +142,7 @@ pub fn build_router(state: ServerState) -> Router {
     let router = mount_leaderboard_routes(router, state.config().enable_season12);
     let router = crate::web_page::mount_web_page_routes(router);
     crate::map_tiles::mount_map_tile_routes(router)
-        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(state.clone(), limit_body))
         .layer(middleware::from_fn_with_state(state.clone(), token_middleware))
         .layer(cors)
         .layer(middleware::from_fn(uncached))
@@ -198,6 +200,31 @@ async fn token_middleware(
         resp.headers_mut().insert("x-token", hv);
     }
     resp
+}
+
+async fn limit_body(State(state): State<ServerState>, mut req: Request, next: Next) -> Response {
+    if extract_auth_user(&state, req.headers()).is_some() {
+        DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES).apply(&mut req);
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let (mut chunks, mut body, mut length) = (body.into_data_stream(), Vec::new(), 0);
+    while let Some(chunk) = chunks.next().await {
+        let Ok(chunk) = chunk else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        length += chunk.len();
+        if length <= MAX_ANONYMOUS_BODY_BYTES {
+            body.extend_from_slice(&chunk);
+        } else if length > MAX_HTTP_BODY_BYTES {
+            break;
+        }
+    }
+    // An upload with an old token, and most clients read no answer before they have sent everything.
+    if length > MAX_ANONYMOUS_BODY_BYTES {
+        return unauthorized();
+    }
+    next.run(Request::from_parts(parts, Body::from(body))).await
 }
 
 fn extract_query_token(query: Option<&str>) -> Option<String> {
