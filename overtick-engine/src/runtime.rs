@@ -670,6 +670,7 @@ struct SimUserStorage {
     default_public_segment: Option<u8>,
     foreign_request: Option<(String, Option<u8>)>,
     last_visuals: BTreeMap<String, String>,
+    last_logs: Vec<String>,
 }
 
 /// Multi-user headless simulation runner driving seated native Rust bots at microsecond speed.
@@ -737,6 +738,12 @@ impl SimRunner {
     #[must_use]
     pub fn last_visuals(&self, user: UserId) -> Option<&BTreeMap<String, String>> {
         self.storage.get(&user).map(|s| &s.last_visuals)
+    }
+
+    /// What the bot logged in the last tick.
+    #[must_use]
+    pub fn last_logs(&self, user: UserId) -> &[String] {
+        self.storage.get(&user).map_or(&[], |s| s.last_logs.as_slice())
     }
 
     pub fn with_rule_mod(mut self, rule_mod: Box<dyn RuleMod>) -> Self {
@@ -807,6 +814,7 @@ impl SimRunner {
             st.foreign_request = (!u.is_empty()).then_some((u, id));
         }
         st.last_visuals = out.visuals;
+        st.last_logs = out.logs;
     }
 
     /// Returns the processor codes for queued intents, excluding calls rejected by [`IntentSink`].

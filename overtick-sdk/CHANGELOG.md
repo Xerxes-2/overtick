@@ -8,5 +8,6 @@ version rises when you have to act.
 - `SectorConfig` makes no rooms any more that are walled off from the rest, so about a quarter of the seeds
   give another map.
 - `DirectorConfig` looks for sectors without a stronghold every 100 ticks instead of 50,000, as officially.
+- New: `SimRunner::last_logs` has what a bot logged in the last tick.
 
 Up to 0.2.33 the changes are in [the changelog of the server](/CHANGELOG.md).
