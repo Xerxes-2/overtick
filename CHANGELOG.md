@@ -2,6 +2,17 @@
 
 What a bot or a server owner has to change, newest first.
 
+## Unreleased
+
+**Servers**
+
+- With many `.wasm` bots a tick is shorter, as JavaScript bots no longer wait until all of those are done.
+
+**Tests and simulators**
+
+- `overtick-runtime-v8`: `V8BotWorker::start_owned_snapshot` and `RunningTick` are gone; call
+  `run_owned_snapshot_full` on a thread of your own.
+
 ## 0.2.31 — 2027-01-01
 
 **Servers**

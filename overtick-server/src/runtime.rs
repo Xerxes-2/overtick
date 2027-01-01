@@ -32,8 +32,8 @@ use overtick_engine::{
 };
 use overtick_rules::has_open_exit_border;
 use overtick_runtime_v8::{
-    ForeignSegment, JsModule, RunningTick, V8BotInstance, V8BotWorker, V8Error, V8SandboxConfig,
-    V8TickResult, WorkerCommand,
+    ForeignSegment, JsModule, V8BotInstance, V8BotWorker, V8Error, V8SandboxConfig, V8TickResult,
+    WorkerCommand,
 };
 use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
 use overtick_types::{
@@ -51,7 +51,7 @@ use perf::{BotRun, BotRuns, PerfLog, TickClock};
 use rayon::prelude::*;
 use saving::PeriodicSave;
 use segments::{SegmentCalls, Segments};
-use shared_world::SharedWorld;
+use shared_world::{AllTerrains, SharedWorld};
 use simd_json::{OwnedValue as Value, owned::Object as Map, prelude::*};
 use thiserror::Error;
 use tokens::{AuthToken, EXPOSED};
@@ -2343,49 +2343,65 @@ impl ServerState {
             controller_structures: BTreeMap::new(),
         };
         let unsynced = self.inner.segments.write().map_or_default(|mut s| s.take_unsynced());
-        let mut local = Vec::new();
-        let local_count = bots.values().filter(|b| !matches!(b, SeatedBot::V8(_))).count();
-        let mut v8_bots = V8Bots::beside(local_count);
         let mut in_sight = world.rooms_in_sight();
+        let mut ready = Vec::with_capacity(bots.len());
         for (&user, seated) in bots.iter_mut() {
             let in_sight = in_sight.remove(&user).unwrap_or_default();
-            let SeatedBot::V8(worker) = seated else {
-                local.push((user, seated, in_sight));
-                continue;
-            };
-            let written = unsynced.range((user, 0)..=(user, u8::MAX));
-            let updates: BTreeMap<_, _> =
-                written.map(|&(_, id)| (id, self.get_user_segment(user, id))).collect();
-            if !updates.is_empty() {
-                worker.sync_segment_updates(updates, None);
+            if let SeatedBot::V8(worker) = seated {
+                let written = unsynced.range((user, 0)..=(user, u8::MAX));
+                let updates: BTreeMap<_, _> =
+                    written.map(|&(_, id)| (id, self.get_user_segment(user, id))).collect();
+                if !updates.is_empty() {
+                    worker.sync_segment_updates(updates, None);
+                }
+                if self.is_resting(user, batch) {
+                    continue;
+                }
             }
-            if self.is_resting(user, batch) {
-                continue;
-            }
-            let mem = self.raw_memory(user);
-            let snapshot =
-                WorldSnapshot::for_user_seeing(&world, user, &mem, in_sight).with_rules(&rules);
-            let input = V8TickInput {
-                user,
-                tick_snap: snapshot.to_tick_snapshot(),
-                terrains: Arc::clone(terrains.get_or_init(|| Arc::new(snapshot.all_terrains()))),
-                cmds: self.take_console_queue(user),
-                foreign: self.resolve_foreign_segment(&world, user),
-                mem,
-            };
-            v8_bots.start(worker, input);
+            ready.push((user, seated, in_sight));
         }
-        // Collected in user order, whichever bot finishes first.
-        let outcomes: Vec<_> = local
+        // A thread waits for its JS bot, so that every bot has a CPU: Windows bills them by wall
+        // clock, and `JsRests` counts the time that they wait for one.
+        let outcomes: Vec<_> = ready
             .into_par_iter()
+            .with_max_len(1)
             .map(|(user, seated, in_sight)| {
-                (user, self.run_local_bot(&world, &rules, user, in_sight, seated))
+                let run = if let SeatedBot::V8(worker) = seated {
+                    self.run_v8_bot(&world, &terrains, &rules, user, in_sight, worker)
+                } else {
+                    self.run_local_bot(&world, &rules, user, in_sight, seated)
+                };
+                (user, run)
             })
             .collect();
         for (user, (mem_len, outcome)) in outcomes {
             record_metered_outcome(batch, user, mem_len, outcome);
         }
-        v8_bots.finish(batch);
+    }
+
+    /// As [`Self::run_local_bot`], in the process of the bot.
+    fn run_v8_bot(
+        &self,
+        world: &World,
+        terrains: &AllTerrains,
+        rules: &overtick_types::ServerRules,
+        user: UserId,
+        in_sight: BTreeSet<RoomName>,
+        worker: &V8BotWorker,
+    ) -> (usize, BotRunOutcome) {
+        let mem = self.raw_memory(user);
+        let mem_len_before = mem.len();
+        let snapshot =
+            WorldSnapshot::for_user_seeing(world, user, &mem, in_sight).with_rules(rules);
+        let result = worker.run_owned_snapshot_full(
+            snapshot.to_tick_snapshot(),
+            Arc::clone(terrains.get_or_init(|| Arc::new(snapshot.all_terrains()))),
+            mem,
+            self.take_console_queue(user),
+            self.resolve_foreign_segment(world, user),
+        );
+        let outcome = v8_result_to_outcome(result);
+        (outcome.output.raw_memory.as_ref().map_or(mem_len_before, Vec::len), outcome)
     }
 
     /// Runs a Wasm or native bot; also returns the length of its `Memory` afterwards.
@@ -3262,15 +3278,6 @@ fn merge_visuals(dest: &mut BTreeMap<String, String>, incoming: BTreeMap<String,
     }
 }
 
-struct V8TickInput {
-    user: UserId,
-    tick_snap: overtick_types::TickSnapshot,
-    terrains: Arc<BTreeMap<RoomName, overtick_types::Terrain>>,
-    mem: Vec<u8>,
-    cmds: Vec<String>,
-    foreign: Option<ForeignSegment>,
-}
-
 fn decode_json_entries(entries: Vec<(UserId, String)>) -> BTreeMap<UserId, Value> {
     entries
         .into_iter()
@@ -3455,76 +3462,6 @@ fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0u64, |d| d.as_millis() as u64)
-}
-
-struct RunningV8Bot {
-    user: UserId,
-    mem_len_before: usize,
-    tick: Result<RunningTick, V8Error>,
-}
-
-/// Leaves a CPU to every bot, as Windows bills them by wall clock and [`JsRests`] counts the time
-/// that they wait for one. Results are recorded in user order, whichever bot finishes first.
-struct V8Bots<'a> {
-    cpus: usize,
-    running: VecDeque<RunningV8Bot>,
-    waiting: VecDeque<(&'a V8BotWorker, V8TickInput)>,
-}
-
-impl<'a> V8Bots<'a> {
-    fn beside(others: usize) -> Self {
-        Self {
-            cpus: rayon::current_num_threads().saturating_sub(others),
-            running: VecDeque::new(),
-            waiting: VecDeque::new(),
-        }
-    }
-
-    fn start(&mut self, worker: &'a V8BotWorker, input: V8TickInput) {
-        self.waiting.push_back((worker, input));
-        self.fill();
-    }
-
-    fn fill(&mut self) {
-        while self.running.len() < self.cpus
-            && let Some((worker, input)) = self.waiting.pop_front()
-        {
-            self.running.push_back(start_v8_bot(worker, input));
-        }
-    }
-
-    /// The others are done.
-    fn finish(mut self, batch: &mut BotTickBatch) {
-        self.cpus = rayon::current_num_threads();
-        self.fill();
-        while let Some(bot) = self.running.pop_front() {
-            finish_v8_bot(bot, batch);
-            self.fill();
-        }
-    }
-}
-
-fn start_v8_bot(worker: &V8BotWorker, input: V8TickInput) -> RunningV8Bot {
-    RunningV8Bot {
-        user: input.user,
-        mem_len_before: input.mem.len(),
-        tick: worker.start_owned_snapshot(
-            input.tick_snap,
-            input.terrains,
-            input.mem,
-            input.cmds,
-            input.foreign,
-        ),
-    }
-}
-
-/// The worker applies official bucket accounting (`cpu_bucket_after_run`/`_after_skip`);
-/// its signed bucket is mirrored into `UserState` for `Game.cpu.bucket` and persistence.
-fn finish_v8_bot(bot: RunningV8Bot, batch: &mut BotTickBatch) {
-    let user = bot.user;
-    let outcome = v8_result_to_outcome(bot.tick.and_then(RunningTick::wait));
-    let mem_len = outcome.output.raw_memory.as_ref().map_or(bot.mem_len_before, Vec::len);
-    record_metered_outcome(batch, user, mem_len, outcome);
 }
 
 fn record_metered_outcome(

@@ -3786,8 +3786,19 @@ impl overtick_engine::Bot for Napping {
     }
 }
 
+struct Idle;
+
+impl overtick_engine::Bot for Idle {
+    fn tick(
+        &mut self,
+        _: &overtick_engine::WorldSnapshot<'_>,
+        _: &mut overtick_engine::IntentSink<'_>,
+    ) {
+    }
+}
+
 #[test]
-fn js_bots_overlap_the_others_if_each_has_a_cpu() {
+fn js_bots_do_not_wait_until_all_others_are_done() {
     let js_user = UserId(1);
     let (world, ..) = make_server_world(js_user);
     let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
@@ -3797,6 +3808,7 @@ fn js_bots_overlap_the_others_if_each_has_a_cpu() {
     state.upload_user_js(js_user, &[("main".to_owned(), source.to_owned())].into()).unwrap();
     let other = std::sync::Arc::default();
     state.seat_native_bot(UserId(11), "bob", Box::new(Napping(std::sync::Arc::clone(&other))));
+    state.seat_native_bot(UserId(12), "carol", Box::new(Idle));
     for (cpus, overlap) in [(1, false), (2, true)] {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(cpus).build().unwrap();
         pool.install(|| state.step_once());

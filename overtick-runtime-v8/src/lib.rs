@@ -21,4 +21,4 @@ pub use config::{
 };
 #[cfg(unix)]
 pub use process::serve_bot;
-pub use sandbox::{RunningTick, V8BotInstance, V8BotWorker};
+pub use sandbox::{V8BotInstance, V8BotWorker};

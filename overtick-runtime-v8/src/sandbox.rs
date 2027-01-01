@@ -504,25 +504,6 @@ impl V8BotWorker {
         console_cmds: Vec<String>,
         foreign_segment: Option<ForeignSegment>,
     ) -> Result<V8TickResult, V8Error> {
-        self.start_owned_snapshot(
-            tick_snapshot,
-            terrains,
-            raw_memory,
-            console_cmds,
-            foreign_segment,
-        )?
-        .wait()
-    }
-
-    /// Starts the tick on the worker's thread, so that several bots can run at once.
-    pub fn start_owned_snapshot(
-        &self,
-        tick_snapshot: TickSnapshot,
-        terrains: Arc<BTreeMap<RoomName, Terrain>>,
-        raw_memory: Vec<u8>,
-        console_cmds: Vec<String>,
-        foreign_segment: Option<ForeignSegment>,
-    ) -> Result<RunningTick, V8Error> {
         let Some(ref tx) = self.tx else {
             return Err(V8Error::Runtime("v8 worker closed".to_owned()));
         };
@@ -536,17 +517,7 @@ impl V8BotWorker {
             reply_tx,
         ))))
         .map_err(|_| V8Error::Runtime("v8 worker channel closed".to_owned()))?;
-        Ok(RunningTick(reply_rx))
-    }
-}
-
-/// A tick started by [`V8BotWorker::start_owned_snapshot`].
-#[derive(Debug)]
-pub struct RunningTick(mpsc::Receiver<Result<V8TickResult, V8Error>>);
-
-impl RunningTick {
-    pub fn wait(self) -> Result<V8TickResult, V8Error> {
-        self.0.recv().map_err(|_| V8Error::Runtime("v8 worker dropped response".to_owned()))?
+        reply_rx.recv().map_err(|_| V8Error::Runtime("v8 worker dropped response".to_owned()))?
     }
 }
 
