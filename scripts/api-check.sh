@@ -5,9 +5,15 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-baseline="$(git describe --tags --abbrev=0 --match 'overtick-sdk-v*')"
-echo "baseline $baseline"
+check() {
+  local baseline="$1"; shift
+  echo "baseline $baseline: $*"
+  cargo semver-checks --baseline-rev "$baseline" "${@/#/--package=}"
+}
 # `overtick-types` and `overtick-pathfinder` by name: a break there does not show in the SDK's
 # re-exports.
-cargo semver-checks --baseline-rev "$baseline" \
-  -p overtick-types -p overtick-pathfinder -p overtick-engine -p overtick-sdk
+check "$(git describe --tags --abbrev=0 --match 'overtick-sdk-v*')" \
+  overtick-types overtick-pathfinder overtick-sdk
+# A release of the SDK is one of the engine too.
+check "$(git describe --tags --abbrev=0 --match 'overtick-engine-v*' --match 'overtick-sdk-v*')" \
+  overtick-engine

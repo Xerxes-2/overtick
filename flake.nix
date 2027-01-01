@@ -78,6 +78,7 @@
             lib.elem key [
               "package.version"
               "workspace.package.version"
+              "dependencies.overtick-engine.version"
             ]
             || (lib.hasPrefix "workspace.dependencies.overtick-" key && lib.hasSuffix ".version" key);
           dependencies = craneLib.buildDepsOnly (

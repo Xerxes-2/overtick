@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prints the changelog section of a tag; fails if the tag, version and changelog disagree, or if
-# the server at the tag needs a library that is not released.
+# what is at the tag needs crates that are not released.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -9,25 +9,38 @@ version="${tag##*v}"
 repo="https://github.com/${GITHUB_REPOSITORY:-Xerxes-2/overtick}"
 
 declared() {
-  git show "$tag:$1" | awk -F'"' -v table="[$2]" '/^\[/ { on = $0 == table } on && /^version *=/ { print $2 }'
+  git show "${3:-$tag}:$1" | awk -F'"' -v table="[$2]" '/^\[/ { on = $0 == table } on && /^version *=/ { print $2 }'
 }
-library="$(declared Cargo.toml workspace.package)"
+# Users get these from crates.io, whatever this repository holds.
+released() {
+  git diff --exit-code --stat "$1" "$tag" -- "${@:2}" ':!*/tests/*' ':!*_tests.rs' ':!*.md' >&2 || {
+    echo "$1 is not what $tag holds: release it first" >&2
+    exit 1
+  }
+}
+sdk="$(declared Cargo.toml workspace.package)"
+engine="$(declared overtick-engine/Cargo.toml package)"
 case "$tag" in
-  overtick-sdk-v*) changelog=overtick-sdk/CHANGELOG.md found="$library" ;;
+  overtick-sdk-v*) changelog=overtick-sdk/CHANGELOG.md found="$sdk" ;;
+  overtick-engine-v*)
+    changelog=overtick-engine/CHANGELOG.md found="$engine"
+    released "overtick-sdk-v$sdk" overtick-{types,rules,pathfinder}
+    ;;
   v*)
     changelog=CHANGELOG.md
     found="$(for crate in overtick{,-server,-runtime-v8,-runtime-wasm}; do
       declared "$crate/Cargo.toml" package
     done | sort -u | xargs)"
-    # Users get the library from crates.io, whatever this repository holds.
-    git diff --exit-code --stat "overtick-sdk-v$library" "$tag" -- \
-      overtick-{types,rules,wire,pathfinder,engine,sdk} ':!*/tests/*' ':!*_tests.rs' ':!*.md' >&2 || {
-      echo "the library changed since overtick-sdk-v$library: release it first" >&2
-      exit 1
-    }
+    released "overtick-sdk-v$sdk" overtick-{types,rules,wire,pathfinder,sdk}
+    released "overtick-engine-v$engine" overtick-engine
     ;;
   *) echo "$tag is no release" >&2; exit 1 ;;
 esac
+# Cargo refuses an SDK beside an engine that was released with other `overtick-types`.
+if [ "$(declared Cargo.toml workspace.package "overtick-engine-v$engine")" != "$sdk" ]; then
+  echo "overtick-engine-v$engine is not released with overtick-types $sdk" >&2
+  exit 1
+fi
 if [ "$found" != "$version" ]; then
   echo "$tag holds version $found" >&2
   exit 1

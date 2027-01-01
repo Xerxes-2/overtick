@@ -23,7 +23,7 @@ exclude = [
 ]
 
 [workspace.package]
-# Of the library; the crates of the server name theirs.
+# Of the SDK and what it is made of; the engine and the crates of the server name theirs.
 version = "0.2.33"
 edition = "2024"
 license = "MIT"

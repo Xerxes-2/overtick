@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ["v*", "overtick-sdk-v*"]
+    tags: ["v*", "overtick-sdk-v*", "overtick-engine-v*"]
   # To try again, should the run of a tag fail.
   workflow_dispatch:
     inputs:

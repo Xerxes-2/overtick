@@ -3,7 +3,8 @@
 What the owner of a server or of a JavaScript bot has to change, newest first. The first number of a
 version rises when you or your players have to act, the second with something new, the third with fixes.
 
-Rust bots, simulators and `overtick-blackbox` have [a changelog of their own](/overtick-sdk/CHANGELOG.md).
+Rust bots and `overtick-blackbox` have [a changelog of their own](/overtick-sdk/CHANGELOG.md), and so have
+[simulators](/overtick-engine/CHANGELOG.md).
 Up to 0.2.33 all had one version, and are here.
 
 ## Unreleased
@@ -39,6 +40,7 @@ Up to 0.2.33 all had one version, and are here.
   before its last save, which lost up to 20 ticks. Under `nohup` it goes on, as before.
 - In the game "Random Room" and a new email address work, the market's history has dates with the newest
   first, and the limits of construction sites and flags are explained.
+- A `.wasm` bot without `bridge.js` learns whether a room is normal or closed, as a JavaScript bot does.
 - The map no longer shows the pictures of the world before `new-world`.
 - A database that is in use, a `--history-dir` that cannot be made and `overtick admin` run by another
   system user are named in the error. `resume` and `new-world` say what the world still waits for.

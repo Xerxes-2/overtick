@@ -1,6 +1,6 @@
 [package]
 name = "overtick-pathfinder"
-description = "Screeps' PathFinder in pure Rust, with the official results"
+description = "Screeps' PathFinder in pure Rust, with the official results (internal to `overtick-sdk` and `overtick-engine`)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

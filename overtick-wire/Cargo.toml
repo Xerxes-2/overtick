@@ -1,6 +1,6 @@
 [package]
 name = "overtick-wire"
-description = "Binary format between an overtick host and a WASM bot"
+description = "Binary format between an overtick host and a WASM bot (internal to `overtick-sdk` and `overtick`)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

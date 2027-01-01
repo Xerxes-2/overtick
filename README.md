@@ -200,7 +200,7 @@ cargo run --release -p overtick-blackbox --features replay -- diff \
 ---
 
 What to change when you upgrade: [for servers and JavaScript bots](/CHANGELOG.md),
-[for Rust bots and simulators](/overtick-sdk/CHANGELOG.md).
+[for Rust bots](/overtick-sdk/CHANGELOG.md), [for simulators](/overtick-engine/CHANGELOG.md).
 
 Contributing: [ARCHITECTURE.md](/ARCHITECTURE.md) has the design, and
 [AGENTS.md](/AGENTS.md#shipping-a-change) how a change is reviewed, checked and

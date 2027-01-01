@@ -1,18 +1,18 @@
 # Changelog
 
-What changes for Rust bots, simulators and `overtick-blackbox`, newest first. Before 1.0 the second number of a
-version rises when you have to act.
+What changes for Rust bots and `overtick-blackbox`, newest first. Before 1.0 the second number of a version
+rises when you have to act. Simulators also have [that of the engine](/overtick-engine/CHANGELOG.md).
 
 ## Unreleased
 
-- `SectorConfig` makes no rooms any more that are walled off from the rest, so about a quarter of the seeds
-  give another map.
-- `DirectorConfig` looks for sectors without a stronghold every 100 ticks instead of 50,000, as officially.
+- `overtick-engine` has versions of its own, and the feature `native` takes any newer one that fits: nothing
+  has to change, and bots get no more releases that only matter to simulators.
 - `CreepCmd::move_towards` walks as official `moveTo`: it gets through exits instead of turning back at them,
   goes around creeps, portals and sources, prefers roads and searches further for another room. It is `Ok`
   where the creep already is in range.
-- `WorldView::room_status` is `Normal` or `Closed` in a simulator and for a raw `.wasm` too, where it was `None`.
-- New: `SimRunner::last_logs` has what a bot logged in the last tick.
+- `WorldView::room_status` is `Normal` or `Closed` in a simulator, where it was `None`; for a raw `.wasm` too on
+  a server newer than 1.0.0.
+- New in `types`: `RoomState::path_obstacles`, `RoomStatusInfo::shown` and `constants::MARKET_DAY_TICKS`.
 - `bridge.js`: a wall that will vanish has its `decay_time`, and a bot that started without a room learns its
   own name.
 - `overtick-blackbox`: output can go to `head`; `query` names the shards there are if it has none of that name;

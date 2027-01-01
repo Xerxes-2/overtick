@@ -34,8 +34,8 @@ sentence, one place for a fact to two, and short reports to long ones.
 - Only `ARCHITECTURE.md`, `AGENTS.md`, `README.md`, and `CHANGELOG.md` live at
   root unless asked.
 - What the owner of a server or of a JavaScript bot has to change goes in `CHANGELOG.md`
-  with the change; for Rust bots, simulators and `overtick-blackbox` it is
-  `overtick-sdk/CHANGELOG.md`.
+  with the change; for Rust bots and `overtick-blackbox` it is
+  `overtick-sdk/CHANGELOG.md`, for simulators `overtick-engine/CHANGELOG.md`.
 
 ## Verification & Gates
 
@@ -83,4 +83,5 @@ to ship.
    not a condition.
 5. Release (tag, crates.io) only when asked, and only the line that changed
    (`ARCHITECTURE.md` §1). `./scripts/release-notes.sh TAG` must pass on the local tag
-   before it is pushed.
+   before it is pushed; the tags of the SDK and its engine need each other, so push both
+   at once.

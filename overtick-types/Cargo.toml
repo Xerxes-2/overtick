@@ -1,6 +1,6 @@
 [package]
 name = "overtick-types"
-description = "Screeps game types, constants and rule arithmetic for overtick"
+description = "Screeps game types, constants and rule arithmetic (internal to `overtick-sdk` and `overtick-engine`)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

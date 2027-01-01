@@ -59,11 +59,15 @@ What outside code may lean on, by reader:
   These may change, with the replacement named in the changelog.
 - Every other crate, and the SDK's hidden `wire` and `wasm_abi`, is internal.
 
-Two lines of versions, so that each reader sees only releases that matter:
+Three lines of versions, so that each reader sees only releases that matter:
 
-- **Library**: `overtick-types`, `-rules`, `-wire`, `-pathfinder`, `-engine` and
-  `-sdk`, tagged `overtick-sdk-v*`. Before 1.0 a break raises the minor version;
+- **SDK**: `overtick-sdk`, `-types`, `-rules`, `-wire` and `-pathfinder`, tagged
+  `overtick-sdk-v*`. Before 1.0 a break raises the minor version;
   `scripts/api-check.sh` compares with the last tag.
+- **Engine**: `overtick-engine`, tagged `overtick-engine-v*`, by the same rule. Both
+  need the same `overtick-types`, so a release of the SDK releases the engine too. The
+  engine goes alone if nothing below it changed; if it broke, the SDK follows, whose
+  requirement is the only one without `=`.
 - **Server**: `overtick`, `overtick-server` and the two runtimes, tagged `v*`. The
   major version says that an owner or the players have to act, the minor one that
   something is new. The Rust API of these crates follows no such rule.
