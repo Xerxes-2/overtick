@@ -8,6 +8,9 @@ version rises when you have to act.
 - `SectorConfig` makes no rooms any more that are walled off from the rest, so about a quarter of the seeds
   give another map.
 - `DirectorConfig` looks for sectors without a stronghold every 100 ticks instead of 50,000, as officially.
+- `CreepCmd::move_towards` walks as official `moveTo`: it gets through exits instead of turning back at them,
+  goes around creeps, portals and sources, prefers roads and searches further for another room. It is `Ok`
+  where the creep already is in range.
 - `WorldView::room_status` is `Normal` or `Closed` in a simulator and for a raw `.wasm` too, where it was `None`.
 - New: `SimRunner::last_logs` has what a bot logged in the last tick.
 

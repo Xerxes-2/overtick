@@ -153,6 +153,27 @@ impl RoomState {
         self.creeps.iter().any(|c| c.pos == pos && (!my_safe_mode || c.owner == builder))
     }
 
+    /// What official `Room.findPath` goes around for `user`.
+    pub fn path_obstacles(&self, user: UserId, time: u32) -> impl Iterator<Item = Pos> + '_ {
+        let blocks = move |s: &&Structure| {
+            !s.is_walkable_for(user) || s.structure_type() == StructureType::Portal
+        };
+        let structures = self.structures.iter().filter(blocks).map(|s| s.pos);
+        let sites =
+            self.sites.iter().filter(move |s| s.owner == user && s.structure_type.is_obstacle());
+        let others_block = self.safe_mode_owner(time) != Some(user);
+        let creeps = self.creeps.iter().map(|c| (c.owner, c.pos));
+        let units = creeps.chain(self.power_creeps.iter().map(|c| (c.owner, c.pos)));
+        let units = units.filter(move |&(owner, _)| others_block || owner == user);
+        structures
+            .chain(sites.map(|s| s.pos))
+            .chain(units.map(|(_, pos)| pos))
+            .chain(self.sources.iter().map(|s| s.pos))
+            .chain(self.minerals.iter().map(|m| m.pos))
+            .chain(self.deposits.iter().map(|d| d.pos))
+            .chain(self.unknown_obstacles.iter().copied())
+    }
+
     #[must_use]
     pub fn controller(&self) -> Option<&Structure> {
         self.structures.iter().find(|s| s.structure_type() == StructureType::Controller)

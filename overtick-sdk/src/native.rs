@@ -287,8 +287,11 @@ impl<B: ScreepsBot> Bot for NativeBotAdapter<B> {
 
 #[cfg(test)]
 mod tests {
-    use overtick_engine::{UnlimitedMeter, World};
-    use overtick_types::{Color, OrderType, Pos, ResourceType, RoomStatusKind};
+    use overtick_engine::{SimRunner, UnlimitedMeter, World};
+    use overtick_types::{
+        BodyPartType, Color, Creep, OrderType, Pos, ResourceType, RoomState, RoomStatusKind,
+        Source, Store, Structure, StructureData, TileTerrain,
+    };
 
     use super::*;
 
@@ -325,5 +328,128 @@ mod tests {
         assert_eq!(out.flush(), [IntentRefusal { index: 1, code: ErrorCode::NotFound }]);
         let order = out.market().create_order(OrderType::Buy, ResourceType::Energy, 1, 0, home);
         assert_eq!(order, Err(ErrorCode::InvalidArgs));
+    }
+
+    struct Walker(RoomName, Pos, u32);
+    impl crate::ScreepsBot for Walker {
+        fn tick(&mut self, world: &WorldView<'_>, out: &mut TickOut<'_>) {
+            let creep = world.my_creeps().find(|c| c.name() == "walker").unwrap();
+            let moved = out.creep(creep).move_towards(world, self.0, self.1, self.2);
+            out.log(&format!("{moved:?}"));
+        }
+    }
+
+    const ME: UserId = UserId(1);
+
+    /// Where a creep gets from (20, 20) of the first room in `ticks`.
+    fn walk(rooms: Vec<RoomState>, to: (RoomName, Pos), range: u32, ticks: u32) -> (RoomName, Pos) {
+        let id = ObjId::from_u64(5);
+        let mut world = World::new(1);
+        let home = rooms[0].name;
+        rooms.into_iter().for_each(|r| world.insert_room(r));
+        world.rooms.get_mut(&home).unwrap().creeps.push(creep(5, "walker", ME, 20));
+        let mut sim = SimRunner::new(world);
+        sim.seat_bot(ME, "me", Box::new(NativeBotAdapter::new(Walker(to.0, to.1, range))));
+        sim.run_ticks(ticks);
+        assert_eq!(sim.last_logs(ME), ["Ok(())"]);
+        let mut rooms = sim.world().rooms.iter();
+        rooms.find_map(|(name, r)| Some((*name, r.creep(id)?.pos))).unwrap()
+    }
+
+    fn at(x: u8, y: u8) -> Pos {
+        Pos::new(x, y).unwrap()
+    }
+
+    fn creep(id: u64, name: &str, owner: UserId, x: u8) -> Creep {
+        Creep::new(ObjId::from_u64(id), name, owner, at(x, 20), &[BodyPartType::Move])
+    }
+
+    fn structure(x: u8, y: u8, owner: Option<UserId>, data: StructureData) -> Structure {
+        Structure {
+            id: ObjId::from_u64(u64::from(x) * 50 + u64::from(y) + 100),
+            pos: at(x, y),
+            owner,
+            hits: 5000,
+            hits_max: 5000,
+            store: Store::default(),
+            off: false,
+            data,
+        }
+    }
+
+    #[test]
+    fn move_towards_leaves_the_room() {
+        let (west, east) = ("W0N1".parse().unwrap(), "E0N1".parse().unwrap());
+        let plain = |name| RoomState::empty(name, Terrain::plain());
+        let arrived = walk(vec![plain(west), plain(east)], (east, at(4, 20)), 1, 32);
+        assert!(arrived.0 == east && arrived.1.is_near_to(at(4, 20)), "{arrived:?}");
+    }
+
+    #[test]
+    fn move_towards_goes_around_what_official_paths_do() {
+        let home: RoomName = "W1N1".parse().unwrap();
+        let far = "W5N5".parse().unwrap();
+        // A wall, and a road through it as the only way.
+        let mut terrain = Terrain::plain();
+        for y in 0..50 {
+            terrain.set(at(24, y), TileTerrain::Wall);
+        }
+        let plain = RoomState::empty(home, Terrain::plain());
+        let road = StructureData::Road { next_decay_time: 5000 };
+        let mut tunnel = RoomState::empty(home, terrain);
+        tunnel.structures.push(structure(24, 20, None, road.clone()));
+
+        let mut with_portal = plain.clone();
+        with_portal.structures.push(structure(
+            22,
+            20,
+            None,
+            StructureData::Portal {
+                destination_room: far,
+                destination_pos: at(5, 5),
+                decay_time: None,
+                unstable_time: None,
+            },
+        ));
+        let mut with_source = plain.clone();
+        with_source.sources.push(Source {
+            id: ObjId::from_u64(8),
+            pos: at(22, 20),
+            energy: 0,
+            energy_capacity: 0,
+            next_regeneration_time: None,
+            invader_harvested: 0,
+        });
+        let mut with_creep = tunnel.clone();
+        with_creep.creeps.push(creep(6, "asleep", ME, 22));
+        for (case, room) in
+            [("portal", with_portal), ("source", with_source), ("creep", with_creep)]
+        {
+            let (name, pos) = walk(vec![room], (home, at(27, 20)), 1, 12);
+            assert!(name == home && pos.range_to(at(27, 20)) == 1, "{case}: {name} {pos:?}");
+        }
+
+        // In the player's own safe mode, creeps of others can be walked through.
+        let mut safe = tunnel;
+        safe.creeps.push(creep(7, "foe", UserId(2), 24));
+        let controller = StructureData::Controller {
+            level: 1,
+            progress: 0,
+            downgrade_time: None,
+            safe_mode: Some(1000),
+            safe_mode_available: 0,
+            safe_mode_cooldown: None,
+            upgrade_blocked: None,
+            reservation: None,
+            sign: None,
+        };
+        safe.structures.push(structure(5, 5, Some(ME), controller));
+        assert_eq!(walk(vec![safe], (home, at(27, 20)), 1, 12).1, at(26, 20));
+
+        // The creep at the target may leave, so it waits beside it.
+        let mut taken = plain;
+        taken.creeps.push(creep(6, "asleep", ME, 23));
+        let waits = |ticks| walk(vec![taken.clone()], (home, at(23, 20)), 0, ticks).1;
+        assert!(waits(8).is_near_to(at(23, 20)) && waits(9) == waits(8));
     }
 }

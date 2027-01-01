@@ -5,7 +5,7 @@ use overtick_types::{
     BodyPartType, Color, ControllerAction, CreepAction, Direction, ErrorCode, FlagAction,
     GlobalIntent, Intent, IntentRefusal, LabAction, MarketAction, ObjId, OrderType, Pos,
     PowerClass, PowerCreepAction, PowerCreepGlobalAction, PowerId, ResourceType, RoomAction,
-    RoomName, SpawnAction, StructureType, TowerAction,
+    RoomName, RoomState, SpawnAction, StructureType, TowerAction,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -473,7 +473,8 @@ impl CreepCmd<'_, '_> {
         self.act(CreepAction::Suicide)
     }
 
-    /// Pathfinds using `world`'s reusable `PathFinder` and issues a `Move` intent.
+    /// One step as official `moveTo` takes it without a kept path, so it searches every tick:
+    /// for long ways keep a path of your own. `Ok` without a move in `range`.
     pub fn move_towards(
         &mut self,
         world: &WorldView<'_>,
@@ -481,28 +482,45 @@ impl CreepCmd<'_, '_> {
         target_pos: Pos,
         range: u32,
     ) -> Result<(), ErrorCode> {
-        let user = world.user_id();
-        let res = world.pathfind(
-            WorldPos::new(self.room, self.pos),
-            &[Goal { pos: WorldPos::new(target_room, target_pos), range }],
-            &SearchOpts::default(),
-            |rn| {
-                let Some(r) = world.room(rn) else {
-                    return RoomDecision::Default;
-                };
-                let mut cm = CostMatrix::new();
-                for s in &r.structures {
-                    if !s.is_walkable_for(user) {
-                        cm.set(s.pos, CostMatrix::IMPASSABLE);
-                    }
-                }
-                RoomDecision::Matrix(Cow::Owned(cm))
-            },
-        );
-        let first = res.path.first().ok_or(ErrorCode::NoPath)?;
-        let dir = self.pos.direction_to(first.pos).ok_or(ErrorCode::NoPath)?;
-        self.move_dir(dir)
+        let origin = WorldPos::new(self.room, self.pos);
+        let target = WorldPos::new(target_room, target_pos);
+        let distance = origin.chebyshev_distance(target);
+        if distance <= range {
+            return Ok(());
+        }
+        // The last step goes to the target whatever stands there, as it may leave.
+        let step = if distance == 1 {
+            target
+        } else {
+            let max_ops = if target_room == self.room { 2000 } else { 20_000 };
+            let opts =
+                SearchOpts { plain_cost: 2, swamp_cost: 10, max_ops, ..SearchOpts::default() };
+            let goal = Goal { pos: target, range: range.max(1) };
+            let found = world.pathfind(origin, &[goal], &opts, |name| {
+                world.room(name).map_or(RoomDecision::Default, |room| {
+                    RoomDecision::Matrix(Cow::Owned(move_costs(room, world)))
+                })
+            });
+            *found.path.first().ok_or(ErrorCode::NoPath)?
+        };
+        let dir = (1..=8).filter_map(Direction::from_u8).find(|dir| {
+            let (dx, dy) = dir.dx_dy();
+            origin.global_x() + i32::from(dx) == step.global_x()
+                && origin.global_y() + i32::from(dy) == step.global_y()
+        });
+        self.move_dir(dir.ok_or(ErrorCode::NoPath)?)
     }
+}
+
+fn move_costs(room: &RoomState, world: &WorldView<'_>) -> CostMatrix {
+    let mut costs = CostMatrix::new();
+    for road in room.structures.iter().filter(|s| s.structure_type() == StructureType::Road) {
+        costs.set(road.pos, 1);
+    }
+    for pos in room.path_obstacles(world.user_id(), world.time()) {
+        costs.set(pos, CostMatrix::IMPASSABLE);
+    }
+    costs
 }
 
 pub struct SpawnCmd<'a, 'b> {
