@@ -14,6 +14,7 @@ use overtick_types::{
         ROOM_VISUAL_MAX_LENGTH, validate_foreign_segment,
     },
 };
+use v8::script_compiler::{CompileOptions, NoCacheReason, Source, compile_function};
 
 use crate::{
     config::{ForeignSegment, V8SandboxConfig},
@@ -65,12 +66,42 @@ pub(crate) struct V8HostSlot {
     /// and may live on through an imported table.
     pub uncounted_instance: bool,
     pub path_finder: Option<PathFinder>,
+    /// Promises that failed in this tick and that nothing handles.
+    pub rejections: Vec<(v8::Global<v8::Promise>, v8::Global<v8::Value>)>,
+}
+
+/// Officially such a promise fails the tick.
+#[allow(unsafe_code)]
+pub(crate) unsafe extern "C" fn note_rejection(message: v8::PromiseRejectMessage<'_>) {
+    /// Each is held outside of the heap that is limited.
+    const MAX: usize = 1000;
+    // SAFETY: V8 calls this with a context entered.
+    v8::callback_scope!(unsafe scope, &message);
+    let promise = v8::Global::new(scope, message.get_promise());
+    let value = message.get_value().map(|value| v8::Global::new(scope, value));
+    let Some(slot) = scope.get_slot_mut::<V8HostSlot>() else {
+        return;
+    };
+    match (message.get_event(), value) {
+        (v8::PromiseRejectEvent::PromiseRejectWithNoHandler, Some(value)) => {
+            if slot.rejections.len() < MAX {
+                slot.rejections.push((promise, value));
+            }
+        }
+        (v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject, _) => {
+            if let Some(at) = slot.rejections.iter().rposition(|(p, _)| *p == promise) {
+                slot.rejections.remove(at);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn install_host_callbacks(
     scope: &mut v8::ContextScope<'_, '_, v8::HandleScope<'_>>,
     host: v8::Local<'_, v8::Object>,
 ) {
+    bind_fn(scope, host, "compile", cb_compile);
     bind_fn(scope, host, "submit_intent", cb_submit_intent);
     bind_fn(scope, host, "check_intent", cb_check_intent);
     bind_fn(scope, host, "submit_global_intent", cb_submit_global_intent);
@@ -122,6 +153,48 @@ fn bind_fn(
     if let Some(func) = v8::Function::new(scope, callback) {
         let _ = host.set(scope, key.into(), func.into());
     }
+}
+
+/// Gives a module its name and its own lines, which `new Function` counts two too high.
+fn cb_compile(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<'_>,
+) {
+    let Some(source) = args.get(1).to_string(scope) else {
+        return;
+    };
+    let origin =
+        v8::ScriptOrigin::new(scope, args.get(0), 0, 0, false, 0, None, false, false, false, None);
+    let params: Option<Vec<_>> = ["require", "module", "exports"]
+        .map(|name| v8::String::new(scope, name))
+        .into_iter()
+        .collect();
+    let Some(params) = params else {
+        return;
+    };
+    v8::tc_scope!(let tc, scope);
+    let mut source = Source::new(source, Some(&origin));
+    let (options, reason) = (CompileOptions::NoCompileOptions, NoCacheReason::NoReason);
+    if let Some(module) = compile_function(tc, &mut source, &params, &[], options, reason) {
+        rv.set(module.into());
+        return;
+    }
+    // The stack of a syntax error has no place in it. This is the official one.
+    if let (Some(message), Some(error)) = (tc.message(), tc.exception())
+        && let Some(line) = message.get_line_number(tc)
+        && let Ok(error) = v8::Local::<v8::Object>::try_from(error)
+    {
+        let name = args.get(0).to_rust_string_lossy(tc);
+        let place = message.get_start_column() + 1;
+        let text = error.to_rust_string_lossy(tc);
+        let key = v8::String::new(tc, "stack");
+        let stack = v8::String::new(tc, &format!("{text} [{name}:{line}:{place}]"));
+        if let (Some(key), Some(stack)) = (key, stack) {
+            let _ = error.set(tc, key.into(), stack.into());
+        }
+    }
+    let _ = tc.rethrow();
 }
 
 fn cb_submit_intent(

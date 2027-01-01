@@ -678,7 +678,9 @@ mod tests {
         let lie = || TickReport { cpu_used: 1e300, ..report() };
         assert_eq!(charged(lie()), 500.0);
         assert_eq!(charged(TickReport { halted: true, ..lie() }), 0.0);
-        assert_eq!(charged(TickReport { finish: V8TickOutcome::TimedOut, ..lie() }), 0.0);
+        assert_eq!(charged(TickReport { finish: V8TickOutcome::TimedOut, ..lie() }), 500.0);
+        let failed = V8TickOutcome::Exception(String::new());
+        assert_eq!(charged(TickReport { finish: failed, ..lie() }), 0.0);
         assert_eq!(charged(TickReport { cpu_used: 7.0, ..report() }), 7.0);
     }
 

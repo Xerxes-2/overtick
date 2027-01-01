@@ -1,6 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::{collections::BTreeMap, path::Path, process::Command, sync::OnceLock, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    process::Command,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 use overtick_engine::{RoomState, SimRunner, World, WorldSnapshot};
 use overtick_runtime_v8::{V8BotInstance, V8Error, V8SandboxConfig, V8TickOutcome};
@@ -4478,4 +4484,134 @@ fn stores_and_segments_have_the_corner_cases_of_the_official_ones() {
     assert_eq!(run(1).output.logs, ["5,0 50 45"]);
     assert_eq!(run(2).output.segments, [(3, String::new())].into());
     assert!(matches!(run(3).outcome, V8TickOutcome::Exception(_)));
+}
+
+#[test]
+fn a_subclass_of_a_game_class_keeps_its_type() {
+    let (world, user) = runtime_parity_world(1);
+    let result = run_js(
+        &world,
+        user,
+        "class Miner extends Creep {
+           constructor(creep) { super(creep.id); this.job = 'mine'; }
+           work() { return this.name + this.pos.x + this.job + this.move(TOP); }
+         }
+         class Base extends Room { size() { return this.find('' + FIND_MY_CREEPS).length; } }
+         module.exports.loop = () => {
+           const { mover } = Game.creeps;
+           const miner = new Miner(mover);
+           const base = new Base(mover.room.name);
+           console.log(miner.work(), miner instanceof Miner, mover.job, mover instanceof Miner);
+           console.log(base.size(), base.name === mover.room.name, new Creep(mover.id) === mover);
+           class Any extends Structure { get kind() { return 'any ' + this.structureType; } }
+           console.log(new Any(mover.room.controller.id).kind, new Structure(mover.id).name);
+         };",
+    );
+    assert_eq!(result.outcome, V8TickOutcome::Ok);
+    let x =
+        world.rooms.values().flat_map(|r| &r.creeps).find(|c| c.name == "mover").unwrap().pos.x();
+    assert_eq!(
+        result.output.logs,
+        [
+            format!("mover{x}mine0 true undefined false"),
+            "2 true true".into(),
+            "any controller mover".into()
+        ]
+    );
+}
+
+#[test]
+fn a_flag_and_a_power_creep_can_be_made_as_officially() {
+    let (mut world, user) = runtime_parity_world(1);
+    let account = overtick_types::PowerCreepAccount {
+        id: ObjId::from_u64(777),
+        name: "op".into(),
+        owner: user,
+        class: overtick_types::PowerClass::Operator,
+        level: 0,
+        hits_max: 1000,
+        store_capacity: 100,
+        powers: BTreeMap::new(),
+        spawn_cooldown_time: None,
+        delete_time: None,
+        room: None,
+    };
+    world.power_creeps.insert(account.id, account);
+    let result = run_js(
+        &world,
+        user,
+        "class Goal extends Flag { get kind() { return 'goal'; } }
+         class Op extends PowerCreep { get name() { return 'mine'; } }
+         module.exports.loop = () => {
+           const goal = new Goal('f', COLOR_RED, 0, 'W1N1', '3', 4);
+           console.log(goal.kind, goal.name, goal.color, goal.secondaryColor, goal.pos);
+           const op = new Op(Game.powerCreeps.op.id);
+           console.log(op.name, op.level, op.className, op instanceof Op);
+         };",
+    );
+    assert_eq!(result.outcome, V8TickOutcome::Ok);
+    let logs = ["goal f 1 1 [room W1N1 pos 3,4]", "mine 0 operator true"];
+    assert_eq!(result.output.logs, logs);
+}
+
+#[test]
+fn errors_name_the_module_and_its_line() {
+    let (world, user) = runtime_parity_world(1);
+    let thrown = run_js(&world, user, "\n\nmodule.exports.loop = () => { throw new Error('x'); };");
+    let V8TickOutcome::Exception(error) = thrown.outcome else { panic!("no error") };
+    assert!(error.contains("(main:3:37)"), "{error}");
+    let broken = run_js(&world, user, "var a = 1;\nvar b = ;");
+    let V8TickOutcome::Exception(error) = broken.outcome else { panic!("no error") };
+    assert_eq!(error, "SyntaxError: Unexpected token ';' [main:2:9]");
+}
+
+/// As isolated-vm does, for a promise that still has no handler when the tick is over.
+#[test]
+fn a_promise_that_fails_unhandled_fails_the_tick() {
+    let (world, user) = runtime_parity_world(1);
+    let run = |body: &str| {
+        let move_up = "Game.creeps.mover.move(TOP);";
+        run_js(&world, user, &format!("module.exports.loop = async () => {{ {move_up} {body} }};"))
+    };
+    for body in ["throw new Error('late');", "await null; throw new Error('late');"] {
+        let result = run(body);
+        let V8TickOutcome::Exception(error) = result.outcome else { panic!("no error") };
+        assert!(error.starts_with("Error: late"), "{error}");
+        assert!(result.intents.is_empty());
+    }
+    let handled = "const p = Promise.reject(1); await null; try { await p } catch {}";
+    assert_eq!(run(handled).outcome, V8TickOutcome::Ok);
+    let endless = run("Promise.reject(1); for (;;);");
+    assert_eq!(endless.outcome, V8TickOutcome::TimedOut);
+    assert!(endless.cpu_bucket < 10_000.0);
+}
+
+#[test]
+fn work_after_the_loop_is_limited_and_billed() {
+    let (world, user) = runtime_parity_world(1);
+    let endless = "module.exports.loop = () => { Memory.toJSON = () => { for (;;); }; };";
+    let started = Instant::now();
+    let result = run_js(&world, user, endless);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(result.outcome, V8TickOutcome::TimedOut);
+    assert!(result.cpu_bucket < 9_500.0, "{}", result.cpu_bucket);
+}
+
+#[test]
+fn a_bot_may_replace_lodash_but_not_what_is_fixed_officially() {
+    let (world, user) = runtime_parity_world(1);
+    let result = run_js(
+        &world,
+        user,
+        "_.filter = () => [1, 2, 3];
+         global._ = {};
+         module.exports.loop = () => {
+           const { mover } = Game.creeps;
+           console.log(mover.room.find(FIND_CREEPS, { filter: { name: 'mover' } }).length);
+           const fixed = (o, key) => !Object.getOwnPropertyDescriptor(o, key).configurable;
+           console.log(['x', 'y', 'roomName'].every((key) => fixed(RoomPosition.prototype, key)),
+             [Creep, Room, Flag, StructureSpawn].every((type) => fixed(type.prototype, 'memory')));
+         };",
+    );
+    assert_eq!(result.output.logs, ["1", "true true"]);
 }

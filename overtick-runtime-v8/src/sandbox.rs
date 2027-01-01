@@ -203,8 +203,7 @@ impl V8BotInstance {
             Err(e) => {
                 // A bot that ends its process on every tick costs the server a new one each time.
                 let cpu_used = cpu_tick_limit(self.cpu_bucket, self.config.cpu_limit);
-                self.cpu_bucket =
-                    cpu_bucket_after_run(self.cpu_bucket, self.config.cpu_limit, cpu_used);
+                self.charge_bucket(cpu_used);
                 let unbilled = self.unbilled(cpu_used);
                 self.host = None;
                 let result = self.empty_result(V8TickOutcome::Exception(e.to_string()));
@@ -252,8 +251,12 @@ impl V8BotInstance {
 
     /// A halt or a throw after the loop (driver make.js rejects) leaves the bucket
     /// untouched and drops intents, Memory, and segments; `InterShardMemory`
-    /// survives a halt. A loop error or timeout keeps everything.
+    /// survives a halt. A loop error or timeout keeps everything. Officially the work after the loop
+    /// is free too when it times out, but here it holds up all players.
     fn apply_report(&mut self, report: TickReport) -> V8TickResult {
+        if report.finish == V8TickOutcome::TimedOut {
+            self.charge_bucket(report.cpu_used);
+        }
         if report.halted || report.finish != V8TickOutcome::Ok {
             let outcome = if report.halted {
                 if let Some(next) = report.inter_shard_memory {
@@ -273,8 +276,7 @@ impl V8BotInstance {
                 ..self.empty_result(outcome)
             };
         }
-        self.cpu_bucket =
-            cpu_bucket_after_run(self.cpu_bucket, self.config.cpu_limit, report.cpu_used);
+        self.charge_bucket(report.cpu_used);
         self.segments.extend(report.output.segments.clone());
         if let Some(next) = &report.output.active_segments {
             self.active_segments.clone_from(next);
@@ -299,6 +301,10 @@ impl V8BotInstance {
         }
     }
 
+    fn charge_bucket(&mut self, cpu_used: f64) {
+        self.cpu_bucket = cpu_bucket_after_run(self.cpu_bucket, self.config.cpu_limit, cpu_used);
+    }
+
     fn empty_result(&self, outcome: V8TickOutcome) -> V8TickResult {
         V8TickResult {
             outcome,
@@ -320,7 +326,7 @@ impl V8BotInstance {
 
 /// What the bucket loses for the report, whatever CPU that claims.
 pub(crate) fn charged_ms(report: &TickReport, bucket: f64, config: &V8SandboxConfig) -> f64 {
-    if report.halted || report.finish != V8TickOutcome::Ok {
+    if report.halted || matches!(report.finish, V8TickOutcome::Exception(_)) {
         return 0.0;
     }
     report.cpu_used.min(cpu_tick_limit(bucket, config.cpu_limit)).max(0.0)

@@ -8,7 +8,7 @@ use overtick_types::{
 use v8::script_compiler::{self, CompileOptions, NoCacheReason, Source};
 
 use crate::{
-    callbacks::{ActiveV8Tick, V8HostSlot, capped_error, install_host_callbacks},
+    callbacks::{ActiveV8Tick, V8HostSlot, capped_error, install_host_callbacks, note_rejection},
     config::{JsModule, V8Error, V8SandboxConfig, V8TickOutcome},
     constants_bridge::screeps_constants_json,
     heap::{HeapGuard, near_heap_limit, restore_limit},
@@ -21,6 +21,9 @@ use crate::{
 
 const LODASH_SOURCE: &str = include_str!("lodash-3.10.1.min.js");
 const SHIM_SOURCE: &str = include_str!("shim.js");
+
+/// For saving Memory after the loop, which the bot can slow down with a `toJSON`.
+const FINISH_LIMIT_MS: u64 = 1000;
 
 /// Initializes the global V8 platform once per process, with a thread per core for `0` threads.
 pub(crate) fn init_v8_platform(max_memory_bytes: usize, threads: u32) {
@@ -53,6 +56,7 @@ impl Drop for BotIsolate {
         // The last GC of an isolate still visits weak handles, freed by then if left in the slot.
         if let Some(slot) = self.isolate.get_slot_mut::<V8HostSlot>() {
             slot.wasm_memories.clear();
+            slot.rejections.clear();
         }
     }
 }
@@ -79,7 +83,9 @@ impl BotIsolate {
             wasm_memories: Vec::new(),
             uncounted_instance: false,
             path_finder: None,
+            rejections: Vec::new(),
         });
+        isolate.set_promise_reject_callback(note_rejection);
         isolate.add_near_heap_limit_callback(near_heap_limit, std::ptr::null_mut());
 
         let heap = HeapGuard::enter(&isolate);
@@ -97,26 +103,27 @@ impl BotIsolate {
         let console_json = simd_json::to_string(&input.console)?;
         let tick_limit = cpu_tick_limit(input.cpu_bucket, self.config.cpu_limit);
         let wall_ms = self.config.timeout_ms;
-        self.isolate.get_slot_mut::<V8HostSlot>().ok_or_else(no_slot)?.active =
-            Some(ActiveV8Tick {
-                queue: IntentQueue::new(&input.snapshot),
-                snapshot: input.snapshot,
-                raw_memory: input.raw_memory,
-                out: BotOutput::default(),
-                inter_shard_memory: input.inter_shard_memory,
-                updated_inter_shard_memory: None,
-                segments: input.segments,
-                foreign_segment: input.foreign_segment,
-                terrains: input.terrains,
-                cpu_limit: self.config.cpu_limit,
-                cpu_bucket: input.cpu_bucket.max(0.0),
-                tick_limit,
-                halt_requested: false,
-                html_log_indices: Vec::new(),
-                console_results: Vec::new(),
-                console_error: None,
-                clock: ThreadClock::start(),
-            });
+        let slot = self.isolate.get_slot_mut::<V8HostSlot>().ok_or_else(no_slot)?;
+        slot.rejections.clear();
+        slot.active = Some(ActiveV8Tick {
+            queue: IntentQueue::new(&input.snapshot),
+            snapshot: input.snapshot,
+            raw_memory: input.raw_memory,
+            out: BotOutput::default(),
+            inter_shard_memory: input.inter_shard_memory,
+            updated_inter_shard_memory: None,
+            segments: input.segments,
+            foreign_segment: input.foreign_segment,
+            terrains: input.terrains,
+            cpu_limit: self.config.cpu_limit,
+            cpu_bucket: input.cpu_bucket.max(0.0),
+            tick_limit,
+            halt_requested: false,
+            html_log_indices: Vec::new(),
+            console_results: Vec::new(),
+            console_error: None,
+            clock: ThreadClock::start(),
+        });
 
         let heap = HeapGuard::enter(&self.isolate);
         let outcome = run_guarded(self, cpu_loop_timeout_ms(tick_limit), wall_ms, |st| {
@@ -128,12 +135,18 @@ impl BotIsolate {
             .get_slot::<V8HostSlot>()
             .and_then(|s| s.active.as_ref())
             .is_some_and(|a| a.halt_requested);
+        let in_time = outcome != V8TickOutcome::TimedOut;
         let mut finish = if halted || heap.exhausted() {
             V8TickOutcome::Ok
         } else {
-            run_guarded(self, wall_ms, wall_ms, |st| {
+            run_guarded(self, FINISH_LIMIT_MS, wall_ms, |st| {
                 let finish_tick = st.finish_tick.clone();
-                invoke_shim(st, &finish_tick, &[])
+                match invoke_shim(st, &finish_tick, &[]) {
+                    V8TickOutcome::Ok if in_time => {
+                        unhandled_rejection(st).unwrap_or(V8TickOutcome::Ok)
+                    }
+                    failed => failed,
+                }
             })
         };
         if !heap.exhausted() {
@@ -274,6 +287,20 @@ fn invoke_shim(
         return V8TickOutcome::Exception(extract_tc_error(tc));
     }
     V8TickOutcome::Ok
+}
+
+fn unhandled_rejection(state: &mut BotIsolate) -> Option<V8TickOutcome> {
+    let slot = state.isolate.get_slot_mut::<V8HostSlot>()?;
+    let (_, error) = std::mem::take(&mut slot.rejections).into_iter().next()?;
+    v8::scope!(let handle_scope, &mut state.isolate);
+    let ctx = v8::Local::new(handle_scope, &state.context);
+    let scope = &mut v8::ContextScope::new(handle_scope, ctx);
+    v8::tc_scope!(let tc, scope);
+    let error = v8::Local::new(tc, error);
+    tc.throw_exception(error);
+    let text = extract_tc_error(tc);
+    let is_over = tc.is_execution_terminating();
+    Some(if is_over { V8TickOutcome::TimedOut } else { V8TickOutcome::Exception(text) })
 }
 
 type Scope<'p, 's, 'o, 'i> = v8::PinnedRef<'p, v8::TryCatch<'s, 'o, v8::HandleScope<'i>>>;

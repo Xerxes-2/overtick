@@ -3,8 +3,10 @@
 'use strict';
 
 const _JSON_parse = JSON.parse;
+const { isPrototypeOf } = Object.prototype;
 const { set: _set, defineProperty: _defineProperty, getOwnPropertyDescriptor: _getOwnPropertyDescriptor } = Reflect;
-const lodash = globalThis._;
+// A copy, because a bot may change its own.
+const lodash = { ...globalThis._ };
 // Rust gets the ones made here: a bot's own could be of any size, and counted only once.
 const { Float64Array, Uint8Array } = globalThis;
 
@@ -80,14 +82,33 @@ function segmentId(id) {
 }
 
 // Official Screeps prototype class hierarchy (enables `instanceof` & `Creep.prototype.xxx` extensions)
-class Room {}
+/** The object of this tick, which a subclass gets as a copy of its own type. */
+function constructedFrom(found, target) {
+  if (found instanceof target) return found;
+  const own = Object.getOwnPropertyDescriptors(found);
+  // Officially the values are on the prototype of the game class, where a subclass overrides them.
+  for (let type = target.prototype; !isPrototypeOf.call(type, found); type = Object.getPrototypeOf(type)) {
+    for (const key of Object.getOwnPropertyNames(type)) delete own[key];
+  }
+  return Object.create(target.prototype, own);
+}
+class Room {
+  constructor(name) {
+    const found = globalThis.Game && globalThis.Game.rooms[name];
+    if (!found) throw new Error('Could not find a room with name ' + name);
+    return constructedFrom(found, new.target);
+  }
+}
 class RoomObject {
   constructor(x, y, roomName, effects) {
-    // Official game object classes load the object by id; `Flag` takes a name instead.
-    if (arguments.length === 1 && x !== undefined && new.target !== RoomObject && new.target !== Flag) {
-      const found = globalThis.Game && globalThis.Game.getObjectById(x);
+    // Official game object classes load the object by id.
+    if (arguments.length === 1 && x !== undefined && new.target !== RoomObject) {
+      const { Game } = globalThis;
+      // A power creep may not be in the world.
+      const found = Game
+        && (Game.getObjectById(x) || Object.values(Game.powerCreeps).find((creep) => creep.id === x));
       if (!found) throw new Error('Could not find an object with ID ' + x);
-      return found;
+      return constructedFrom(found, new.target);
     }
     if (x !== undefined) {
       this.room = globalThis.Game && globalThis.Game.rooms ? globalThis.Game.rooms[roomName] : undefined;
@@ -108,7 +129,14 @@ class RoomObject {
 }
 class Creep extends RoomObject {}
 class PowerCreep extends RoomObject {}
-class Flag extends RoomObject {}
+class Flag extends RoomObject {
+  constructor(name, color, secondaryColor, roomName, x, y) {
+    super(Number(x), Number(y), roomName);
+    this.name = name;
+    this.color = Number(color);
+    this.secondaryColor = Number(secondaryColor || color);
+  }
+}
 class Source extends RoomObject {}
 class Mineral extends RoomObject {}
 class Deposit extends RoomObject {}
@@ -340,7 +368,6 @@ function definePrototypeMemory(proto, bucket, label, enforceOwner) {
   };
   Object.defineProperty(proto, 'memory', {
     enumerable: false,
-    configurable: true,
     get() {
       if (enforceOwner && !this.my) return undefined;
       const b = memoryBucket();
@@ -529,7 +556,7 @@ class RoomPosition {
   findClosestByRange(objects, opts) {
     const room = this._requireRoom();
     const list = Array.isArray(objects)
-      ? (opts && opts.filter ? globalThis._.filter(objects, opts.filter) : objects)
+      ? (opts && opts.filter ? lodash.filter(objects, opts.filter) : objects)
       : room.find(objects, opts);
     let best = null;
     let bestD = Infinity;
@@ -546,7 +573,7 @@ class RoomPosition {
     const room = this._requireRoom();
     if (objects === undefined || objects === null) return null;
     const list = Array.isArray(objects)
-      ? (opts && opts.filter ? globalThis._.filter(objects, opts.filter) : objects)
+      ? (opts && opts.filter ? lodash.filter(objects, opts.filter) : objects)
       : room.find(objects, opts);
     if (!list.length) return null;
     const onSquare = list.find((o) => this.isEqualTo(o));
@@ -577,7 +604,7 @@ class RoomPosition {
   findInRange(objects, range, opts) {
     const room = this._requireRoom();
     const list = Array.isArray(objects)
-      ? (opts && opts.filter ? globalThis._.filter(objects, opts.filter) : objects)
+      ? (opts && opts.filter ? lodash.filter(objects, opts.filter) : objects)
       : room.find(objects, opts);
     return list.filter((o) => this.inRangeTo(o, range));
   }
@@ -610,19 +637,16 @@ Object.defineProperties(RoomPosition.prototype, {
     get() { return this[POS_X]; },
     set(v) { this[POS_X] = validateCoord(v, 'Invalid coordinate'); },
     enumerable: true,
-    configurable: true,
   },
   y: {
     get() { return this[POS_Y]; },
     set(v) { this[POS_Y] = validateCoord(v, 'Invalid coordinate'); },
     enumerable: true,
-    configurable: true,
   },
   roomName: {
     get() { return this[POS_ROOM]; },
     set(v) { this[POS_ROOM] = validateRoomName(v, 'Invalid roomName'); },
     enumerable: true,
-    configurable: true,
   },
   // engine rooms.js packing; screeps-game-api builds positions as `Object.create` + this setter.
   __packedPos: {
@@ -1946,6 +1970,8 @@ Object.assign(Room.prototype, {
   find(type, opts) {
     const d = this._data || {};
     const roomName = this.name;
+    // Officially a key of an object, so a string does too.
+    if (typeof type === 'string') type = Number(type);
     let list = [];
     if (type === FIND_EXIT_TOP || type === FIND_EXIT_RIGHT || type === FIND_EXIT_BOTTOM || type === FIND_EXIT_LEFT || type === FIND_EXIT) {
       const exits = d.exits || {};
@@ -1974,7 +2000,7 @@ Object.assign(Room.prototype, {
     else if (type === FIND_DEPOSITS) list = (d.deposits || []).slice();
     else if (type === FIND_NUKES) list = (d.nukes || []).slice();
     else if (type === FIND_FLAGS) list = (d.flags || []).slice();
-    if (opts && opts.filter) return globalThis._.filter(list, opts.filter);
+    if (opts && opts.filter) return lodash.filter(list, opts.filter);
     return list;
   },
   lookAt(first, second) {
@@ -2230,7 +2256,7 @@ globalThis.require = function (name) {
   const mod = { exports: {} };
   __loadingModules.add(clean);
   try {
-    const fn = new Function('require', 'module', 'exports', `${src}\n//# sourceURL=${clean}`);
+    const fn = host.compile(clean, src);
     fn(globalThis.require, mod, mod.exports);
     __moduleCache[clean] = mod.exports;
   } finally {
@@ -2812,7 +2838,7 @@ function hydrateMarket(snap) {
     getAllOrders(filter, roomName) {
       let active = rawOrders.filter((o) => o.active).map((o) => cloneOrder(o, o.user === snap.user));
       if (filter) {
-        active = globalThis._.filter(active, filter);
+        active = lodash.filter(active, filter);
       }
       if (roomName !== undefined && roomName !== null) {
         active = active.filter((o) => !o.roomName || host.has_terminal_connection(String(roomName), o.roomName));

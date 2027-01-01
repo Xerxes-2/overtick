@@ -32,6 +32,18 @@ Up to 0.2.33 all had one version, and are here.
 - A second Ctrl-C, one during `new-world`, or on Linux a terminal that closes no longer ends the server
   before its last save, which lost up to 20 ticks. Under `nohup` it goes on, as before.
 
+**JavaScript bots**
+
+- A tick fails, as on the official server, if an `async` function or a promise throws and nothing catches
+  it: the error is in the console, and the intents and Memory of the tick are lost. There was no error.
+- Errors have the right line, which was two too high, so source maps work. A syntax error names its module
+  and line.
+- A class that extends a game class, such as `class Miner extends Creep`, keeps its own type and methods.
+- `screeps-profiler` no longer measures every `pos.x`, which made a tick many times slower.
+- `find` takes its type as a string too, and filters work in a bot that replaces the global `_`.
+- Work after the loop, such as a `toJSON` in Memory, has a second instead of five, and takes from the CPU
+  bucket when it runs out of time.
+
 ## 1.0.0 — 2027-01-01
 
 The server has a version of its own from here on, so that it no longer gives those who write bots a new

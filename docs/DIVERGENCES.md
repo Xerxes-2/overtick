@@ -143,9 +143,10 @@ ordering:
 | Portals to another shard (`bridge.js`) | `destination` is `{ shard, room }` | Left out: a destination has no shard | `overtick-sdk/bridge.js` |
 | JS memory limit | V8 heap plus fixed-size `ArrayBuffer`s; a buffer over it throws `RangeError` | Heap, every `ArrayBuffer` and WASM memory; over it the bot loses the tick and its global | `overtick-runtime-v8/src/memory.rs` |
 | `SharedArrayBuffer`, shared WASM memory, WASM modules that do not export their memory | Available | Refused: their size cannot be counted | `overtick-runtime-v8/src/memory.rs` |
+| Work after the loop (`toJSON` in `Memory`) | Shares the 5 s of the loop, free when it times out | 1 s of its own, billed when it times out | `overtick-runtime-v8/src/isolate.rs` |
 | Console output | Unbounded per tick | Capped at 64 lines × 1024 bytes per tick | `overtick-runtime-v8/src/config.rs`, `overtick-runtime-wasm/src/config.rs` |
 | `Memory` once a bot has read it | A read-only value | Still a getter: a new property on every tick makes V8 drop the optimized code that reads it | `overtick-runtime-v8/src/shim.js` |
-| Object constructors | `new Creep(id)` etc. build a new object on each call | Return the tick's own object (`new Creep(id) === Game.getObjectById(id)`) | `overtick-runtime-v8/src/shim.js` |
+| Object constructors | `new Creep(id)` etc. build a new object on each call | Return the tick's own object (`new Creep(id) === Game.getObjectById(id)`), or for a subclass a copy of it, where `super.name` and the like are `undefined`; `Creep.call(this, id)` throws | `overtick-runtime-v8/src/shim.js` |
 | `CostMatrix` that a `roomCallback` or `costCallback` returned, changed later in the same search (one matrix refilled for every room) | The search sees the change | Copied when returned: each room keeps the costs it was given | `overtick-runtime-v8/src/callbacks.rs` |
 | `PowerCreep.usePower` at a non-object (a `RoomPosition`, an id string) | Accepted as a target: range-checked, then an intent naming no object | `ERR_INVALID_TARGET` (an intent names objects only) | `overtick-runtime-v8/src/shim.js` |
 | Power creep deletion GPL loss | Wall-clock backend cron | Applied at the tick `delete_time` expires, accounts in id order | `overtick-engine/src/processor/power_creeps.rs` |
