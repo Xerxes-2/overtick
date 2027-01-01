@@ -141,6 +141,33 @@ cargo run --release -p overtick -- serve --load db.json \
 [Running and joining a server](/docs/SERVER.md) covers Steam sign-in, uploading
 code, backups and the NixOS module.
 
+### What it can take
+
+40 bots on 8 cores (16 threads) of a Ryzen 9 9950X3D ran 200,000 ticks at full
+speed (0.2.32, `--sectors 6x6 --cpu-limit 100`, no `--director`, no client
+connected, other work on the machine). At the end they had **67 rooms and 1,880
+creeps**, 484 of 3,844 rooms were active, and no player had lost their last room:
+
+| RCL | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|
+| Rooms | 8 | 5 | 27 | 27 |
+
+39 of the 40 were at GCL 3, one at GCL 2.
+
+The last 20,000 ticks took **39 ms each, or 26 a second**: 34 ms for the bots,
+3.4 ms for the world and 0.9 ms for replays. Of 3,900 sampled ticks the slowest
+took 168 ms. The server held 1.6 GiB. Rooms and creeps are totals, the rest averages
+for each player:
+
+| Bot | Players | Rooms | Creeps | CPU a tick | Billed | Memory |
+|---|---|---|---|---|---|---|
+| [hivemind](https://github.com/Mirroar/hivemind), JavaScript | 14 | 41 | 850 | 8.1 ms | 19.0 ms | 122 MiB |
+| A Rust bot, called from JavaScript | 13 | 13 | 511 | 3.1 ms | 10.1 ms | 128 MiB |
+| The same bot as a raw `.wasm` | 13 | 13 | 519 | 2.4 ms | 9.5 ms | in the server |
+
+Billed is what `Game.cpu` counts: also 0.2 ms for most intents. The default limit is
+20 ms, and the busiest hivemind averaged 22.8.
+
 ## Record and replay live games
 
 Turn on the SDK's `blackbox` feature and call `out.set_blackbox(..)` each tick,
