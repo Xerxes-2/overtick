@@ -1481,8 +1481,8 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         w.u32(skipDecayTimers ? 0 : now + (s.ticksToDecay | 0));
         break;
       case ST_WALL: {
-        const ttd = skipDecayTimers ? null : s.ticksToDecay;
-        w.optU32(ttd != null ? now + ttd : undefined);
+        const left = skipDecayTimers ? null : s.ticksToLive;
+        w.optU32(left != null ? now + left : undefined);
         w.bool(hitsRaw == null);
         break;
       }
@@ -3013,6 +3013,7 @@ function createBridge(wasmModuleOrBytes, opts = {}) {
         (cr && cr.owner && cr.owner.username) ||
         (mine && mine.controller && mine.controller.owner && mine.controller.owner.username) ||
         "";
+      if (myUsername) usernamesRev++;
     }
 
     writer.reset();

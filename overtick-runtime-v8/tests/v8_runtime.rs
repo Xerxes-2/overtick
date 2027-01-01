@@ -681,6 +681,44 @@ fn bridge_js_preserves_full_source_regeneration() {
 }
 
 #[test]
+fn bridge_js_tells_when_a_wall_goes_and_who_the_player_is() {
+    let (mut world, user) = runtime_parity_world(100);
+    let home = world.rooms.keys().next().copied().unwrap();
+    let id = ObjId::from_u64(704);
+    let room = world.rooms.remove(&home).unwrap();
+    let config = V8SandboxConfig { max_log_bytes: 1 << 20, ..V8SandboxConfig::default() };
+    let mut bot = bridge_bot(&bridge_capture_main(ChannelId::Usernames, ""), config);
+    let mut tick = |world: &World| {
+        let logs = bot.run_tick(world, user).unwrap().output.logs;
+        captured_frame_and_channel(&logs)
+    };
+    let (before, _) = tick(&world);
+
+    world.time += 1;
+    world.insert_room(room);
+    world.rooms.get_mut(&home).unwrap().structures.push(Structure {
+        id,
+        pos: Pos::new(15, 15).unwrap(),
+        owner: None,
+        hits: 1,
+        hits_max: 1,
+        store: Store::default(),
+        off: false,
+        data: StructureData::ConstructedWall { decay_time: Some(5000), newbie_wall: false },
+    });
+    let (frame, names) = tick(&world);
+    let revision = |f: &TickFrame| f.header.channel_revs[ChannelId::Usernames.index()];
+    assert!(revision(&frame) > revision(&before), "the name was not known without rooms");
+    let name = &world.users[&user].username;
+    assert_eq!(decode_usernames(&names).unwrap()[&UserId(1)], *name);
+    let wall = frame.rooms[&home].structure(id).unwrap();
+    assert!(
+        matches!(wall.data, StructureData::ConstructedWall { decay_time: Some(5000), .. }),
+        "{wall:?}"
+    );
+}
+
+#[test]
 fn bridge_js_preserves_zero_capacity_on_stronghold_containers() {
     let (mut world, user) = runtime_parity_world(100);
     let home: RoomName = "W0N0".parse().unwrap();

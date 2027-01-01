@@ -13,5 +13,7 @@ version rises when you have to act.
   where the creep already is in range.
 - `WorldView::room_status` is `Normal` or `Closed` in a simulator and for a raw `.wasm` too, where it was `None`.
 - New: `SimRunner::last_logs` has what a bot logged in the last tick.
+- `bridge.js`: a wall that will vanish has its `decay_time`, and a bot that started without a room learns its
+  own name.
 
 Up to 0.2.33 the changes are in [the changelog of the server](/CHANGELOG.md).
