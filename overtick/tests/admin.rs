@@ -263,7 +263,11 @@ fn status_shows_what_the_ticks_and_bots_cost() {
         "GET /socket/websocket HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
     );
-    assert!(server.ok(&["status"]).contains("the web page: none\nconnections of tools: "));
+    let status = server.ok(&["status"]);
+    assert!(status.contains("the web page: none\nconnections of tools: "), "{status}");
+    let version = Command::new(env!("CARGO_BIN_EXE_overtick")).arg("--version").output();
+    let version = String::from_utf8(version.expect("overtick runs").stdout).expect("text");
+    assert!(version.starts_with("overtick ") && status.contains(&version), "{version}{status}");
     let sign_in = format!("auth {}", server.ok(&["token", "friend"]));
     let len = u8::try_from(sign_in.len()).expect("a short frame");
     let frame = [&[0x81, 0x80 | len, 0, 0, 0, 0], sign_in.as_bytes()].concat();

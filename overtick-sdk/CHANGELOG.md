@@ -3,6 +3,10 @@
 What changes for Rust bots and `overtick-blackbox`, newest first. Before 1.0 the second number of a version
 rises when you have to act. Simulators also have [that of the engine](/overtick-engine/CHANGELOG.md).
 
+## Unreleased
+
+- `overtick-blackbox --version` tells the version.
+
 ## 0.2.34 — 2027-01-02
 
 - `overtick-engine` has versions of its own, and the feature `native` takes any newer one that fits: nothing

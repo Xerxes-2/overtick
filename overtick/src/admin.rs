@@ -316,7 +316,12 @@ fn health(state: &ServerState) -> String {
         )
     };
     let saving = if state.is_save_failing() { "SAVING FAILS, see the log" } else { "saving works" };
-    format!("tick {}: {world}\n{}\n{saving}", state.time(), registration(state))
+    format!(
+        "tick {}: {world}\n{}\n{saving}\novertick {}",
+        state.time(),
+        registration(state),
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 fn mib(bytes: Option<u64>) -> String {

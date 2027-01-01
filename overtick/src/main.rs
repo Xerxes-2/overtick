@@ -92,7 +92,7 @@ enum CliError {
 }
 
 #[derive(Parser)]
-#[command(name = "overtick", about = "Deterministic Rust Screeps simulator & server")]
+#[command(name = "overtick", version, about = "Deterministic Rust Screeps simulator & server")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -394,7 +394,8 @@ fn server_config(cfg: &ServeArgs) -> ServerConfig {
 
 fn print_banner(cfg: &ServeArgs, state: &ServerState) {
     println!(
-        "overtick server listening on http://{} (tick={}ms, rooms={}, director={}, season12={}, steam={})",
+        "overtick {} listening on http://{} (tick={}ms, rooms={}, director={}, season12={}, steam={})",
+        env!("CARGO_PKG_VERSION"),
         cfg.bind,
         cfg.tick_ms,
         state.with_world(|w| w.rooms.len()).unwrap_or(0),

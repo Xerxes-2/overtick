@@ -31,7 +31,11 @@ macro_rules! say {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "overtick-blackbox", about = "24/7 compio + Parquet Screeps wire blackbox")]
+#[command(
+    name = "overtick-blackbox",
+    version,
+    about = "24/7 compio + Parquet Screeps wire blackbox"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
