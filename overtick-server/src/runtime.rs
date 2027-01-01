@@ -35,7 +35,7 @@ use overtick_runtime_v8::{
     ForeignSegment, JsModule, V8BotInstance, V8BotWorker, V8Error, V8SandboxConfig, V8TickResult,
     WorkerCommand,
 };
-use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine};
+use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine, WasmError, WasmModule};
 use overtick_types::{
     BotOutput, CreepAction, GlobalIntent, Intent, ObjId, Pos, ResourceType, RoomName,
     RoomStatusKind, Store, Structure, StructureData, StructureType, TileTerrain, UserId, UserState,
@@ -78,7 +78,7 @@ pub enum ServerError {
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
     #[error("wasm runtime error: {0}")]
-    Wasm(#[from] overtick_runtime_wasm::WasmError),
+    Wasm(#[from] WasmError),
     #[error("v8 runtime error: {0}")]
     V8(#[from] overtick_runtime_v8::V8Error),
     #[error("server I/O error: {0}")]
@@ -3233,6 +3233,28 @@ fn cpus() -> usize {
     thread::available_parallelism().map_or(1, usize::from)
 }
 
+type PersistedWasm = (UserId, WasmDigest, Result<WasmModule, WasmError>);
+
+/// Compiles a bot once for all its players. Not several bots at once: one already keeps the CPUs
+/// busy, and more would mostly take more memory.
+fn compile_persisted_wasms(
+    db: &WorldStore,
+    engine: &WasmEngine,
+) -> Result<Vec<PersistedWasm>, ServerError> {
+    let mut players_of: BTreeMap<Vec<u8>, Vec<UserId>> = BTreeMap::new();
+    for (uid, wasm) in db.list_user_wasms()? {
+        players_of.entry(wasm).or_default().push(uid);
+    }
+    if players_of.is_empty() {
+        return Ok(Vec::new());
+    }
+    let compile = |(wasm, players): (Vec<u8>, Vec<UserId>)| {
+        let (digest, module) = (WasmDigest::of(&wasm), engine.compile(&wasm));
+        players.into_iter().map(move |uid| (uid, digest.clone(), module.clone()))
+    };
+    on_passing_threads(cpus(), || players_of.into_iter().flat_map(compile).collect())
+}
+
 fn reload_persisted_bots(
     db: &WorldStore,
     wasm_engine: &WasmEngine,
@@ -3257,19 +3279,11 @@ fn reload_persisted_bots(
         }
     };
     let mut wasm_players = BTreeSet::new();
-    let wasms = db.list_user_wasms()?;
-    let compile_all = || -> Vec<_> {
-        let compile = |wasm: &Vec<u8>| wasm_engine.compile(wasm)?.instantiate(config.sandbox);
-        wasms.iter().map(|(_, wasm)| compile(wasm)).collect()
-    };
-    let compiled =
-        if wasms.is_empty() { Vec::new() } else { on_passing_threads(cpus(), compile_all)? };
-    for ((uid, wasm), compiled) in wasms.iter().zip(compiled) {
-        let uid = *uid;
+    for (uid, digest, module) in compile_persisted_wasms(db, wasm_engine)? {
         wasm_players.insert(uid);
-        match compiled {
+        match module.and_then(|m| m.instantiate(config.sandbox)) {
             Ok(inst) => {
-                seated_wasm.insert(uid, WasmDigest::of(wasm));
+                seated_wasm.insert(uid, digest);
                 bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
             }
             Err(e) => warn_unseated(world, uid, &e),

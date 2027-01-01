@@ -3974,6 +3974,24 @@ fn a_new_branch_leaves_a_wasm_bot_seated_after_a_restart() {
     std::fs::remove_file(&db).unwrap();
 }
 
+#[test]
+fn players_of_the_same_wasm_are_all_seated_after_a_restart() {
+    let [alice, bob, carol] = [UserId(1), UserId(2), UserId(3)];
+    let db = std::env::temp_dir().join(format!("overtick-same-{}.redb", std::process::id()));
+    let store = WorldStore::open(&db).unwrap();
+    for (user, wasm) in [(alice, colony_wasm_bytes()), (bob, colony_wasm_bytes()), (carol, b"no")] {
+        store.save_user_wasm(user, wasm).unwrap();
+    }
+    let (world, ..) = make_server_world(alice);
+    let state = ServerState::new(world, Some(store), ServerConfig::default()).unwrap();
+    let digest = overtick_server::WasmDigest::of(colony_wasm_bytes());
+    let seated = [alice, bob, carol].map(|user| state.seated_wasm(user));
+    assert_eq!(seated, [Some(digest.clone()), Some(digest), None]);
+    assert_eq!(state.player_count(), 2);
+    drop(state);
+    std::fs::remove_file(&db).unwrap();
+}
+
 /// A room changed while another player signs up must not be saved as it was before.
 #[test]
 fn a_change_during_a_registration_is_saved() {

@@ -11,6 +11,8 @@ What a bot or a server owner has to change, newest first.
   expensive code comes first.
 - The server gives back the memory that compiling a `.wasm` took: with one such bot and two CPUs it holds
   about 100 MiB after a start, not 265.
+- A start compiles a `.wasm` only once, however many players use it: with one in use by 20 it takes 0.5 s,
+  not 9.
 - With many `.wasm` bots a tick is shorter, as JavaScript bots no longer wait until all of those are done.
 
 **Tests and simulators**
