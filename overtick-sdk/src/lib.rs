@@ -1,3 +1,7 @@
+//! A Screeps bot in Rust: implement [`ScreepsBot`] and name it in [`export_bot!`]. The same `.wasm`
+//! runs on the official server behind this package's `bridge.js` and as it is on an overtick
+//! server. With the `native` feature, `NativeBotAdapter` seats the bot in a
+//! `overtick_engine::SimRunner` to test it. The README goes through all three.
 #![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
 
 mod blackbox;
@@ -49,7 +53,7 @@ pub trait ScreepsBot {
     }
 
     /// `wasm32` only: called when the host has handed over the frame and nothing is decoded yet,
-    /// to tell the host's share of [`host::cpu_used`] from the decode's.
+    /// to tell the host's share of `host::cpu_used` from the decode's.
     fn before_decode()
     where
         Self: Sized,

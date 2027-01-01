@@ -87,7 +87,7 @@ fn miner_fills_up() {
 
 ```json
 {
-  "gameTime": 100,
+  "time": 100,
   "users": { "me": "me" },
   "rooms": [{
     "name": "W1N1",
@@ -183,17 +183,17 @@ cargo run --release -p overtick-blackbox -- collect --sink-room E13N26 \
 cargo run --release -p overtick-blackbox -- collect --sink-room E1N1 \
     --api-url http://HOST:21025 --shard shard0
 
-# What happened in this room?
-cargo run --release -p overtick-blackbox -- inspect --input slice.parquet \
+# What happened in this room? The input is one file from there, or all of them
+cargo run --release -p overtick-blackbox -- inspect --input blackbox-data/ticks/shard3 \
     --from 100 --to 120 --room E13N26
 
 # Take one tick as a world a simulator can start from (no Memory, no segments)
-cargo run --release -p overtick-blackbox -- export --input slice.parquet \
-    --tick 110 --rooms E13N26 --terrain-dir terrain --out world.json
+cargo run --release -p overtick-blackbox -- export --input blackbox-data/ticks/shard3 \
+    --tick 110 --rooms E13N26 --terrain-dir blackbox-data/terrain/shard3 --out world.json
 
 # What would the new build have done differently?
 cargo run --release -p overtick-blackbox --features replay -- diff \
-    --base old.wasm --head new.wasm --input slice.parquet \
+    --base old.wasm --head new.wasm --input blackbox-data/ticks/shard3 \
     --terrain-dir blackbox-data/terrain/shard3
 ```
 

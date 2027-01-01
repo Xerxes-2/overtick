@@ -1,10 +1,16 @@
 use overtick_types::RoomName;
 
+/// What `TickOut::set_blackbox` records of a tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlackboxConfig {
+    /// Its room visuals carry the recording, so the bot can draw little else there.
     pub sink_room: RoomName,
+    /// A replay can start at any keyframe, which holds all that the bot can read. 0: only the first
+    /// tick, and when the collector asks for one.
     pub keyframe_every: u32,
+    /// The bot's own notes on the tick, which `inspect --obs` shows.
     pub obs_json: String,
+    /// What segments hold, which goes into keyframes only.
     pub keyframe_segments: Vec<(u8, Vec<u8>)>,
 }
 
