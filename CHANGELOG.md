@@ -6,12 +6,16 @@ What a bot or a server owner has to change, newest first.
 
 **Servers**
 
+- `overtick admin status` shows what the code of each bot takes of the CPU (`CPU avg`, `CPU max`) apart
+  from what it is billed (`billed avg`, `billed max`), which also has 0.2 ms for each intent. The most
+  expensive code comes first.
 - With many `.wasm` bots a tick is shorter, as JavaScript bots no longer wait until all of those are done.
 
 **Tests and simulators**
 
 - `overtick-runtime-v8`: `V8BotWorker::start_owned_snapshot` and `RunningTick` are gone; call
   `run_owned_snapshot_full` on a thread of your own.
+- `overtick-server`: `BotCost` has `compute` and `billed` for `average_cpu_ms` and `longest_cpu_ms`.
 
 ## 0.2.31 — 2027-01-01
 

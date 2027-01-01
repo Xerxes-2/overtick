@@ -173,7 +173,8 @@ fn wasm_tick_bills_intents_and_captures_logs() {
     assert_eq!(res.outcome, TickOutcome::Ok);
     assert_eq!(res.accepted_intents, 1);
     assert_eq!(res.output.logs, vec!["colony online"]);
-    assert!(res.cpu_used > 0.2, "time plus 0.2 for the intent");
+    let charge = res.cpu_used - res.compute_ms;
+    assert!(res.compute_ms > 0.0 && (0.19..0.3).contains(&charge), "0.2 for the intent: {charge}");
 }
 
 /// Encodes a minimal valid Wasm module importing `overtick.*` and exporting `memory`,

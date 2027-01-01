@@ -146,13 +146,14 @@ impl BotIsolate {
         let slot = self.isolate.get_slot_mut::<V8HostSlot>().ok_or_else(no_slot)?;
         let spent = halted || exhausted || slot.uncounted_instance;
         let active = slot.active.take().ok_or_else(no_slot)?;
-        let cpu_used = active.billed_cpu();
+        let (cpu_used, compute_ms) = (active.billed_cpu(), active.compute_ms());
         Ok(TickReport {
             outcome,
             finish,
             halted,
             spent,
             cpu_used,
+            compute_ms,
             accepted_intents: active.queue.count,
             intents: active.queue.accepted,
             global_intents: active.queue.global_accepted,

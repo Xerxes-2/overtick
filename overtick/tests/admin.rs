@@ -239,7 +239,7 @@ fn the_world_is_managed_while_the_server_runs() {
 #[test]
 fn status_shows_what_the_ticks_and_bots_cost() {
     let prepare = |state: &ServerState| {
-        let code = "module.exports.loop = () => { let s = 0; for (let i = 0; i < 1e6; i++) s += Math.sqrt(i); Memory.a = s + 'x'.repeat(2048); }";
+        let code = "module.exports.loop = () => { let s = 0; for (let i = 0; i < 1e6; i++) s += Math.sqrt(i); Memory.a = s + 'x'.repeat(2048); for (let i = 0; i < 20; i++) Game.notify('hi'); }";
         let code = [("main".to_owned(), JsModule::Text(code.into()))];
         state.upload_user_js_bundle(FRIEND, &BTreeMap::from(code)).expect("code");
     };
@@ -272,9 +272,11 @@ fn status_shows_what_the_ticks_and_bots_cost() {
     assert!(number(&row("fastest possible:")[0]) > 0.0, "{status}");
     assert!(status.contains("tools: 1 (friend 1)") && !status.contains("none yet"), "{status}");
     let friend = row("friend");
-    assert!(number(&friend[0]) > 0.0 && number(&friend[5]) >= 2.0, "{status}");
+    let (cpu, billed) = (number(&friend[0]), number(&friend[2]));
+    assert!(cpu > 0.0 && (3.8..4.2).contains(&(billed - cpu)), "{status}");
+    assert!(number(&friend[7]) >= 2.0, "{status}");
     if cfg!(target_os = "linux") {
-        assert!(!status.contains('?') && number(&friend[6]) > 1.0, "{status}");
+        assert!(!status.contains('?') && number(&friend[8]) > 1.0, "{status}");
     }
 }
 

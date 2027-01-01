@@ -208,7 +208,7 @@ impl V8BotInstance {
                 let unbilled = self.unbilled(cpu_used);
                 self.host = None;
                 let result = self.empty_result(V8TickOutcome::Exception(e.to_string()));
-                return Ok(V8TickResult { cpu_used, unbilled, ..result });
+                return Ok(V8TickResult { cpu_used, compute_ms: cpu_used, unbilled, ..result });
             }
         };
         let unbilled = self.unbilled(charged_ms(&report, self.cpu_bucket, &self.config));
@@ -265,6 +265,7 @@ impl V8BotInstance {
             };
             return V8TickResult {
                 cpu_used: report.cpu_used,
+                compute_ms: report.compute_ms,
                 output: BotOutput { logs: report.output.logs, ..BotOutput::default() },
                 html_log_indices: report.html_log_indices,
                 console_results: report.console_results,
@@ -284,6 +285,7 @@ impl V8BotInstance {
         V8TickResult {
             outcome: report.outcome,
             cpu_used: report.cpu_used,
+            compute_ms: report.compute_ms,
             cpu_bucket: self.cpu_bucket,
             accepted_intents: report.accepted_intents,
             intents: report.intents,
@@ -301,6 +303,7 @@ impl V8BotInstance {
         V8TickResult {
             outcome,
             cpu_used: 0.0,
+            compute_ms: 0.0,
             cpu_bucket: self.cpu_bucket,
             accepted_intents: 0,
             intents: BTreeMap::new(),

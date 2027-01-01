@@ -75,7 +75,10 @@ pub enum V8TickOutcome {
 #[derive(Debug, Clone)]
 pub struct V8TickResult {
     pub outcome: V8TickOutcome,
+    /// With the charge for intents.
     pub cpu_used: f64,
+    /// Without it.
+    pub compute_ms: f64,
     pub cpu_bucket: f64,
     pub accepted_intents: u32,
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,

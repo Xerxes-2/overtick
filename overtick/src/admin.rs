@@ -326,16 +326,27 @@ fn connections(c: &Connections) -> String {
 
 fn bot_costs(bots: &[BotCost]) -> String {
     let mut out = format!(
-        "{:<20}{:>10}{:>10}{:>10}{:>9}{:>8}{:>12}{:>13}",
-        "bot", "CPU avg", "CPU max", "timeouts", "skipped", "bucket", "Memory KiB", "process MiB"
+        "{:<20}{:>10}{:>10}{:>12}{:>12}{:>10}{:>9}{:>8}{:>12}{:>13}",
+        "bot",
+        "CPU avg",
+        "CPU max",
+        "billed avg",
+        "billed max",
+        "timeouts",
+        "skipped",
+        "bucket",
+        "Memory KiB",
+        "process MiB"
     );
     for b in bots {
         let _ = write!(
             out,
-            "\n{:<20}{:>10.1}{:>10.1}{:>10}{:>9}{:>8.0}{:>12.1}{:>13}",
+            "\n{:<20}{:>10.1}{:>10.1}{:>12.1}{:>12.1}{:>10}{:>9}{:>8.0}{:>12.1}{:>13}",
             shown_name(&b.name),
-            b.average_cpu_ms,
-            b.longest_cpu_ms,
+            b.compute.average,
+            b.compute.longest,
+            b.billed.average,
+            b.billed.longest,
             b.timeouts,
             b.skipped,
             b.bucket,

@@ -383,6 +383,7 @@ fn encode_report(report: TickReport) -> Vec<u8> {
     w.bool(report.halted);
     w.bool(report.spent);
     w.u64(report.cpu_used.to_bits());
+    w.u64(report.compute_ms.to_bits());
     w.u32(report.accepted_intents);
     w.opt(report.inter_shard_memory.as_ref(), |w, memory| w.opt_str(memory.as_deref()));
     w.u32(report.html_log_indices.len() as u32);
@@ -423,6 +424,7 @@ fn decode_report(bytes: &[u8]) -> Result<(TickReport, TickBatch), WireError> {
         halted: r.bool()?,
         spent: r.bool()?,
         cpu_used: f64::from_bits(r.u64()?),
+        compute_ms: f64::from_bits(r.u64()?),
         accepted_intents: r.u32()?,
         inter_shard_memory: r.opt(|r| r.opt(Reader::string))?,
         html_log_indices: r.vec(Reader::u32)?,
@@ -477,6 +479,9 @@ fn checked(
     report.finish = capped_outcome(report.finish);
     if !(0.0..=f64::MAX).contains(&report.cpu_used) {
         report.cpu_used = config.cpu_limit;
+    }
+    if !(0.0..=report.cpu_used).contains(&report.compute_ms) {
+        report.compute_ms = report.cpu_used;
     }
     report.inter_shard_memory.take_if(|memory| {
         memory
@@ -612,6 +617,7 @@ mod tests {
             halted: false,
             spent: false,
             cpu_used: 0.0,
+            compute_ms: 0.0,
             accepted_intents: 0,
             intents: BTreeMap::new(),
             global_intents: Vec::new(),
@@ -632,6 +638,7 @@ mod tests {
     fn a_report_is_not_believed() {
         let lie = TickReport {
             cpu_used: f64::NAN,
+            compute_ms: f64::NAN,
             accepted_intents: 9,
             inter_shard_memory: Some(Some("x".repeat(INTER_SHARD_MEMORY_MAX_LENGTH + 1))),
             html_log_indices: vec![0; 1 << 20],
@@ -652,6 +659,7 @@ mod tests {
         assert_eq!(result.intents, BTreeMap::from([(room, vec![(USER, intent)])]));
         assert_eq!(result.accepted_intents, 1);
         assert!(result.cpu_used >= 0.2, "{}", result.cpu_used);
+        assert!(result.compute_ms <= result.cpu_used, "{}", result.compute_ms);
         assert_eq!(result.output.raw_memory, None);
         assert_eq!(result.output.segments, BTreeMap::from([(1, "kept".to_owned())]));
         assert_eq!(result.inter_shard_memory, None);

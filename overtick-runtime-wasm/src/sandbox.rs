@@ -413,9 +413,7 @@ impl WasmBotInstance {
             CpuDeadline::start(cpu_loop_timeout_ms(tick_limit), BOT_WALL_LIMIT_MS);
         self.store.set_epoch_deadline(1);
         let outcome = self.invoke_guest();
-        let cpu_used = self.store.data().active.as_ref().map_or(0.0, ActiveTick::cpu_used);
-
-        let result = self.finish_tick(outcome, cpu_used, config)?;
+        let result = self.finish_tick(outcome, config)?;
         self.last_outcome = Some(result.outcome.clone());
         Ok(result)
     }
@@ -423,12 +421,13 @@ impl WasmBotInstance {
     fn finish_tick(
         &mut self,
         outcome: TickOutcome,
-        cpu_used: f64,
         config: SandboxConfig,
     ) -> Result<WasmTickResult, WasmError> {
         // Officially an exception out of `loop()` still commits the tick; only a CPU timeout loses it.
         let timed_out = outcome == TickOutcome::TimedOut;
         let active = self.store.data_mut().active.take();
+        let (compute_ms, cpu_used) =
+            active.as_ref().map_or((0.0, 0.0), |a| (a.clock.elapsed_ms(), a.cpu_used()));
         if !matches!(outcome, TickOutcome::Ok | TickOutcome::GuestError(_)) {
             self.reset_after_trap(config)?;
         }
@@ -436,7 +435,7 @@ impl WasmBotInstance {
             self.cpu_bucket = cpu_bucket_after_run(self.cpu_bucket, config.cpu_limit, cpu_used);
         }
         let mut result = WasmTickResult::empty(outcome, self.cpu_bucket);
-        result.cpu_used = cpu_used;
+        (result.compute_ms, result.cpu_used) = (compute_ms, cpu_used);
         if let Some(a) = active {
             self.last_memory = a.raw_memory;
             self.last_segments = a.snapshot.segments;

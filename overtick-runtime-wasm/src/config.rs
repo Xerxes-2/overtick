@@ -55,7 +55,10 @@ pub enum TickOutcome {
 #[derive(Debug, Clone)]
 pub struct WasmTickResult {
     pub outcome: TickOutcome,
+    /// Intents included.
     pub cpu_used: f64,
+    /// Without the charge for intents.
+    pub compute_ms: f64,
     pub accepted_intents: u32,
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     pub global_intents: Vec<(UserId, GlobalIntent)>,
@@ -69,6 +72,7 @@ impl WasmTickResult {
         Self {
             outcome,
             cpu_used: 0.0,
+            compute_ms: 0.0,
             accepted_intents: 0,
             intents: BTreeMap::new(),
             global_intents: Vec::new(),

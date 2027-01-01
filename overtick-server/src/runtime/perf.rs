@@ -34,8 +34,11 @@ impl TickClock {
 }
 
 pub(super) struct BotRun {
-    /// Zero if the bot was skipped, as its bucket was empty or it did not start.
-    pub cpu_ms: f64,
+    /// The CPU of its code alone.
+    pub compute_ms: f64,
+    /// With the charge for intents. Zero if the bot was skipped, as its bucket was empty or it did
+    /// not start.
+    pub billed_ms: f64,
     pub timed_out: bool,
     pub process: Option<u32>,
 }
@@ -70,11 +73,11 @@ impl PerfLog {
     /// Whether the bot ran or was skipped in these ticks.
     fn measure(&self, bot: &mut BotCost) -> bool {
         let ticks: Vec<_> = self.ticks.iter().filter_map(|t| t.bots.get(&bot.user)).collect();
-        let cpu_ms: Vec<f64> = ticks.iter().map(|run| run.cpu_ms).filter(|&ms| ms > 0.0).collect();
-        bot.average_cpu_ms = cpu_ms.iter().sum::<f64>() / cpu_ms.len().max(1) as f64;
-        bot.longest_cpu_ms = cpu_ms.iter().copied().fold(0.0, f64::max);
+        let ran: Vec<_> = ticks.iter().filter(|run| run.billed_ms > 0.0).collect();
+        bot.compute = CpuCost::of(ran.iter().map(|run| run.compute_ms));
+        bot.billed = CpuCost::of(ran.iter().map(|run| run.billed_ms));
         bot.timeouts = ticks.iter().filter(|run| run.timed_out).count();
-        bot.skipped = ticks.len() - cpu_ms.len();
+        bot.skipped = ticks.len() - ran.len();
         !ticks.is_empty()
     }
 
@@ -106,13 +109,28 @@ impl Timing {
     }
 }
 
+/// In ms a tick, of the ticks that were not skipped.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CpuCost {
+    pub average: f64,
+    pub longest: f64,
+}
+
+impl CpuCost {
+    fn of(ticks: impl ExactSizeIterator<Item = f64> + Clone) -> Self {
+        let average = ticks.clone().sum::<f64>() / ticks.len().max(1) as f64;
+        Self { average, longest: ticks.fold(0.0, f64::max) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BotCost {
     pub user: UserId,
     pub name: String,
-    /// Of the ticks that were not skipped.
-    pub average_cpu_ms: f64,
-    pub longest_cpu_ms: f64,
+    /// What its code takes of the machine.
+    pub compute: CpuCost,
+    /// With the charge for intents.
+    pub billed: CpuCost,
     pub timeouts: usize,
     /// Ticks that the bot missed, as its bucket was empty or it did not start.
     pub skipped: usize,
@@ -130,8 +148,8 @@ impl BotCost {
         Self {
             user: user.id,
             name: user.username.to_string(),
-            average_cpu_ms: 0.0,
-            longest_cpu_ms: 0.0,
+            compute: CpuCost::default(),
+            billed: CpuCost::default(),
             timeouts: 0,
             skipped: 0,
             bucket: user.cpu_bucket(),
@@ -231,7 +249,7 @@ impl ServerState {
             let memories = self.inner.user_memories.read();
             bot.memory_len = memories.map_or(0, |m| m.get(&bot.user).map_or(0, Vec::len));
         }
-        bots.sort_by(|a, b| b.average_cpu_ms.total_cmp(&a.average_cpu_ms));
+        bots.sort_by(|a, b| b.compute.average.total_cmp(&a.compute.average));
         Performance {
             ticks,
             period,
@@ -277,9 +295,9 @@ mod tests {
         world.register_user(UserId(7), "bot");
         let mut bot = BotCost::unmeasured(&world.users[&UserId(7)]);
         assert!(!log.measure(&mut bot));
-        let mut tick = |ms: u32, cpu_ms, timed_out| {
+        let mut tick = |ms: u32, billed_ms, timed_out| {
             let clock = TickClock { work: vec![("bots", MS * ms)], ..TickClock::start() };
-            let run = BotRun { cpu_ms, timed_out, process: None };
+            let run = BotRun { compute_ms: billed_ms / 2.0, billed_ms, timed_out, process: None };
             log.record(None, clock, BotRuns::from([(UserId(7), run)]));
         };
         tick(1000, 1000.0, false);
@@ -291,8 +309,9 @@ mod tests {
         let bots = Timing::of(log.ticks.iter().map(|t| t.work[0].1));
         assert_eq!(bots, Some(Timing { average: 2 * MS, longest: 101 * MS }));
         assert!(log.measure(&mut bot));
-        assert_eq!((bot.longest_cpu_ms, bot.timeouts, bot.skipped), (101.0, 1, 49));
-        assert_eq!(bot.average_cpu_ms, 151.0 / 51.0);
+        assert_eq!((bot.timeouts, bot.skipped), (1, 49));
+        assert_eq!(bot.billed, CpuCost { average: 151.0 / 51.0, longest: 101.0 });
+        assert_eq!(bot.compute, CpuCost { average: 75.5 / 51.0, longest: 50.5 });
         assert_eq!(Timing::of(std::iter::empty()), None);
     }
 }

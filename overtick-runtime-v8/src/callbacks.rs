@@ -42,7 +42,7 @@ pub(crate) struct ActiveV8Tick {
 }
 
 impl ActiveV8Tick {
-    fn compute_ms(&self) -> f64 {
+    pub(crate) fn compute_ms(&self) -> f64 {
         self.clock.elapsed_ms()
     }
 

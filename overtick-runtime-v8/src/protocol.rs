@@ -25,6 +25,7 @@ pub(crate) struct TickReport {
     /// The isolate cannot run another tick.
     pub spent: bool,
     pub cpu_used: f64,
+    pub compute_ms: f64,
     pub accepted_intents: u32,
     pub intents: BTreeMap<RoomName, Vec<(UserId, Intent)>>,
     pub global_intents: Vec<(UserId, GlobalIntent)>,

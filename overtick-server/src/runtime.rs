@@ -46,7 +46,7 @@ use overtick_types::{
     },
 };
 use overtick_wire::record::KEYFRAME_EXPRESSION;
-pub use perf::{BotCost, Connections, Performance, Timing};
+pub use perf::{BotCost, Connections, CpuCost, Performance, Timing};
 use perf::{BotRun, BotRuns, PerfLog, TickClock};
 use rayon::prelude::*;
 use saving::PeriodicSave;
@@ -3257,6 +3257,8 @@ struct BotRunOutcome {
     console_results: Vec<String>,
     errors: Vec<String>,
     cpu_used: f64,
+    /// Without the charge for intents.
+    compute_ms: f64,
     cpu_bucket: Option<f64>,
     cpu_limit_hit: bool,
     /// Of a JavaScript bot that ran.
@@ -3432,6 +3434,7 @@ fn wasm_result_to_outcome(res: overtick_runtime_wasm::WasmTickResult) -> BotRunO
         output: res.output,
         errors,
         cpu_used: res.cpu_used,
+        compute_ms: res.compute_ms,
         cpu_bucket: Some(res.cpu_bucket),
         cpu_limit_hit,
         ..BotRunOutcome::default()
@@ -3470,8 +3473,9 @@ fn record_metered_outcome(
     mem_len: usize,
     outcome: BotRunOutcome,
 ) {
-    let BotRunOutcome { cpu_used: cpu_ms, cpu_limit_hit: timed_out, process, .. } = outcome;
-    batch.bot_runs.insert(user, BotRun { cpu_ms, timed_out, process });
+    let BotRunOutcome { cpu_used: billed_ms, compute_ms, process, .. } = outcome;
+    let timed_out = outcome.cpu_limit_hit;
+    batch.bot_runs.insert(user, BotRun { compute_ms, billed_ms, timed_out, process });
     let cpu = (!outcome.cpu_limit_hit).then_some(outcome.cpu_used);
     batch.cpu_by_user.insert(user, (cpu, mem_len));
     if let Some(bucket) = outcome.cpu_bucket {
@@ -3503,6 +3507,7 @@ fn v8_result_to_outcome(result: Result<V8TickResult, V8Error>) -> BotRunOutcome 
                 console_results: res.console_results,
                 errors,
                 cpu_used: res.cpu_used,
+                compute_ms: res.compute_ms,
                 cpu_bucket: Some(res.cpu_bucket),
                 cpu_limit_hit,
                 unbilled: Some(res.unbilled),

@@ -52,6 +52,7 @@ fn text_of(result: V8TickResult) -> String {
         "{:?}",
         V8TickResult {
             cpu_used: 0.0,
+            compute_ms: 0.0,
             cpu_bucket: 0.0,
             unbilled: Duration::ZERO,
             process: None,
@@ -229,6 +230,7 @@ fn a_process_that_hangs_is_replaced() {
     let start = Instant::now();
     let result = bot.run_tick(&world, USER).unwrap();
     assert!(!result.unbilled.is_zero());
+    assert!(result.compute_ms > 0.0 && result.compute_ms == result.cpu_used);
     let outcome = result.outcome;
     let V8TickOutcome::Exception(error) = outcome else { panic!("{outcome:?}") };
     assert!(error.contains("did not answer in time"), "{error}");
