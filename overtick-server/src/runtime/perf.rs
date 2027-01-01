@@ -33,6 +33,8 @@ impl TickClock {
 }
 
 pub(super) struct BotRun {
+    /// On the clock, with what the server does for it.
+    pub took: Duration,
     /// The CPU of its code alone.
     pub compute_ms: f64,
     /// With the charge for intents. Zero if the bot was skipped, as its bucket was empty or it did
@@ -82,6 +84,18 @@ impl PerfLog {
 
     fn ran_last(&self, user: UserId) -> bool {
         self.ticks.back().is_some_and(|t| t.bots.contains_key(&user))
+    }
+
+    /// The average of the ticks that were not skipped.
+    pub(super) fn usual_times(&self) -> BTreeMap<UserId, Duration> {
+        let mut sums = BTreeMap::<_, (Duration, u32)>::new();
+        let runs = self.ticks.iter().flat_map(|t| &t.bots);
+        for (&user, run) in runs.filter(|(_, run)| run.billed_ms > 0.0) {
+            let (sum, count) = sums.entry(user).or_default();
+            *sum += run.took;
+            *count += 1;
+        }
+        sums.into_iter().map(|(user, (sum, count))| (user, sum / count)).collect()
     }
 
     fn processes(&self) -> BTreeMap<UserId, u32> {
@@ -296,7 +310,13 @@ mod tests {
         assert!(!log.measure(&mut bot));
         let mut tick = |ms: u32, billed_ms, timed_out| {
             let clock = TickClock { work: vec![("bots", MS * ms)], ..TickClock::start() };
-            let run = BotRun { compute_ms: billed_ms / 2.0, billed_ms, timed_out, process: None };
+            let run = BotRun {
+                took: MS * ms,
+                compute_ms: billed_ms / 2.0,
+                billed_ms,
+                timed_out,
+                process: None,
+            };
             log.record(None, clock, BotRuns::from([(UserId(7), run)]));
         };
         tick(1000, 1000.0, false);
@@ -307,6 +327,7 @@ mod tests {
         assert_eq!(log.ticks.len(), KEPT_TICKS);
         let bots = Timing::of(log.ticks.iter().map(|t| t.work[0].1));
         assert_eq!(bots, Some(Timing { average: 2 * MS, longest: 101 * MS }));
+        assert_eq!(log.usual_times(), BTreeMap::from([(UserId(7), 151 * MS / 51)]));
         assert!(log.measure(&mut bot));
         assert_eq!((bot.timeouts, bot.skipped), (1, 49));
         assert_eq!(bot.billed, CpuCost { average: 151.0 / 51.0, longest: 101.0 });

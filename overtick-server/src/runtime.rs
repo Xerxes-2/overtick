@@ -9,6 +9,7 @@ mod shared_world;
 mod tokens;
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
@@ -2371,22 +2372,26 @@ impl ServerState {
             }
             ready.push((user, seated, in_sight));
         }
+        // A long one that starts last holds up the tick alone.
+        let usual = self.inner.perf.lock().map_or_default(|perf| perf.usual_times());
+        ready.sort_by_key(|(user, ..)| usual.get(user).copied().map(Reverse));
         // A thread waits for its JS bot, so that every bot has a CPU: Windows bills them by wall
         // clock, and `JsRests` counts the time that they wait for one.
-        let outcomes: Vec<_> = ready
-            .into_par_iter()
-            .with_max_len(1)
+        let outcomes: BTreeMap<_, _> = ready
+            .into_iter()
+            .par_bridge()
             .map(|(user, seated, in_sight)| {
+                let start = Instant::now();
                 let run = if let SeatedBot::V8(worker) = seated {
                     self.run_v8_bot(&world, &terrains, &rules, user, in_sight, worker)
                 } else {
                     self.run_local_bot(&world, &rules, user, in_sight, seated)
                 };
-                (user, run)
+                (user, (run, start.elapsed()))
             })
             .collect();
-        for (user, (mem_len, outcome)) in outcomes {
-            record_metered_outcome(batch, user, mem_len, outcome);
+        for (user, ((mem_len, outcome), took)) in outcomes {
+            record_metered_outcome(batch, user, mem_len, outcome, took);
         }
     }
 
@@ -3534,10 +3539,11 @@ fn record_metered_outcome(
     user: UserId,
     mem_len: usize,
     outcome: BotRunOutcome,
+    took: Duration,
 ) {
     let BotRunOutcome { cpu_used: billed_ms, compute_ms, process, .. } = outcome;
     let timed_out = outcome.cpu_limit_hit;
-    batch.bot_runs.insert(user, BotRun { compute_ms, billed_ms, timed_out, process });
+    batch.bot_runs.insert(user, BotRun { took, compute_ms, billed_ms, timed_out, process });
     let cpu = (!outcome.cpu_limit_hit).then_some(outcome.cpu_used);
     batch.cpu_by_user.insert(user, (cpu, mem_len));
     if let Some(bucket) = outcome.cpu_bucket {

@@ -7,6 +7,8 @@ What a bot or a server owner has to change, newest first.
 **Servers**
 
 - `overtick admin status | head` no longer ends with a panic.
+- With more bots than threads a tick is shorter, as the bots that take the longest run first: with 40
+  grown bots they take about 30 ms together on 8 cores, not 32.
 
 ## 0.2.32 — 2027-01-01
 

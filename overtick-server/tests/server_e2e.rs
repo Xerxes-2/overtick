@@ -3822,6 +3822,33 @@ fn js_bots_do_not_wait_until_all_others_are_done() {
 }
 
 #[test]
+fn the_longest_bots_start_first() {
+    let state = ServerState::new(World::new(1), None, ServerConfig::default()).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let seat = |name: &'static str, ms: u32| {
+        let (user, _) = state.register_or_signin(name).unwrap();
+        let source = format!(
+            "module.exports.loop = () => {{
+            const start = Date.now(); while (Date.now() < start + {ms}); RawMemory.set('' + start); }};"
+        );
+        state.upload_user_js(user, &[("main".to_owned(), source)].into()).unwrap();
+        (user, name)
+    };
+    let order = |users: &[(UserId, &'static str)]| {
+        pool.install(|| state.step_once());
+        let start = |user| String::from_utf8(state.raw_memory(user)).unwrap();
+        let mut names: Vec<_> = users.iter().map(|&(user, name)| (start(user), name)).collect();
+        names.sort();
+        names.into_iter().map(|(_, name)| name).collect::<Vec<_>>()
+    };
+    let mut users = vec![seat("short", 1), seat("long", 200)];
+    assert_eq!(order(&users), ["short", "long"]);
+    assert_eq!(order(&users), ["long", "short"]);
+    users.push(seat("new", 1));
+    assert_eq!(order(&users), ["new", "long", "short"]);
+}
+
+#[test]
 fn a_player_changes_the_world_while_a_bot_runs() {
     let user = UserId(1);
     let (world, room, ..) = make_server_world(user);
