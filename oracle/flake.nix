@@ -94,6 +94,7 @@
           default = pkgs.mkShell {
             packages = [
               modules.nodejs
+              pkgs.cargo-nextest
               rustqual
               semverChecks
             ];

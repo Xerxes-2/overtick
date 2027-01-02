@@ -26,5 +26,9 @@ node scripts/qual-gate.mjs
 echo "==> published API against the last release"
 ./scripts/api-check.sh
 
-echo "==> cargo test"
-cargo test --workspace --features overtick-blackbox/replay
+echo "==> cargo nextest"
+cargo nextest run --workspace --features overtick-blackbox/replay --no-fail-fast
+
+# nextest runs none of these.
+echo "==> doc tests"
+cargo test --workspace --features overtick-blackbox/replay --doc

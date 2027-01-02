@@ -1,0 +1,3 @@
+[registry]
+# A hijacked release is mostly found within days.
+global-min-publish-age = "7 days"

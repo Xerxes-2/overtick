@@ -1838,7 +1838,8 @@ fn env_u64(name: &str, default: u64) -> u64 {
 }
 
 pub(crate) fn run_fuzz<C: FuzzCase>() {
-    // The panic hook is process-wide, and each run already uses every core.
+    // The panic hook is process-wide, and each run already uses every core. `.config/nextest.toml`
+    // makes them take turns under nextest, where each test is a process of its own.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let first = env_u64("OVERTICK_FUZZ_SEED", 1);

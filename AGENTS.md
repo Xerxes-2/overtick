@@ -22,8 +22,8 @@ sentence, one place for a fact to two, and short reports to long ones.
   `overtick-rules`, and `overtick-wire` lightweight and
   `wasm32-unknown-unknown`-clean.
 - **Latest dependency versions**: when adding a crate in `Cargo.toml`, check
-  `cargo info <crate>` and declare the latest release at its leftmost non-zero
-  SemVer component (e.g. `1`, `0.23`, `0.4`).
+  `cargo info <crate>` and declare the latest release that is at least 7 days old at
+  its leftmost non-zero SemVer component (e.g. `1`, `0.23`, `0.4`).
 
 ## Writing prose
 
@@ -46,7 +46,8 @@ sentence, one place for a fact to two, and short reports to long ones.
 3. `cargo clippy` on the `wasm32-unknown-unknown` crates (see the script).
 4. `rustqual` complexity and duplication checks.
 5. `scripts/api-check.sh`: a break in a published API needs a version bump.
-6. `cargo test --workspace` (including `@screeps/engine` differential tests).
+6. `cargo nextest run --workspace` (including `@screeps/engine` differential tests), and
+   the doc tests.
 
 Every new engine mechanic must include a differential test against `oracle/`
 matching official `@screeps/engine` behavior.
@@ -84,4 +85,5 @@ to ship.
 5. Release (tag, crates.io) only when asked, and only the line that changed
    (`ARCHITECTURE.md` §1). `./scripts/release-notes.sh TAG` must pass on the local tag
    before it is pushed; the tags of the SDK and its engine need each other, so push both
-   at once.
+   at once. Publish with `--locked` and `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`:
+   `.cargo/config.toml` refuses our own crates too while they are new.

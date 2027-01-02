@@ -2,7 +2,7 @@
 //! `fixtures/pathfinder-bot`, a `screeps-game-api` bot, on `overtick-server`: each tick it runs the
 //! same searches through the runtime's `PathFinder` and through `overtick_screeps::pathfinder`.
 
-use std::{collections::BTreeMap, path::Path, process::Command, sync::Mutex};
+use std::{collections::BTreeMap, path::Path, process::Command};
 
 use base64::Engine as _;
 use overtick_engine::{RoomState, SectorConfig, generate_sector_world};
@@ -16,9 +16,6 @@ const SCENARIOS: usize = 10;
 
 /// The bot's modules: `main`, its loader, wasm-bindgen's glue, and the wasm.
 fn bundle(main: String) -> BTreeMap<String, JsModule> {
-    // The tests write and read the same files.
-    static FILES: Mutex<()> = Mutex::new(());
-    let _files = FILES.lock();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture = root.join("fixtures/pathfinder-bot");
     let target = root.join("../target/wasm-fixtures");
@@ -31,31 +28,27 @@ fn bundle(main: String) -> BTreeMap<String, JsModule> {
         .expect("spawn cargo build for pathfinder-bot");
     assert!(status.success(), "building pathfinder-bot failed");
 
-    let out = target.join("pathfinder-bot-js");
-    wasm_bindgen_cli_support::Bindgen::new()
+    let mut output = wasm_bindgen_cli_support::Bindgen::new()
         .input_path(target.join("wasm32-unknown-unknown/release/pathfinder_bot.wasm"))
         .out_name("bot")
         .typescript(false)
         .no_modules(true)
         .unwrap()
-        .generate(&out)
+        .generate_output()
         .unwrap();
-    let read = |p: &Path| std::fs::read(p).unwrap();
-    let glue = String::from_utf8(read(&out.join("bot.js"))).unwrap();
+    let glue = output.js().to_owned();
+    let wasm = output.wasm_mut().emit_wasm();
     BTreeMap::from([
         ("main".into(), JsModule::Text(main)),
         (
             "loader".into(),
-            JsModule::Text(String::from_utf8(read(&fixture.join("loader.js"))).unwrap()),
+            JsModule::Text(std::fs::read_to_string(fixture.join("loader.js")).unwrap()),
         ),
         // The no-modules glue only declares a global; a Screeps module must export it.
         ("bot".into(), JsModule::Text(format!("{glue}\nmodule.exports = wasm_bindgen;"))),
         (
             "bot_bg".into(),
-            JsModule::Binary {
-                binary: base64::engine::general_purpose::STANDARD
-                    .encode(read(&out.join("bot_bg.wasm"))),
-            },
+            JsModule::Binary { binary: base64::engine::general_purpose::STANDARD.encode(wasm) },
         ),
     ])
 }

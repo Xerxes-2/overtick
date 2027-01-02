@@ -1,0 +1,4 @@
+# Each of them uses every core, and other tests have time limits.
+[[profile.default.overrides]]
+filter = 'test(/^fuzz_/)'
+threads-required = "num-test-threads"
