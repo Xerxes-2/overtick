@@ -48,6 +48,9 @@ sentence, one place for a fact to two, and short reports to long ones.
 5. `scripts/api-check.sh`: a break in a published API needs a version bump.
 6. `cargo nextest run --workspace` (including `@screeps/engine` differential tests), and
    the doc tests.
+7. `scripts/template-check.sh`: `template/` builds and plays as the project it becomes. It is
+   generated from `main` but takes the released SDK, so what it uses of a new API needs a
+   release of the SDK.
 
 Every new engine mechanic must include a differential test against `oracle/`
 matching official `@screeps/engine` behavior.

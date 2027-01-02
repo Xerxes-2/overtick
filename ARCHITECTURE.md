@@ -41,6 +41,8 @@ Screeps server via `overtick-sdk/bridge.js` (zero `wasm-bindgen`).
   one-tick world `export`, and Wasmtime single/two-wasm wire replayer
   (`replay` / `diff`).
 - `overtick` — Top-level CLI (`sim` / `bench` / `serve` / `admin`).
+- `template/` — What `cargo generate` makes a bot project from: a one-room bot, its
+  test, and `cargo deploy`. Not in the workspace; `scripts/template-check.sh` checks it.
 - `oracle/` — Node `@screeps/engine` differential testing harness.
 
 Dependency direction flows strictly downward: `overtick-types` sits at the root

@@ -1,0 +1,3 @@
+[alias]
+deploy = "run --quiet --package deploy --"
+log = "run --quiet --package deploy -- --log"

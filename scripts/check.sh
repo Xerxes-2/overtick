@@ -32,3 +32,6 @@ cargo nextest run --workspace --features overtick-blackbox/replay --no-fail-fast
 # nextest runs none of these.
 echo "==> doc tests"
 cargo test --workspace --features overtick-blackbox/replay --doc
+
+echo "==> the template as a project"
+./scripts/template-check.sh

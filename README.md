@@ -20,7 +20,44 @@ Write your Screeps bot in Rust, test it in milliseconds, and ship the same
 [`overtick-screeps`](/overtick-screeps/README.md) replaces `screeps::pathfinder`
 with the same results, 2.7–3.8× as fast.
 
+## Start from a bot that plays
+
+```bash
+cargo install cargo-generate
+cargo generate Xerxes-2/overtick template --name my-bot
+```
+
+This gives you [a small bot](/template) that runs a room, a test that plays it, and `cargo deploy`,
+which uploads it to your own server or the official one. Its README goes through all three.
+
 ## Write a bot
+
+In Screeps, `creep.harvest(source)` does not harvest. It writes down an order, an *intent*, and the
+server carries out everybody's together once all bots are done. Until then nothing in your world
+changes. So a tick is a function: a world goes in, a list of intents comes out.
+
+The API has that shape. `WorldView` is the world, which you only read, and `TickOut` takes the
+intents. In between are plain values and functions of your own. Coming from a bot made of objects:
+
+| You may be used to | Here |
+| :--- | :--- |
+| `creep.harvest(source)` | return `Intent::Creep { actor, action: CreepAction::Harvest(source.id) }` |
+| `creep.moveTo(target)` | `out.creep(creep).move_towards(world, room, pos, range)`, or [one plan for all steps](/template/src/movement.rs) |
+| `class Hauler { run() { … } }`, each creep deciding for itself | a function that gives all haulers their jobs, so that no two take the same |
+| a `Game` object kept for later | its `ObjId`, looked up again next tick |
+| `creep.memory.working` | a field of your bot, and [raw memory](https://docs.rs/overtick-sdk/latest/overtick_sdk/struct.WorldView.html#method.raw_memory) for what must survive a restart of it |
+
+What you get for it:
+
+- **The compiler stays out of your way.** In Rust, `for hauler in &self.haulers { self.assign(hauler) }`
+  does not compile if `assign` changes `self`, which the loop still reads. Here you read through `&`
+  and need `&mut` once, to send.
+- **You can look before you send.** An `Intent` is data: compare it, drop it, replace it, or let a
+  test check the plan without playing a tick.
+- **It is fast as `.wasm`.** All visible rooms come in at once and the intents leave at once, without
+  a call to JavaScript for every property.
+- **It can be run again.** The same world and bot give the same intents, so a recorded tick shows
+  what a new build would do differently.
 
 ```toml
 [lib]
@@ -35,25 +72,38 @@ overtick-sdk = { version = "0.2", features = ["native"] }
 ```
 
 ```rust
-use overtick_sdk::{ScreepsBot, TickOut, WorldView};
+use overtick_sdk::{CreepAction, Intent, RoomName, ScreepsBot, TickOut, WorldView};
 
 #[derive(Default)]
 pub struct MyBot;
 
 impl ScreepsBot for MyBot {
     fn tick(&mut self, world: &WorldView<'_>, out: &mut TickOut<'_>) {
-        for creep in world.my_creeps() {
-            if let Some(source) = world.sources(creep.room).first() {
-                let _ = out.creep(creep).harvest(source.id);
+        for (room, intent) in plan(world) {
+            if let Err(error) = out.try_submit(room, intent) {
+                out.log(&format!("{error:?}"));
             }
         }
     }
 }
 
+fn plan(world: &WorldView<'_>) -> Vec<(RoomName, Intent)> {
+    let mut intents = Vec::new();
+    for creep in world.my_creeps() {
+        if let Some(source) = world.sources(creep.room).first() {
+            let action = CreepAction::Harvest(source.id);
+            intents.push((creep.room, Intent::Creep { actor: creep.id(), action }));
+        }
+    }
+    intents
+}
+
 overtick_sdk::export_bot!(MyBot);
 ```
 
-[`colony-bot`](/overtick-runtime-wasm/fixtures/colony-bot) is a fuller example.
+`try_submit` answers as the official call would, such as `NotInRange`. For one call at a time there
+is also `out.creep(creep).harvest(source.id)`, and the like. The [template](/template) shows a whole
+bot built from such steps.
 
 `overtick-sdk` is the only crate a bot needs: game types are in its root and in
 `types`, path search in `pathfinder`. A panic is logged and costs the tick and
@@ -104,6 +154,8 @@ fn miner_fills_up() {
 
 ## Ship it to Official Screeps
 
+`cargo deploy` of the [template](/template) does this. By hand:
+
 ```bash
 cargo build --release --target wasm32-unknown-unknown
 ```
@@ -126,14 +178,14 @@ cp "$(cargo metadata --format-version 1 | jq -r '.packages[]
 
 ## Run your own server
 
-From a clone of this repository:
-
 ```bash
+cargo install overtick --locked
+
 # A fresh 10×10 sector, saved to disk, with invaders, power banks and deposits
-cargo run --release -p overtick -- serve --sector --director --db world.redb
+overtick serve --sector --director --db world.redb
 
 # Continue from an official private server's save, with your code already loaded
-cargo run --release -p overtick -- serve --load db.json \
+overtick serve --load db.json \
     --load-user me --load-password secret --load-code ./dist
 ```
 

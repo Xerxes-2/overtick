@@ -1,0 +1,28 @@
+[package]
+name = "{{project-name}}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "bot"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+overtick-sdk = "0.2"
+
+[dev-dependencies]
+overtick-engine = "0.2"
+overtick-sdk = { version = "0.2", features = ["native"] }
+
+[workspace]
+members = ["deploy"]
+default-members = ["."]
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# The simulator runs in these.
+[profile.test]
+opt-level = 2

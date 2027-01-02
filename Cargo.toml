@@ -20,6 +20,8 @@ exclude = [
   "overtick-runtime-wasm/fixtures/colony-bot",
   "overtick-runtime-wasm/fixtures/panic-bot",
   "overtick-screeps/fixtures/pathfinder-bot",
+  "template",
+  "target/template",
 ]
 
 [workspace.package]

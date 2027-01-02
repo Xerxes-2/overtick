@@ -6,6 +6,8 @@ rises when you have to act. Simulators also have [that of the engine](/overtick-
 ## Unreleased
 
 - `overtick-blackbox --version` tells the version.
+- `cargo generate Xerxes-2/overtick template` makes a project: a bot that runs a room, a test that plays it,
+  and `cargo deploy`.
 - New: `WorldView::room_of(id)`, as an `Intent` goes out with the room of its actor. Also
   `RoomView::energy_capacity_available`, `my_structures(kind)` and `structures(kind)`, and `BRIDGE_JS`. A
   `CreepView` is used as its `Creep`: `creep.store`, not `creep.creep.store`.

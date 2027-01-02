@@ -1,0 +1,3 @@
+[template]
+# Only here is a placeholder: Rust's own `{{` stays as it is.
+include = ["Cargo.toml"]
