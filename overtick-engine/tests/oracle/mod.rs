@@ -13,8 +13,8 @@ pub(crate) use std::{
 };
 
 pub(crate) use overtick_engine::{
-    Room, RoomState, World, processor::process_room, rampart_hits_goal, stronghold_population,
-    stronghold_template_for_level,
+    Room, RoomState, World, processor::process_room, rampart_hits_goal, ruin_hits_max,
+    stronghold_population, stronghold_template_for_level,
 };
 pub(crate) use overtick_types::{
     BodyPartType, ConstructionSite, ControllerAction, Creep, CreepAction, Deposit,
@@ -635,8 +635,10 @@ pub(crate) fn room_to_oracle_objects(room: &RoomState) -> Vec<Value> {
             "id": ruin.structure_id.to_string(),
             "type": ruin.structure_type.screeps_name(),
             "hits": 0,
-            "hitsMax": ruin.structure_hits_max,
         });
+        if let Some(hits_max) = ruin_hits_max(ruin) {
+            s.insert("hitsMax", hits_max).unwrap();
+        }
         if let Some(owner) = ruin.structure_owner {
             s.insert("user", uid_str(owner)).unwrap();
         }

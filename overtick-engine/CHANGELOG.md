@@ -3,6 +3,13 @@
 What changes for simulators, newest first. Before 1.0 the second number of a version rises when you have to
 act. Bots have [a changelog of their own](/overtick-sdk/CHANGELOG.md).
 
+## Unreleased
+
+- Two creeps move to one tile, and one of them dies in that tick: it competes with the load it died with, as
+  officially, not with that of its `move`.
+- `room_objects` leaves out the `structure.hitsMax` of a neutral extractor's ruin, which was 0. New:
+  `ruin_hits_max`.
+
 ## 0.2.34 — 2027-01-02
 
 - This crate has versions of its own. With `overtick-sdk` from 0.2.34 on, `cargo update` brings a newer engine

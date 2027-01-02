@@ -1747,7 +1747,7 @@ function hydrateRoom(roomName, raw, myUserId, objById) {
         my: r.structure_owner == null ? undefined : r.structure_owner === myUserId,
         owner: r.structure_owner != null ? { username: usernameOf(r.structure_owner) } : undefined,
         hits: 0,
-        hitsMax: r.structure_hits_max || 0,
+        hitsMax: r.hits_max,
         pos: rPos,
         room,
       },

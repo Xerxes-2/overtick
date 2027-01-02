@@ -2483,6 +2483,20 @@ fn js_audit_v8_parity_memory_isactive_proto_spawn_pathfinder_and_visuals() {
         decay_time: 599,
         store: Store::with_general_capacity(1000),
     });
+    let hitless = [(820, StructureType::Extractor), (822, StructureType::Rampart)];
+    for (id, structure_type) in hitless {
+        room.ruins.push(Ruin {
+            id: ObjId::from_u64(id),
+            pos: Pos::new(14, 12).unwrap(),
+            structure_id: ObjId::from_u64(id + 1),
+            structure_type,
+            structure_owner: None,
+            structure_hits_max: 0,
+            destroy_time: 99,
+            decay_time: 599,
+            store: Store::default(),
+        });
+    }
     world.insert_room(room);
 
     // Hidden room with player's construction site -> must appear in Game.constructionSites & getObjectById
@@ -2560,7 +2574,8 @@ fn js_audit_v8_parity_memory_isactive_proto_spawn_pathfinder_and_visuals() {
           const cpuOk = Game.cpuLimit === Game.cpu.tickLimit && typeof Game.cpu.unlock === 'function';
           // H14: Tombstone.creep & Ruin.structure prototypes
           const tombRuinOk = (tomb.creep instanceof Creep) && tomb.creep.saying === 'bye'
-            && (ruin.structure instanceof StructureTower) && ruin.structure.hitsMax === 3000;
+            && (ruin.structure instanceof StructureTower) && ruin.structure.hitsMax === 3000
+            && c.room.lookForAt(LOOK_RUINS, 14, 12).map((r) => String(r.structure.hitsMax)).join() === 'undefined,0';
           // H15: hidden constructionSites
           const hiddenSiteOk = !!hiddenSite && !!Game.constructionSites[hiddenSite.id] && hiddenSite.room === undefined;
           // H9: UTF-16 RawMemory & defaultPublicSegment & publicSegments > 10 & foreign null

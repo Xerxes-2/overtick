@@ -6606,6 +6606,26 @@ fn diff_deploy_clears_a_tile_in_creation_order() {
 }
 
 #[test]
+fn diff_ruin_of_a_neutral_extractor_has_no_hits_max() {
+    let center = Pos::new(25, 25).unwrap();
+    let mut room = deploying_room(1, center, 1001);
+    let pos = stronghold_tiles(center, 1, StructureType::Rampart)[0];
+    let data = StructureData::Extractor { cooldown: 0 };
+    let store = Store::default();
+    room.structures.push(Structure {
+        id: ObjId::from_u64(15),
+        pos,
+        owner: None,
+        hits: 0,
+        hits_max: 0,
+        store,
+        off: false,
+        data,
+    });
+    assert_parity(&room, 1000, &[vec![]]);
+}
+
+#[test]
 fn diff_roads_deployed_this_tick_do_not_wear() {
     // The invader heads for the hostile and steps onto a road of the bunker deploying on 1002.
     let mut room = deploying_room(4, Pos::new(25, 23).unwrap(), 1003);
@@ -7001,4 +7021,122 @@ fn a_room_without_intents_ends_the_tick_as_one_whose_intent_was_refused() {
         let struck = quiet.rooms[&name].structure(ObjId::from_u64(2)).is_none();
         assert_eq!(struck, status == RoomStatusKind::Normal, "{status:?}");
     }
+}
+
+/// Two creeps want one tile. The first is the faster of them once it has built with all its
+/// energy, and is gone by the time the moves are decided.
+fn contested_tile() -> (RoomState, Vec<(UserId, Intent)>) {
+    use BodyPartType::{Carry, Move, Work};
+
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    room.structures.push(make_controller(1, Pos::new(5, 5).unwrap(), Some(U1), 2, Some(20_000)));
+    room.structures.push(make_spawn(2, Pos::new(9, 8).unwrap(), U1, "S1", 300, false));
+    let site = ObjId::from_u64(3);
+    room.sites.push(ConstructionSite {
+        id: site,
+        pos: Pos::new(13, 10).unwrap(),
+        owner: U1,
+        structure_type: StructureType::Extension,
+        progress: 0,
+        progress_total: 3000,
+        name: None,
+    });
+    let builder = ObjId::from_u64(10);
+    let mut c = Creep::new(builder, "b", U1, Pos::new(10, 9).unwrap(), &[Work, Carry, Move]);
+    c.age_time = Some(1500);
+    c.store.add_unchecked(ResourceType::Energy, 5);
+    room.creeps.push(c);
+    let rival = ObjId::from_u64(11);
+    let body = [Work, Work, Work, Move, Move];
+    let mut c = Creep::new(rival, "r", U1, Pos::new(10, 11).unwrap(), &body);
+    c.age_time = Some(1500);
+    room.creeps.push(c);
+    let intents = [
+        (builder, CreepAction::Move(Direction::Bottom)),
+        (builder, CreepAction::Build(site)),
+        (rival, CreepAction::Move(Direction::Top)),
+    ]
+    .map(|(actor, action)| (U1, Intent::Creep { actor, action }));
+    (room, intents.to_vec())
+}
+
+#[test]
+fn diff_a_creep_that_dies_competes_for_its_tile_as_it_was_at_its_death() {
+    let (room, intents) = contested_tile();
+    let builder = ObjId::from_u64(10);
+    let suicide = Intent::Creep { actor: builder, action: CreepAction::Suicide };
+    let recycle =
+        Intent::Spawn { actor: ObjId::from_u64(2), action: SpawnAction::RecycleCreep(builder) };
+    for death in [suicide, recycle] {
+        let mut tick = intents.clone();
+        tick.push((U1, death));
+        assert_parity(&room, 1000, &[tick]);
+    }
+}
+
+#[test]
+fn diff_boosted_tough_rounds_what_it_absorbs() {
+    use BodyPartType::{Move, RangedAttack, Tough};
+
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    let mut tank =
+        Creep::new(ObjId::from_u64(10), "t", U2, Pos::new(10, 10).unwrap(), &[Tough, Move]);
+    tank.age_time = Some(1500);
+    tank.body[0].boost = Some(ResourceType::GhodiumOxide);
+    room.creeps.push(tank);
+    // From three tiles away each part does 1 damage: 0.6 of the 2 is absorbed.
+    let shooter = ObjId::from_u64(11);
+    let body = [RangedAttack, RangedAttack, Move];
+    let mut c = Creep::new(shooter, "s", U1, Pos::new(13, 10).unwrap(), &body);
+    c.age_time = Some(1500);
+    room.creeps.push(c);
+    let volley = Intent::Creep { actor: shooter, action: CreepAction::RangedMassAttack };
+    assert_parity(&room, 1000, &[vec![(U1, volley)]]);
+}
+
+#[test]
+fn diff_a_wounded_creep_drops_energy_before_minerals() {
+    use BodyPartType::{Attack, Carry, Move};
+
+    let mut room = RoomState::empty("W1N1".parse().unwrap(), Terrain::plain());
+    let hauler = ObjId::from_u64(10);
+    let mut c = Creep::new(hauler, "h", U2, Pos::new(10, 10).unwrap(), &[Carry, Carry, Move]);
+    c.age_time = Some(1500);
+    c.store.add_unchecked(ResourceType::Oxygen, 60);
+    c.store.add_unchecked(ResourceType::Energy, 40);
+    room.creeps.push(c);
+    let attacker = ObjId::from_u64(11);
+    let mut c = Creep::new(attacker, "a", U1, Pos::new(11, 10).unwrap(), &[Attack; 4]);
+    c.age_time = Some(1500);
+    room.creeps.push(c);
+    let attack = Intent::Creep { actor: attacker, action: CreepAction::Attack(hauler) };
+    assert_parity(&room, 1000, &[vec![(U1, attack)]]);
+}
+
+#[test]
+fn diff_a_fresh_deposit_cools_down_from_two_ticks_on() {
+    let mut room = RoomState::empty("W0N0".parse().unwrap(), Terrain::plain());
+    let miner = ObjId::from_u64(10);
+    let body = [BodyPartType::Work, BodyPartType::Carry, BodyPartType::Move];
+    let mut c = Creep::new(miner, "m", U1, Pos::new(10, 10).unwrap(), &body);
+    c.age_time = Some(1500);
+    room.creeps.push(c);
+    // The next unit gives the first a cooldown of 1, which officially is none, and the second one of 2.
+    for (id, harvested, y) in [(1, 300, 9), (2, 400, 11)] {
+        room.deposits.push(Deposit {
+            id: ObjId::from_u64(id),
+            pos: Pos::new(10, y).unwrap(),
+            deposit_type: ResourceType::Mist,
+            harvested,
+            cooldown_time: 0,
+            decay_time: 50_000,
+        });
+    }
+    let harvest = |id| {
+        vec![(
+            U1,
+            Intent::Creep { actor: miner, action: CreepAction::Harvest(ObjId::from_u64(id)) },
+        )]
+    };
+    assert_parity(&room, 1000, &[harvest(1), harvest(1), harvest(2), harvest(2), harvest(2)]);
 }

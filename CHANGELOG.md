@@ -14,6 +14,7 @@ Up to 0.2.33 all had one version, and are here.
   code was uploaded, in milliseconds, and `RawMemory.set` takes a `new String("…")`. For a public segment
   that its owner never wrote there is now a `RawMemory.foreignSegment`, whose `data` is `undefined`: check
   `data` before you parse it.
+- The `structure.hitsMax` of a neutral extractor's ruin is `undefined`, as on the official server.
 
 ## 1.1.0 — 2027-01-02
 

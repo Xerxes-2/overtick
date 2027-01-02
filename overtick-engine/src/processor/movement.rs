@@ -90,6 +90,13 @@ impl MovementPlanner {
         self.enqueue_move(room, creep_id, creep.owner, target.pos);
     }
 
+    /// Official keeps the object of a mover that dies, with all it did until then.
+    pub(crate) fn refresh_mover(&mut self, room: &RoomState, creep_id: ObjId) {
+        if let (Some(mover), Some(creep)) = (self.movers.get_mut(&creep_id), room.creep(creep_id)) {
+            *mover = creep_snapshot(creep);
+        }
+    }
+
     pub(crate) fn record_power_creep_move(
         &mut self,
         room: &RoomState,
@@ -162,8 +169,7 @@ impl MovementPlanner {
         if let Some(pc) = room.power_creep(mover_id) {
             return Some((pc.pos, pc.owner, true));
         }
-        // Official `movement.js` keeps a reference to a mover that suicided/recycled after `move`,
-        // so `canMove` and obstacle checks still evaluate against its pre-death snapshot.
+        // It suicided or was recycled after `move`.
         self.movers.get(&mover_id).map(|snap| {
             let ok = snap.is_power_creep
                 || self.pulled_by.contains_key(&mover_id)

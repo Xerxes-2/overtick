@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, fmt::Write, ops::Not};
 
+use overtick_engine::ruin_hits_max;
 use overtick_types::{
     ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, MarketHistoryEntry,
     MarketOrder, MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep, PowerCreepAccount,
@@ -40,7 +41,7 @@ struct Room<'a> {
     deposits: &'a [Deposit],
     resources: &'a [DroppedResource],
     tombstones: &'a [Tombstone],
-    ruins: &'a [Ruin],
+    ruins: Vec<RoomRuin<'a>>,
     sites: &'a [ConstructionSite],
     nukes: &'a [Nuke],
     effects: &'a BTreeMap<ObjId, SmallVec<[Effect; 2]>>,
@@ -59,13 +60,27 @@ impl<'a> From<&'a RoomState> for Room<'a> {
             deposits: &room.deposits,
             resources: &room.resources,
             tombstones: &room.tombstones,
-            ruins: &room.ruins,
+            ruins: room.ruins.iter().map(Into::into).collect(),
             sites: &room.sites,
             nukes: &room.nukes,
             effects: &room.effects,
             power_enabled: room.power_enabled,
             events: &room.events,
         }
+    }
+}
+
+#[derive(Serialize)]
+struct RoomRuin<'a> {
+    #[serde(flatten)]
+    ruin: &'a Ruin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hits_max: Option<u32>,
+}
+
+impl<'a> From<&'a Ruin> for RoomRuin<'a> {
+    fn from(ruin: &'a Ruin) -> Self {
+        Self { ruin, hits_max: ruin_hits_max(ruin) }
     }
 }
 

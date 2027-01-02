@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use overtick_types::{
-    Creep, Effect, EffectId, PowerCreep, ResourceType, RoomState, Store, StoreCapacity, Structure,
-    StructureData, UserId,
+    Creep, Effect, EffectId, PowerCreep, ResourceType, RoomState, Ruin, Store, StoreCapacity,
+    Structure, StructureData, StructureType, UserId,
     constants::{
         INVADER_CORE_CONTROLLER_DOWNGRADE, STRONGHOLD_DECAY_TICKS, STRONGHOLD_DEPLOY_TICKS,
     },
@@ -234,8 +234,10 @@ fn serialize_ephemeral_objects(room: &RoomState, room_str: &str, out: &mut Objec
             "id": ruin.structure_id.to_string(),
             "type": ruin.structure_type.screeps_name(),
             "hits": 0,
-            "hitsMax": ruin.structure_hits_max,
         });
+        if let Some(hits_max) = ruin_hits_max(ruin) {
+            let _ = st_obj.insert("hitsMax", hits_max);
+        }
         if let Some(uid) = ruin.structure_owner {
             let _ = st_obj.insert("user", format_user_id(uid));
         }
@@ -311,9 +313,18 @@ fn serialize_creep(c: &Creep, room_str: &str) -> Value {
     obj
 }
 
+/// `None` for a structure that had no hits, such as a neutral extractor. A rampart or wall can have
+/// a real 0.
+#[must_use]
+pub fn ruin_hits_max(ruin: &Ruin) -> Option<u32> {
+    let real = ruin.structure_hits_max > 0
+        || matches!(ruin.structure_type, StructureType::Rampart | StructureType::ConstructedWall);
+    real.then_some(ruin.structure_hits_max)
+}
+
 fn serialize_structure(s: &Structure, room_str: &str, power_enabled: bool) -> Value {
     let stype = s.structure_type();
-    // A rampart or wall in a room of level 0 has hits, but a `hits_max` of 0.
+    // A rampart or wall can have hits, but a `hits_max` of 0.
     let hitless = (s.hits, s.hits_max) == (0, 0)
         || matches!(s.data, StructureData::ConstructedWall { newbie_wall: true, .. });
     let mut obj = json!({

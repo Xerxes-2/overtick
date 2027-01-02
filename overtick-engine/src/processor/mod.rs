@@ -1599,6 +1599,7 @@ fn exec_creep_misc(
     if set.suicide
         && let Some(idx) = room.creeps.iter().position(|c| c.id == creep_id)
     {
+        exec.planner.refresh_mover(room, creep_id);
         let creep = room.creeps.remove(idx);
         let ttl = exec.ledger.start_ttl.get(&creep.id).copied().unwrap_or(0);
         if creep.owner == UserId::INVADER {
@@ -1656,6 +1657,7 @@ fn execute_single_spawn_intents(
         exec_spawn_renew(room, &mut exec.id_gen, time, spawn_id, target);
     }
     if let Some(target) = set.recycle_creep {
+        exec.planner.refresh_mover(room, target);
         exec_spawn_recycle(room, &mut exec.id_gen, &exec.ledger, time, spawn_id, target);
     }
     if set.cancel_spawning {

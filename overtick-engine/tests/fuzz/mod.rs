@@ -2318,6 +2318,13 @@ impl FuzzCase for MarketCase {
             c.world.orders.remove(&id);
             out.push(c);
         }
+        // The orders need the terminals, and a room without its terminal node would grow another.
+        let spare = |s: &Structure| s.structure_type() == StructureType::Extension;
+        out.extend(
+            smaller_worlds(&self.world, spare)
+                .into_iter()
+                .map(|world| Self { world, ticks: self.ticks.clone() }),
+        );
         out
     }
 
@@ -2332,6 +2339,37 @@ impl FuzzCase for MarketCase {
             self.ticks.iter().map(|t| (&t.room, &t.global)).collect::<Vec<_>>()
         )
     }
+}
+
+/// `world` with one creep, power creep or `spare` structure less.
+fn smaller_worlds(world: &World, spare: impl Fn(&Structure) -> bool) -> Vec<World> {
+    let mut out = Vec::new();
+    for (&name, room) in &world.rooms {
+        let without = |remove: &dyn Fn(&mut RoomState)| {
+            let mut w = world.clone();
+            remove(w.rooms.get_mut(&name).unwrap());
+            w
+        };
+        out.extend((0..room.creeps.len()).map(|i| {
+            without(&|r| {
+                r.creeps.remove(i);
+            })
+        }));
+        for (i, pc) in room.power_creeps.iter().enumerate() {
+            let mut w = without(&|r| {
+                r.power_creeps.remove(i);
+            });
+            w.power_creeps.remove(&pc.id);
+            out.push(w);
+        }
+        let spared = (0..room.structures.len()).filter(|&i| spare(&room.structures[i]));
+        out.extend(spared.map(|i| {
+            without(&|r| {
+                r.structures.remove(i);
+            })
+        }));
+    }
+    out
 }
 
 /// Up to four rooms in a block, with creeps and power creeps by their shared or open borders,
@@ -2618,24 +2656,11 @@ impl FuzzCase for BorderCase {
                 }
             }
         }
-        for (&name, room) in &self.world.rooms {
-            for i in 0..room.creeps.len() {
-                let mut c = self.clone();
-                c.world.rooms.get_mut(&name).unwrap().creeps.remove(i);
-                out.push(c);
-            }
-            for i in 0..room.power_creeps.len() {
-                let mut c = self.clone();
-                let pc = c.world.rooms.get_mut(&name).unwrap().power_creeps.remove(i);
-                c.world.power_creeps.remove(&pc.id);
-                out.push(c);
-            }
-            for i in 0..room.structures.len() {
-                let mut c = self.clone();
-                c.world.rooms.get_mut(&name).unwrap().structures.remove(i);
-                out.push(c);
-            }
-        }
+        out.extend(
+            smaller_worlds(&self.world, |_| true)
+                .into_iter()
+                .map(|world| Self { world, ticks: self.ticks.clone() }),
+        );
         out
     }
 
