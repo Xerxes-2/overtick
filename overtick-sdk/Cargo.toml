@@ -13,7 +13,7 @@ targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [features]
 default = ["local-validate"]
-local-validate = ["dep:overtick-rules"]
+local-validate = []
 native = ["dep:overtick-engine", "local-validate"]
 blackbox = ["dep:base64", "dep:flate2"]
 
@@ -21,7 +21,7 @@ blackbox = ["dep:base64", "dep:flate2"]
 # Not `=` as elsewhere, so that a simulator gets a newer engine without a new SDK.
 overtick-engine = { path = "../overtick-engine", version = "0.2.34", optional = true }
 overtick-pathfinder.workspace = true
-overtick-rules = { workspace = true, optional = true }
+overtick-rules.workspace = true
 overtick-types.workspace = true
 overtick-wire.workspace = true
 smallvec.workspace = true

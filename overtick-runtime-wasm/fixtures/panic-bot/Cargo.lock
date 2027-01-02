@@ -51,7 +51,6 @@ version = "0.2.34"
 dependencies = [
  "overtick-types",
  "rustc-hash",
- "smallvec",
  "smol_str",
 ]
 

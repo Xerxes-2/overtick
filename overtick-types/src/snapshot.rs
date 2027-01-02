@@ -7,8 +7,8 @@ use smol_str::SmolStr;
 use crate::{
     ConstructionSite, Creep, Deposit, DroppedResource, Effect, Flag, MarketOrder,
     MarketTransaction, Mineral, Nuke, ObjId, Pos, PowerCreep, PowerCreepAccount, ResourceType,
-    RoomEvent, RoomName, Ruin, Source, Structure, StructureData, StructureType, TerminalNetwork,
-    Terrain, Tombstone, UserId, constants::controller_structures,
+    RoomEvent, RoomName, Ruin, Source, Store, Structure, StructureData, StructureType,
+    TerminalNetwork, Terrain, Tombstone, UserId, constants::controller_structures,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,15 +190,24 @@ impl RoomState {
 
     #[must_use]
     pub fn energy_available(&self, user: UserId) -> u32 {
+        self.spawn_stores(user).map(|store| store.amount(ResourceType::Energy)).sum()
+    }
+
+    #[must_use]
+    pub fn energy_capacity_available(&self, user: UserId) -> u32 {
+        self.spawn_stores(user).filter_map(|store| store.capacity_for(ResourceType::Energy)).sum()
+    }
+
+    /// What `user`'s spawns here can spend from.
+    fn spawn_stores(&self, user: UserId) -> impl Iterator<Item = &Store> {
         self.structures
             .iter()
-            .filter(|s| {
+            .filter(move |s| {
                 !s.off
                     && s.owner == Some(user)
                     && matches!(s.structure_type(), StructureType::Spawn | StructureType::Extension)
             })
-            .map(|s| s.store.amount(ResourceType::Energy))
-            .sum()
+            .map(|s| &s.store)
     }
 
     #[must_use]

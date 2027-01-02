@@ -6,6 +6,12 @@ rises when you have to act. Simulators also have [that of the engine](/overtick-
 ## Unreleased
 
 - `overtick-blackbox --version` tells the version.
+- New: `WorldView::room_of(id)`, as an `Intent` goes out with the room of its actor. Also
+  `RoomView::energy_capacity_available`, `my_structures(kind)` and `structures(kind)`, and `BRIDGE_JS`. A
+  `CreepView` is used as its `Creep`: `creep.store`, not `creep.creep.store`.
+- `WorldView::is_cold_start` is true on the first tick in a simulator too, where it was always false: a test
+  now runs what your bot does after a start.
+- `{:?}` of an `ObjId` is in hex, as the game and its API write it.
 - `bridge.js` takes about a tenth less CPU to read the world, and makes less garbage.
 
 ## 0.2.34 — 2027-01-02

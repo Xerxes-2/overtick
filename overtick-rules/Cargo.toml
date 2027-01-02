@@ -9,7 +9,6 @@ repository.workspace = true
 [dependencies]
 overtick-types.workspace = true
 rustc-hash.workspace = true
-smallvec.workspace = true
 smol_str.workspace = true
 
 [lints]

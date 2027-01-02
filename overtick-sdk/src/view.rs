@@ -3,6 +3,7 @@ use std::{borrow::Cow, cell::RefCell, collections::BTreeMap};
 use overtick_pathfinder::{
     Goal, PathFinder, RoomDecision, SearchOpts, SearchResult, TerrainProvider, WorldPos,
 };
+use overtick_rules::VisibleRooms;
 use overtick_types::{
     ConstructionSite, CpuInfo, Creep, Flag, ForeignSegment, MarketHistoryEntry, MarketOrder,
     MarketTransaction, ObjId, Pos, PowerCreepAccount, ResourceType, RoomName, RoomState,
@@ -48,9 +49,8 @@ impl<'a> VisibleRoomsRef<'a> {
     }
 }
 
-#[cfg(feature = "local-validate")]
-impl overtick_rules::VisibleRooms for VisibleRoomsRef<'_> {
-    fn room_with_object(&self, id: overtick_types::ObjId) -> Option<&RoomState> {
+impl VisibleRooms for VisibleRoomsRef<'_> {
+    fn room_with_object(&self, id: ObjId) -> Option<&RoomState> {
         match self {
             Self::Borrowed(m) => m.room_with_object(id),
             Self::Owned(m) => m.room_with_object(id),
@@ -91,6 +91,9 @@ pub trait ReadBackend {
     fn season12_score(&self) -> u64;
     fn user_site_count(&self) -> usize;
     fn visible_rooms(&self) -> VisibleRoomsRef<'_>;
+    fn room_of(&self, id: ObjId) -> Option<RoomName> {
+        self.visible_rooms().room_with_object(id).map(|room| room.name)
+    }
     fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>>;
     fn has_terminal_connection(&self, from: RoomName, to: RoomName) -> bool;
     fn terminal_network(&self) -> Option<&TerminalNetwork>;
@@ -169,6 +172,8 @@ impl<'a> WorldView<'a> {
         self.backend.is_keyframe()
     }
 
+    /// Whether the bot has just started with an empty heap: after an upload, a panic, or when the
+    /// server threw it out.
     #[must_use]
     pub fn is_cold_start(&self) -> bool {
         self.backend.is_cold_start()
@@ -222,6 +227,12 @@ impl<'a> WorldView<'a> {
     #[must_use]
     pub fn room(&self, name: RoomName) -> Option<&RoomState> {
         self.backend.visible_rooms().get(name)
+    }
+
+    /// The visible room that holds the object `id`. The first call in a tick makes an index.
+    #[must_use]
+    pub fn room_of(&self, id: ObjId) -> Option<RoomName> {
+        self.backend.room_of(id)
     }
 
     #[must_use]
@@ -331,7 +342,37 @@ impl<'a> WorldView<'a> {
         self.backend.username(user)
     }
 
-    /// As of the start of the tick. After a `set_raw_memory` and `flush` it may be the new one.
+    /// What [`crate::TickOut::set_raw_memory`] saved, as of the start of the tick. After a `flush`
+    /// it may be the new one.
+    ///
+    /// Fields of the bot last until its next start. What has to last longer, as `creep.memory`
+    /// does, is loaded once after a start, and saved when it changes:
+    ///
+    /// ```
+    /// use overtick_sdk::{ScreepsBot, TickOut, WorldView};
+    ///
+    /// #[derive(Default)]
+    /// struct MyBot {
+    ///     first_tick: Option<u32>,
+    /// }
+    ///
+    /// impl ScreepsBot for MyBot {
+    ///     fn tick(&mut self, world: &WorldView<'_>, out: &mut TickOut<'_>) {
+    ///         let load = || std::str::from_utf8(world.raw_memory()).ok()?.parse().ok();
+    ///         if self.first_tick.is_none() {
+    ///             self.first_tick = load();
+    ///         }
+    ///         if self.first_tick.is_none() {
+    ///             self.first_tick = Some(world.time());
+    ///             if let Err(error) = out.set_raw_memory(world.time().to_string().as_bytes()) {
+    ///                 out.log(&format!("not saved: {error:?}"));
+    ///             }
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// `serde_json` makes such text from a whole struct, and back.
     #[must_use]
     pub fn raw_memory(&self) -> &[u8] {
         self.backend.raw_memory()
@@ -440,6 +481,11 @@ impl<'a> RoomView<'a> {
     }
 
     #[must_use]
+    pub fn energy_capacity_available(&self) -> u32 {
+        self.state.energy_capacity_available(self.user)
+    }
+
+    #[must_use]
     pub fn controller(&self) -> Option<&'a Structure> {
         self.state.controller()
     }
@@ -465,11 +511,18 @@ impl<'a> RoomView<'a> {
     }
 
     pub fn my_spawns(&self) -> impl Iterator<Item = &'a Structure> + '_ {
+        self.my_structures(StructureType::Spawn)
+    }
+
+    /// Roads, containers and walls have no owner: see [`Self::structures`].
+    pub fn my_structures(&self, kind: StructureType) -> impl Iterator<Item = &'a Structure> + '_ {
         let user = self.user;
-        self.state
-            .structures
-            .iter()
-            .filter(move |s| s.owner == Some(user) && s.structure_type() == StructureType::Spawn)
+        self.structures(kind).filter(move |s| s.owner == Some(user))
+    }
+
+    /// Anyone's.
+    pub fn structures(&self, kind: StructureType) -> impl Iterator<Item = &'a Structure> + use<'a> {
+        self.state.structures.iter().filter(move |s| s.structure_type() == kind)
     }
 }
 
@@ -479,6 +532,14 @@ pub struct CreepView<'a> {
     pub room: RoomName,
     pub creep: &'a Creep,
     time: u32,
+}
+
+impl std::ops::Deref for CreepView<'_> {
+    type Target = Creep;
+
+    fn deref(&self) -> &Creep {
+        self.creep
+    }
 }
 
 impl<'a> CreepView<'a> {

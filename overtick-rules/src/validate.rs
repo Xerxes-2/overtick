@@ -345,6 +345,11 @@ impl<R: Borrow<RoomState>> VisibleRooms for BTreeMap<RoomName, R> {
 pub struct ObjectRooms(OnceCell<FxHashMap<ObjId, RoomName>>);
 
 impl ObjectRooms {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(OnceCell::new())
+    }
+
     /// The first use reads all `rooms`, so later ones must pass the same.
     pub const fn of<'a, R>(&'a self, rooms: &'a BTreeMap<RoomName, R>) -> RoomsByObject<'a, R> {
         RoomsByObject { names: &self.0, rooms }
@@ -357,8 +362,9 @@ pub struct RoomsByObject<'a, R> {
     rooms: &'a BTreeMap<RoomName, R>,
 }
 
-impl<R: Borrow<RoomState>> VisibleRooms for RoomsByObject<'_, R> {
-    fn room_with_object(&self, id: ObjId) -> Option<&RoomState> {
+impl<R: Borrow<RoomState>> RoomsByObject<'_, R> {
+    #[must_use]
+    pub fn name(&self, id: ObjId) -> Option<RoomName> {
         let names = self.names.get_or_init(|| {
             let rooms = || self.rooms.iter().map(|(&name, room)| (name, room.borrow()));
             let count = rooms().map(|(_, room)| room_objects(room).size_hint().0).sum();
@@ -369,7 +375,13 @@ impl<R: Borrow<RoomState>> VisibleRooms for RoomsByObject<'_, R> {
             }
             names
         });
-        self.rooms.get(names.get(&id)?).map(R::borrow)
+        names.get(&id).copied()
+    }
+}
+
+impl<R: Borrow<RoomState>> VisibleRooms for RoomsByObject<'_, R> {
+    fn room_with_object(&self, id: ObjId) -> Option<&RoomState> {
+        self.rooms.get(&self.name(id)?).map(R::borrow)
     }
 }
 

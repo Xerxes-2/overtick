@@ -1,6 +1,7 @@
 use std::{borrow::Cow, cell::OnceCell, collections::BTreeMap};
 
 use overtick_engine::runtime::{Bot, IntentSink, WorldSnapshot};
+use overtick_rules::ObjectRooms;
 use overtick_types::{
     ConstructionSite, CpuInfo, ErrorCode, Flag, ForeignSegment, GlobalIntent, Intent,
     IntentRefusal, MarketHistoryEntry, MarketOrder, MarketTransaction, ObjId, PowerCreepAccount,
@@ -23,6 +24,8 @@ pub struct NativeReadBackend<'a> {
     power_creeps: OnceCell<Vec<PowerCreepAccount>>,
     my_sites: OnceCell<Vec<(RoomName, ConstructionSite)>>,
     own_order: OnceCell<Vec<ObjId>>,
+    object_rooms: ObjectRooms,
+    is_cold_start: bool,
 }
 
 impl std::fmt::Debug for NativeReadBackend<'_> {
@@ -45,6 +48,8 @@ impl<'a> NativeReadBackend<'a> {
             power_creeps: OnceCell::new(),
             my_sites: OnceCell::new(),
             own_order: OnceCell::new(),
+            object_rooms: ObjectRooms::new(),
+            is_cold_start: false,
         }
     }
 }
@@ -84,6 +89,10 @@ impl ReadBackend for NativeReadBackend<'_> {
 
     fn visible_rooms(&self) -> VisibleRoomsRef<'_> {
         VisibleRoomsRef::Borrowed(self.snapshot.rooms())
+    }
+
+    fn room_of(&self, id: ObjId) -> Option<RoomName> {
+        self.object_rooms.of(self.snapshot.rooms()).name(id)
     }
 
     fn terrain(&self, room: RoomName) -> Option<Cow<'_, Terrain>> {
@@ -150,6 +159,10 @@ impl ReadBackend for NativeReadBackend<'_> {
 
     fn raw_memory(&self) -> &[u8] {
         self.snapshot.raw_memory()
+    }
+
+    fn is_cold_start(&self) -> bool {
+        self.is_cold_start
     }
 
     fn segments(&self) -> &BTreeMap<u8, String> {
@@ -264,18 +277,20 @@ impl WriteBackend for NativeWriteBackend<'_, '_> {
 #[derive(Debug)]
 pub struct NativeBotAdapter<B> {
     bot: B,
+    has_run: bool,
 }
 
 impl<B> NativeBotAdapter<B> {
     #[must_use]
     pub const fn new(bot: B) -> Self {
-        Self { bot }
+        Self { bot, has_run: false }
     }
 }
 
 impl<B: ScreepsBot> Bot for NativeBotAdapter<B> {
     fn tick(&mut self, snapshot: &WorldSnapshot<'_>, sink: &mut IntentSink<'_>) {
-        let read_be = NativeReadBackend::new(snapshot);
+        let mut read_be = NativeReadBackend::new(snapshot);
+        read_be.is_cold_start = !std::mem::replace(&mut self.has_run, true);
         let mut write_be = NativeWriteBackend::new(sink);
         {
             let world = WorldView::new(&read_be);
@@ -341,6 +356,25 @@ mod tests {
 
     const ME: UserId = UserId(1);
 
+    #[test]
+    fn an_object_is_in_the_room_that_holds_it() {
+        let rooms = ["W1N1", "W2N1"].map(|name| {
+            let mut room = RoomState::empty(name.parse().unwrap(), Terrain::plain());
+            let id = if name == "W1N1" { 5 } else { 6 };
+            room.creeps.push(creep(id, name, ME, 20));
+            room
+        });
+        let mut world = World::new(1);
+        rooms.into_iter().for_each(|room| world.insert_room(room));
+        let snapshot = WorldSnapshot::for_user(&world, ME);
+        let backend = NativeReadBackend::new(&snapshot);
+        let view = WorldView::new(&backend);
+        let room_of = |id| view.room_of(ObjId::from_u64(id)).map(|name| name.to_string());
+        assert_eq!(room_of(5).as_deref(), Some("W1N1"));
+        assert_eq!(room_of(6).as_deref(), Some("W2N1"));
+        assert_eq!(room_of(7), None);
+    }
+
     /// Where a creep gets from (20, 20) of the first room in `ticks`.
     fn walk(rooms: Vec<RoomState>, to: (RoomName, Pos), range: u32, ticks: u32) -> (RoomName, Pos) {
         let id = ObjId::from_u64(5);
@@ -374,6 +408,25 @@ mod tests {
             store: Store::default(),
             off: false,
             data,
+        }
+    }
+
+    #[test]
+    fn a_bot_starts_cold_once() {
+        struct Starts;
+        impl ScreepsBot for Starts {
+            fn tick(&mut self, world: &WorldView<'_>, out: &mut TickOut<'_>) {
+                out.log(&world.is_cold_start().to_string());
+            }
+        }
+        let mut world = World::new(1);
+        world.register_user(UserId(1), "alice");
+        world.insert_room(RoomState::empty("W1N1".parse().unwrap(), Terrain::plain()));
+        let mut sim = SimRunner::new(world);
+        sim.seat_bot(UserId(1), "alice", Box::new(NativeBotAdapter::new(Starts)));
+        for expected in ["true", "false"] {
+            sim.run_ticks(1);
+            assert_eq!(sim.last_logs(UserId(1)), [expected]);
         }
     }
 

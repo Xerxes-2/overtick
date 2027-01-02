@@ -28,8 +28,10 @@ pub use overtick_wire as wire;
 pub use types::*;
 pub use view::{CreepView, ReadBackend, RoomView, VisibleRoomsIter, VisibleRoomsRef, WorldView};
 
+/// `bridge.js` of this version, for a program that uploads the bot.
+pub const BRIDGE_JS: &str = include_str!("../bridge.js");
+
 /// Official rules a bot can ask ahead of an intent.
-#[cfg(feature = "local-validate")]
 pub mod rules {
     pub use overtick_rules::can_place_construction_site;
 }
