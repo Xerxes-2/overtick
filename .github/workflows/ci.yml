@@ -44,6 +44,8 @@ jobs:
           rustup toolchain install
           rustup toolchain install nightly --profile minimal --component rustfmt
       - uses: Swatinem/rust-cache@v2
+      # The cache leaves out `gn_out`, where the build script of `v8` puts the library.
+      - run: cargo clean -p v8
       - run: ./scripts/check.sh
       # Cargo updates a stale Cargo.lock.
       - run: git diff --exit-code
