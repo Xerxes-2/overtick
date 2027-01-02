@@ -2757,6 +2757,7 @@ dependencies = [
  "httpdate",
  "libc",
  "overtick-engine",
+ "overtick-pathfinder",
  "overtick-runtime-wasm",
  "overtick-types",
  "overtick-wire",

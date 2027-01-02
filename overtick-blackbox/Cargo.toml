@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = []
-render = ["dep:resvg"]
+render = ["dep:overtick-pathfinder", "dep:resvg"]
 replay = ["dep:wasmtime"]
 
 [dependencies]
@@ -25,6 +25,7 @@ flate2 = { workspace = true, features = ["runtime_detection", "zlib-rs"] }
 futures-util.workspace = true
 httpdate.workspace = true
 overtick-engine.workspace = true
+overtick-pathfinder = { workspace = true, optional = true }
 overtick-types.workspace = true
 overtick-wire.workspace = true
 parquet.workspace = true

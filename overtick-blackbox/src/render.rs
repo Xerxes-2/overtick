@@ -23,7 +23,7 @@ use self::{
         Players, Scene, is_creep, is_recording, is_spawning, kind_of, number, place,
         recorded_world, terrain_in, tick_of,
     },
-    ways::Open,
+    ways::Ground,
 };
 use crate::{BlackboxError, inspect::format_body, store::read_terrain};
 
@@ -209,6 +209,12 @@ as built: the ways that walls, buildings and our own sites of them, a foe's ramp
 take a creep away; a recording lacks those to another shard) and roads through terrain walls leave now, \
 if these differ; creeps and danger do not count, nor does an object unknown to this tool, unless the \
 recording calls it an obstacle; a room out of sight has only the ways of its terrain
+ticks: the shortest path from exit to exit by the moves of PathFinder, as built, with a MOVE for each \
+other part (a road or plain takes 1, a swamp 5): the least between their nearest tiles, and the most \
+from any tile of one to the nearest of the other; the step into the next room is free, so the shortest \
+path of a route lies between the sums over its rooms, unless one of them has only some tiles of an \
+exit; PathFinder may settle for some ticks more; add the walk from the start to the first exit and \
+from the last exit to the target
 ";
 
 struct MapRoom<'a> {
@@ -244,22 +250,24 @@ impl<'a> MapRoom<'a> {
     }
 
     fn ways(&self, players: &Players) -> Option<String> {
-        let mut open = open_tiles(self.terrain.as_ref()?);
-        let by_terrain = open.ways(self.name);
+        let mut ground = Ground::new(self.name, self.terrain.as_ref()?);
+        let by_terrain = ground.ways();
         let objects = || self.objects.into_iter().flatten();
-        let mut set = |object: &Value, is_open| {
-            if let Some(at) = place(object).and_then(|(x, y)| Pos::new(x as u8, y as u8)) {
-                open.set(at, is_open);
-            }
-        };
+        let at = |object: &Value| place(object).and_then(|(x, y)| Pos::new(x as u8, y as u8));
         // A road leads through a wall of the terrain.
-        objects().filter(|o| kind_of(o) == "road").for_each(|o| set(o, true));
-        let is_closed = |o: &&Value| kind_of(o) == "portal" || players.are_blocked_by(o);
-        objects().filter(is_closed).for_each(|o| set(o, false));
-        let as_built = open.ways(self.name);
-        let change =
-            if as_built == by_terrain { String::new() } else { format!(", as built {as_built}") };
-        Some(format!("ways {by_terrain}{change}"))
+        let roads = objects().filter(|o| kind_of(o) == "road");
+        roads.filter_map(at).for_each(|at| ground.pave(at));
+        let closed = objects().filter(|o| kind_of(o) == "portal" || players.are_blocked_by(o));
+        closed.filter_map(at).for_each(|at| ground.close(at));
+        let (as_built, ticks) = (ground.ways(), ground.ticks());
+        let mut text = format!("ways {by_terrain}");
+        if as_built != by_terrain {
+            let _ = write!(text, ", as built {as_built}");
+        }
+        if !ticks.is_empty() {
+            let _ = write!(text, ", ticks {ticks}");
+        }
+        Some(text)
     }
 
     /// A room with nothing to say is left out.
@@ -363,10 +371,6 @@ impl MapPen<'_> {
 
 fn tile_at(terrain: &Terrain, x: u8, y: u8) -> TileTerrain {
     Pos::new(x, y).map_or(TileTerrain::Wall, |at| terrain.get(at))
-}
-
-fn open_tiles(terrain: &Terrain) -> Open {
-    Open::new(|at| terrain.get(at) != TileTerrain::Wall)
 }
 
 const fn terrain_color(tile: TileTerrain) -> &'static str {
@@ -913,7 +917,7 @@ impl<'a> Canvas<'a> {
             );
         }
         if let Some(terrain) = &self.scene.terrain {
-            out.push_str(&open_tiles(terrain).exits());
+            out.push_str(&Ground::new(self.opts.room, terrain).exits());
         }
         for (index, (creep, at)) in creeps.iter().enumerate() {
             out.push_str(&self.creep_line(index + 1, creep, *at, shown));
@@ -1429,9 +1433,15 @@ mod tests {
         text.lines().find_map(|l| Some(l.split_once(": ways ")?.1.to_owned())).unwrap()
     }
 
+    fn without_ticks(ways: &str) -> &str {
+        ways.split(", ticks ").next().unwrap()
+    }
+
     #[test]
     fn a_map_tells_the_ways_through_a_room() {
-        let ways = |terrain: &Terrain, objects: &Value| ways("ways", terrain, objects);
+        let ways = |terrain: &Terrain, objects: &Value| {
+            without_ticks(&ways("ways", terrain, objects)).to_owned()
+        };
         let all = "W1N2 W0N1 W1N0 W2N1";
         let cut = "W1N2(x 1-19) W1N0(x 1-19) W2N1 | W1N2(x 21-48) W0N1 W1N0(x 21-48)";
         assert_eq!(ways(&split_room(), &json!([])), cut);
@@ -1468,7 +1478,35 @@ mod tests {
         }
         terrain.set_raw_bits(Pos::new(20, 0).unwrap(), 0);
         let cut = "W1N2(x 1-20) W1N0(x 1-19) W2N1 | W1N2(x 21-48) W0N1 W1N0(x 22-48)";
-        assert_eq!(ways("edge", &terrain, &json!([])), cut);
+        assert_eq!(without_ticks(&ways("edge", &terrain, &json!([]))), cut);
+
+        // No path turns back on an exit, so both halves have the tile but do not join.
+        let mut halves = split_room();
+        halves.set_raw_bits(Pos::new(20, 0).unwrap(), 0);
+        let text = ways("edge", &halves, &json!([]));
+        assert!(text.contains("W1N2(x 1-20) ") && text.contains(" | W1N2(x 20-48) "), "{text}");
+        assert!(!text.contains("W0N1 to W2N1"), "{text}");
+    }
+
+    #[test]
+    fn a_map_tells_the_ticks_from_exit_to_exit() {
+        let ticks = |terrain: &Terrain, objects: &Value| {
+            ways("ticks", terrain, objects).split_once(", ticks ").unwrap().1.to_owned()
+        };
+        // A corridor from the left to the right, with swamp, and one from it to the top.
+        let mut tiles = [1; TILE_COUNT];
+        (0..50).for_each(|x| tiles[25 * 50 + x] = 0);
+        (0..25).for_each(|y| tiles[y * 50 + 10] = 0);
+        [0, 20, 21].iter().for_each(|x| tiles[25 * 50 + x] = 2);
+        let corridors = Terrain::from_tiles(&tiles);
+        let legs = "W1N2 to W0N1 71-71; W1N2 to W2N1 34-34; W0N1 to W2N1 57-57";
+        assert_eq!(ticks(&corridors, &json!([])), legs);
+        let road = json!([{ "type": "road", "x": 20, "y": 25 }]);
+        let legs = "W1N2 to W0N1 67-67; W1N2 to W2N1 34-34; W0N1 to W2N1 53-53";
+        assert_eq!(ticks(&corridors, &road), legs);
+
+        let text = ticks(&Terrain::plain(), &json!([]));
+        assert!(text.contains("W1N2 to W0N1 1-48; W1N2 to W1N0 49-49;"), "{text}");
     }
 
     #[test]
