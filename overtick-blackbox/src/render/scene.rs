@@ -6,7 +6,9 @@ use std::{
 };
 
 use overtick_engine::{event_action_log_key, parse_user_id};
-use overtick_types::{AttackType, EventKind, RoomEvent, RoomName, Terrain, UserId};
+use overtick_types::{
+    AttackType, EventKind, Pos, RoomEvent, RoomName, StructureType, Terrain, UserId,
+};
 use serde_json::{Value, json};
 
 use super::{ACTIONS, ROOM, RenderOptions, msg};
@@ -22,6 +24,7 @@ const OURS: &str = "#4fc3f7";
 const FOES: [&str; 5] = ["#ff7043", "#ec407a", "#ab47bc", "#d4e157", "#26a69a"];
 const NPC: &str = "#ffca28";
 const NOBODY: &str = "#9e9e9e";
+const UNKNOWN_OBSTACLE: &str = "unknown obstacle";
 
 #[derive(Debug, Default)]
 pub(super) struct Players {
@@ -64,6 +67,21 @@ impl Players {
 
     pub(super) fn owns(&self, object: &Value) -> bool {
         object["user"].as_str().is_some_and(|id| self.is_me(id))
+    }
+
+    /// A foe's construction site blocks nobody: a step on it crushes it.
+    pub(super) fn are_blocked_by(&self, object: &Value) -> bool {
+        let kind = |name: &Value| name.as_str().and_then(|name| name.parse().ok());
+        match kind(&object["type"]) {
+            Some(StructureType::Rampart) => !self.owns(object) && object["isPublic"] != true,
+            Some(kind) => kind.is_obstacle(),
+            None if kind_of(object) == "constructionSite" => {
+                let will_block =
+                    kind(&object["structureType"]).is_some_and(StructureType::is_obstacle);
+                self.owns(object) && will_block
+            }
+            None => matches!(kind_of(object), "source" | "mineral" | "deposit" | UNKNOWN_OBSTACLE),
+        }
     }
 
     fn name<'a>(&'a self, id: &'a str) -> &'a str {
@@ -218,6 +236,14 @@ fn export(
     let terrain_dir = opts.terrain_dir.clone();
     let mut export = export_parquet(input, &ExportOptions { tick, rooms, terrain_dir })?;
     clean(&mut export.world);
+    for (room, tiles) in &export.unknown_obstacles {
+        let rooms = export.world["rooms"].as_array_mut().into_iter().flatten();
+        let objects = rooms.filter(|o| o["name"] == room.to_string().as_str());
+        for objects in objects.filter_map(|o| o["objects"].as_array_mut()) {
+            let object = |at: &Pos| json!({ "type": UNKNOWN_OBSTACLE, "x": at.x(), "y": at.y() });
+            objects.extend(tiles.iter().map(object));
+        }
+    }
     Ok(export)
 }
 
@@ -231,9 +257,6 @@ fn recorded_scene(input: &Path, opts: &RenderOptions) -> Result<Scene, BlackboxE
     let mut scene = json_scene(&export.world, opts)?;
     let events: Vec<_> = export.events.into_iter().flat_map(|(_, events)| events).collect();
     scene.recorded = log_events(&mut scene.objects, &events);
-    for at in export.unknown_obstacles.iter().flat_map(|(_, tiles)| tiles) {
-        scene.objects.push(json!({ "type": "unknown obstacle", "x": at.x(), "y": at.y() }));
-    }
     Ok(scene)
 }
 

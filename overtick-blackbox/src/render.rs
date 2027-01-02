@@ -18,13 +18,17 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub use self::scene::read_json;
-use self::scene::{
-    Players, Scene, is_creep, is_recording, is_spawning, kind_of, number, place, recorded_world,
-    terrain_in, tick_of,
+use self::{
+    scene::{
+        Players, Scene, is_creep, is_recording, is_spawning, kind_of, number, place,
+        recorded_world, terrain_in, tick_of,
+    },
+    ways::Open,
 };
 use crate::{BlackboxError, inspect::format_body, store::read_terrain};
 
 mod scene;
+mod ways;
 
 const ROOM: i32 = ROOM_SIZE as i32;
 const FONT: &str = "DejaVu Sans Mono, Noto Sans Mono, Liberation Mono, monospace";
@@ -198,6 +202,13 @@ terrain: black wall, green swamp, grey plain; a darker room was out of sight, so
 square: spawn, tower or invader core; dot: creep; nothing else is drawn
 under the name of a room: its holder and controller level, or who reserved it in brackets, then the overlay
 a room has the tint of its holder's colour, or one that the overlay gives it
+ways: the neighbours in reach of each other on foot inside the room; | parts those that are not; (x 3-9) \
+only these tiles of the exit belong here; an exit that leads to no other still counts as a group; they \
+tell nothing of the way to the middle of the room
+as built: the ways that walls, buildings and our own sites of them, a foe's ramparts, portals (they \
+take a creep away; a recording lacks those to another shard) and roads through terrain walls leave now, \
+if these differ; creeps and danger do not count, nor does an object unknown to this tool, unless the \
+recording calls it an obstacle; a room out of sight has only the ways of its terrain
 ";
 
 struct MapRoom<'a> {
@@ -232,6 +243,25 @@ impl<'a> MapRoom<'a> {
         holder.into_iter().chain(note)
     }
 
+    fn ways(&self, players: &Players) -> Option<String> {
+        let mut open = open_tiles(self.terrain.as_ref()?);
+        let by_terrain = open.ways(self.name);
+        let objects = || self.objects.into_iter().flatten();
+        let mut set = |object: &Value, is_open| {
+            if let Some(at) = place(object).and_then(|(x, y)| Pos::new(x as u8, y as u8)) {
+                open.set(at, is_open);
+            }
+        };
+        // A road leads through a wall of the terrain.
+        objects().filter(|o| kind_of(o) == "road").for_each(|o| set(o, true));
+        let is_closed = |o: &&Value| kind_of(o) == "portal" || players.are_blocked_by(o);
+        objects().filter(is_closed).for_each(|o| set(o, false));
+        let as_built = open.ways(self.name);
+        let change =
+            if as_built == by_terrain { String::new() } else { format!(", as built {as_built}") };
+        Some(format!("ways {by_terrain}{change}"))
+    }
+
     /// A room with nothing to say is left out.
     fn describe(&self, players: &Players, text: &mut String) {
         let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
@@ -239,7 +269,7 @@ impl<'a> MapRoom<'a> {
             *counts.entry((players.owner(object), kind_of(object))).or_default() += 1;
         }
         let counts = counts.iter().map(|((owner, kind), n)| format!("{owner} {n} {kind}"));
-        let facts: Vec<_> = self.notes(players).chain(counts).collect();
+        let facts: Vec<_> = self.notes(players).chain(counts).chain(self.ways(players)).collect();
         if !facts.is_empty() {
             let _ = writeln!(text, "{}: {}", self.name, facts.join(", "));
         }
@@ -333,6 +363,10 @@ impl MapPen<'_> {
 
 fn tile_at(terrain: &Terrain, x: u8, y: u8) -> TileTerrain {
     Pos::new(x, y).map_or(TileTerrain::Wall, |at| terrain.get(at))
+}
+
+fn open_tiles(terrain: &Terrain) -> Open {
+    Open::new(|at| terrain.get(at) != TileTerrain::Wall)
 }
 
 const fn terrain_color(tile: TileTerrain) -> &'static str {
@@ -721,7 +755,7 @@ impl<'a> Canvas<'a> {
             self.cell * 0.07
         );
         self.square(at, 0.93, &style);
-        if !self.scene.players.owns(object) && object["isPublic"] != true {
+        if self.scene.players.are_blocked_by(object) {
             let ((x, y), r) = (self.middle(at), self.cell * 0.46);
             let (left, right, top, bottom) = (x - r, x + r, y - r, y + r);
             let _ = writeln!(
@@ -878,7 +912,9 @@ impl<'a> Canvas<'a> {
                 "attacks and heals name the tile where the target stood before it moved\n",
             );
         }
-        out.push_str(&self.exits_text());
+        if let Some(terrain) = &self.scene.terrain {
+            out.push_str(&open_tiles(terrain).exits());
+        }
         for (index, (creep, at)) in creeps.iter().enumerate() {
             out.push_str(&self.creep_line(index + 1, creep, *at, shown));
         }
@@ -931,30 +967,6 @@ impl<'a> Canvas<'a> {
             })
         };
         self.scene.before.is_empty() && self.scene.objects.iter().any(aims)
-    }
-
-    fn exits_text(&self) -> String {
-        let Some(terrain) = &self.scene.terrain else { return String::new() };
-        let is_open = |(x, y): (i32, i32)| tile_at(terrain, x as u8, y as u8) != TileTerrain::Wall;
-        let last = ROOM - 1;
-        let mut out = String::from("exits:");
-        for (name, start, step) in [
-            ("top x", (0, 0), (1, 0)),
-            ("right y", (last, 0), (0, 1)),
-            ("bottom x", (0, last), (1, 0)),
-            ("left y", (0, 0), (0, 1)),
-        ] {
-            let tile = |i: i32| (start.0 + i * step.0, start.1 + i * step.1);
-            let open: Vec<i32> = (0..ROOM).filter(|i| is_open(tile(*i))).collect();
-            let runs = open.chunk_by(|a, b| a + 1 == *b);
-            let runs: Vec<_> =
-                runs.map(|run| format!("{}-{}", run[0], run[run.len() - 1])).collect();
-            if !runs.is_empty() {
-                let _ = write!(out, " {name} {};", runs.join(" "));
-            }
-        }
-        out.push('\n');
-        out
     }
 
     fn creep_line(
@@ -1093,7 +1105,7 @@ impl<'a> Canvas<'a> {
 mod tests {
     use overtick_types::{
         AttackType, Creep, EventKind, ObjId, RoomEvent, RoomState, Source, Store, Structure,
-        StructureData,
+        StructureData, TILE_COUNT,
     };
     use serde_json::json;
 
@@ -1165,6 +1177,7 @@ mod tests {
         hit.events.push(RoomEvent { object_id: tower, kind: attack });
         let harvest = EventKind::Harvest { target_id: mine, amount: 2 };
         hit.events.push(RoomEvent { object_id: scout, kind: harvest });
+        hit.unknown_obstacles.push(Pos::new(40, 40).unwrap());
         let rows = [
             recorded_row(109, &seen_at(27), true, false).into(),
             recorded_row(110, &hit, false, false).into(),
@@ -1185,6 +1198,7 @@ mod tests {
         assert!(text.contains("scout 28,23 100/100 M1, was at 27,23 1 ticks ago"), "{text}");
         assert!(text.contains("tower Shibdib: 28,20 3000 [attack #1 at 28,23]"), "{text}");
         assert!(text.contains("1 ticks ago: harvest 30,30"), "{text}");
+        assert!(text.contains("unknown obstacle -: 40,40"), "{text}");
         assert!(text.contains("recorded here: EVENT_ATTACK, EVENT_HARVEST; 0 by"), "{text}");
         let text = map.unwrap().text;
         assert!(text.contains("Shibdib 1 tower"), "{text}");
@@ -1395,6 +1409,66 @@ mod tests {
         assert!(text.ends_with(unknown), "{text}");
         assert!(svg.rfind("rx=") > svg.find(">W1N1<"), "the name hides the creep");
         assert!(map("E200N1").is_err_and(|e| e.to_string().contains("too many")));
+    }
+
+    /// A wall of the terrain from the top to the bottom at x 20.
+    fn split_room() -> Terrain {
+        let mut tiles = [0; TILE_COUNT];
+        for y in 0..50 {
+            tiles[y * 50 + 20] = 1;
+        }
+        Terrain::from_tiles(&tiles)
+    }
+
+    fn ways(test: &str, terrain: &Terrain, objects: &Value) -> String {
+        let world = json!({ "rooms": [
+            { "name": "W1N1", "terrain": terrain.to_screeps_str(), "objects": objects },
+        ]});
+        let opts = RenderOptions { me: Some("u1".into()), ..options("W1N1", None) };
+        let text = with_file(test, &world, |file| render_map(file, &opts, opts.room)).unwrap().text;
+        text.lines().find_map(|l| Some(l.split_once(": ways ")?.1.to_owned())).unwrap()
+    }
+
+    #[test]
+    fn a_map_tells_the_ways_through_a_room() {
+        let ways = |terrain: &Terrain, objects: &Value| ways("ways", terrain, objects);
+        let all = "W1N2 W0N1 W1N0 W2N1";
+        let cut = "W1N2(x 1-19) W1N0(x 1-19) W2N1 | W1N2(x 21-48) W0N1 W1N0(x 21-48)";
+        assert_eq!(ways(&split_room(), &json!([])), cut);
+        let road = json!([{ "type": "road", "x": 20, "y": 25 }]);
+        assert_eq!(ways(&split_room(), &road), format!("{cut}, as built {all}"));
+
+        let built = format!("{all}, as built {cut}");
+        let across = |kind: &str, fields: Value| {
+            let object = |y| {
+                let mut object = json!({ "type": kind, "x": 20, "y": y });
+                merge_fields(&mut object, fields.clone());
+                object
+            };
+            ways(&Terrain::plain(), &(0..50).map(object).collect())
+        };
+        assert_eq!(across("constructedWall", json!({})), built);
+        assert_eq!(across("portal", json!({})), built);
+        assert_eq!(across("rampart", json!({ "user": "u9" })), built);
+        assert_eq!(across("rampart", json!({ "user": "u1" })), all);
+        assert_eq!(across("rampart", json!({ "user": "u9", "isPublic": true })), all);
+        let site = |user: &str, kind: &str| {
+            across("constructionSite", json!({ "user": user, "structureType": kind }))
+        };
+        assert_eq!(site("u1", "extension"), built);
+        assert_eq!(site("u1", "road"), all);
+        assert_eq!(site("u9", "extension"), all);
+    }
+
+    #[test]
+    fn nobody_walks_along_an_exit() {
+        let mut terrain = split_room();
+        for y in 1..50 {
+            terrain.set_raw_bits(Pos::new(21, y).unwrap(), 1);
+        }
+        terrain.set_raw_bits(Pos::new(20, 0).unwrap(), 0);
+        let cut = "W1N2(x 1-20) W1N0(x 1-19) W2N1 | W1N2(x 21-48) W0N1 W1N0(x 22-48)";
+        assert_eq!(ways("edge", &terrain, &json!([])), cut);
     }
 
     #[test]
