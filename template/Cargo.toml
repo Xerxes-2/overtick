@@ -9,11 +9,11 @@ name = "bot"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-overtick-sdk = "0.2"
+overtick-sdk = "0.2.35"
 
 [dev-dependencies]
 overtick-engine = "0.2"
-overtick-sdk = { version = "0.2", features = ["native"] }
+overtick-sdk = { version = "0.2.35", features = ["native"] }
 
 [workspace]
 members = ["deploy"]

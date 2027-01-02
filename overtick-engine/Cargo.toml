@@ -1,7 +1,7 @@
 [package]
 name = "overtick-engine"
 description = "Deterministic Screeps simulation engine"
-version = "0.2.34"
+version = "0.2.35"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
