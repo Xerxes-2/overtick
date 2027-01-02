@@ -12,9 +12,16 @@ pub enum JsModule {
     Binary { binary: String },
 }
 
-pub use overtick_types::ForeignSegment;
+/// `RawMemory.foreignSegment`. A JavaScript bot also sees one that its owner never wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForeignSegment {
+    pub username: String,
+    pub id: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+}
 
-/// Resource limits and CPU metering configuration for a V8 JS bot isolate.
+/// Resource limits, CPU metering and code time of a V8 JS bot isolate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct V8SandboxConfig {
     /// `Game.cpu.limit`, refilling the bucket each tick.
@@ -28,6 +35,8 @@ pub struct V8SandboxConfig {
     pub max_logs_per_tick: usize,
     /// Maximum UTF-8 byte length of a single log entry.
     pub max_log_bytes: usize,
+    /// `require.timestamp`: when the code was uploaded, in ms since 1970.
+    pub code_timestamp: u64,
 }
 
 impl Default for V8SandboxConfig {
@@ -38,6 +47,7 @@ impl Default for V8SandboxConfig {
             max_heap_bytes: overtick_types::constants::BOT_MEMORY_MB as usize * 1024 * 1024,
             max_logs_per_tick: 64,
             max_log_bytes: 1024,
+            code_timestamp: 0,
         }
     }
 }

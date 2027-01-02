@@ -30,6 +30,9 @@ const JS_BIN_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user
 const BRANCHES_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_branches");
 // Separate table so pre-existing postcard `user_branches` rows keep decoding.
 const ACTIVE_SIM_TABLE: TableDefinition<'_, u64, &str> = TableDefinition::new("user_active_sim");
+/// When the code of the active branch was uploaded. The extras have it for all branches, but are
+/// saved later: after a crash a bot must not take new code for the old.
+const CODE_TIME_TABLE: TableDefinition<'_, u64, u64> = TableDefinition::new("user_code_time");
 const MEMORY_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_memory");
 const SEGMENTS_TABLE: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("user_segments");
 const TOKEN_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("auth_tokens");
@@ -420,6 +423,7 @@ impl WorldStore {
             let mut brtbl = tx.open_table(BRANCHES_TABLE)?;
             let _ = brtbl.remove(user.0)?;
             let _ = tx.open_table(ACTIVE_SIM_TABLE)?.remove(user.0)?;
+            let _ = tx.open_table(CODE_TIME_TABLE)?.remove(user.0)?;
         }
         tx.commit()?;
         Ok(())
@@ -460,11 +464,13 @@ impl WorldStore {
         Ok(out)
     }
 
+    /// `run` is the time of the active branch's upload if it runs from now on, in place of a wasm bot
+    /// too.
     pub fn save_user_branches(
         &self,
         user: UserId,
         data: &UserCodeBranches,
-        replaces_wasm: bool,
+        run: Option<u64>,
     ) -> Result<(), StorageError> {
         let stored = StoredUserBranches {
             active_branch: data.active_branch.clone(),
@@ -491,8 +497,9 @@ impl WorldStore {
         {
             tx.open_table(BRANCHES_TABLE)?.insert(user.0, bytes.as_slice())?;
             tx.open_table(ACTIVE_SIM_TABLE)?.insert(user.0, data.active_sim.as_str())?;
-            if replaces_wasm {
+            if let Some(code_time) = run {
                 tx.open_table(WASM_TABLE)?.remove(user.0)?;
+                tx.open_table(CODE_TIME_TABLE)?.insert(user.0, code_time)?;
             }
         }
         tx.commit()?;
@@ -529,6 +536,11 @@ impl WorldStore {
                 (uid, UserCodeBranches { active_branch: s.active_branch, active_sim, branches })
             })
             .collect())
+    }
+
+    pub(crate) fn list_code_times(&self) -> Result<BTreeMap<UserId, u64>, StorageError> {
+        let times = self.scan_entries(CODE_TIME_TABLE, |user, time| (UserId(user), time))?;
+        Ok(times.into_iter().collect())
     }
 
     pub fn list_user_memories(&self) -> Result<Vec<(UserId, Vec<u8>)>, StorageError> {
@@ -708,6 +720,7 @@ fn open_database(path: &Path) -> Result<Database, StorageError> {
         let _ = tx.open_table(EMAIL_TABLE)?;
         let _ = tx.open_table(STEAM_TABLE)?;
         let _ = tx.open_table(USER_EXTRAS_TABLE)?;
+        let _ = tx.open_table(CODE_TIME_TABLE)?;
     }
     tx.commit()?;
     Ok(db)

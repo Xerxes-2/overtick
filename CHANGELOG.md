@@ -10,6 +10,10 @@ Up to 0.2.33 all had one version, and are here.
 ## Unreleased
 
 - `overtick --version`, the log of the server as it starts, and `overtick admin status` tell the version.
+- JavaScript bots, as on the official server: `require.timestamp` and `module.timestamp` tell when the
+  code was uploaded, in milliseconds, and `RawMemory.set` takes a `new String("…")`. For a public segment
+  that its owner never wrote there is now a `RawMemory.foreignSegment`, whose `data` is `undefined`: check
+  `data` before you parse it.
 
 ## 1.1.0 — 2027-01-02
 

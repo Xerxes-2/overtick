@@ -15,7 +15,7 @@ use std::{
 
 use overtick_engine::{ThreadClock, add_bot_output};
 use overtick_types::{
-    BotOutput, ForeignSegment, RoomName, TERRAIN_BYTES, Terrain, TickSnapshot,
+    BotOutput, RoomName, TERRAIN_BYTES, Terrain, TickSnapshot,
     constants::INTER_SHARD_MEMORY_MAX_LENGTH,
 };
 use overtick_wire::{
@@ -30,7 +30,7 @@ use signal_hook::{
 
 use crate::{
     callbacks::{capped_error, capped_message},
-    config::{JsModule, V8Error, V8SandboxConfig, V8TickOutcome, WorkerCommand},
+    config::{ForeignSegment, JsModule, V8Error, V8SandboxConfig, V8TickOutcome, WorkerCommand},
     intents::IntentQueue,
     isolate::{BotIsolate, init_v8_platform},
     protocol::{TickInput, TickReport},
@@ -250,6 +250,7 @@ fn encode_start(modules: &BTreeMap<String, JsModule>, config: &V8SandboxConfig) 
     w.u64(config.max_heap_bytes as u64);
     w.u64(config.max_logs_per_tick as u64);
     w.u64(config.max_log_bytes as u64);
+    w.u64(config.code_timestamp);
     w.u32(modules.len() as u32);
     for (name, module) in modules {
         let (is_binary, text) = match module {
@@ -271,6 +272,7 @@ fn decode_start(bytes: &[u8]) -> Result<(BTreeMap<String, JsModule>, V8SandboxCo
         max_heap_bytes: r.u64()? as usize,
         max_logs_per_tick: r.u64()? as usize,
         max_log_bytes: r.u64()? as usize,
+        code_timestamp: r.u64()?,
     };
     let modules = r.map(|r| {
         let (name, is_binary, text) = (r.string()?, r.bool()?, r.string()?);
@@ -298,7 +300,7 @@ fn encode_input(input: &TickInput, with_terrains: bool) -> Result<Vec<u8>, V8Err
     w.opt(input.foreign_segment.as_ref(), |w, segment| {
         w.str(&segment.username);
         w.u8(segment.id);
-        w.str(&segment.data);
+        w.opt_str(segment.data.as_deref());
     });
     w.u64(input.cpu_bucket.to_bits());
     w.opt(with_terrains.then_some(&input.terrains), |w, terrains| {
@@ -329,7 +331,11 @@ fn decode_input(
             inter_shard_memory: r.opt(Reader::string)?,
             segments: r.map(|r| Ok((r.u8()?, r.string()?)))?,
             foreign_segment: r.opt(|r| {
-                Ok(ForeignSegment { username: r.smol_str()?, id: r.u8()?, data: r.string()? })
+                Ok(ForeignSegment {
+                    username: r.string()?,
+                    id: r.u8()?,
+                    data: r.opt(Reader::string)?,
+                })
             })?,
             cpu_bucket: f64::from_bits(r.u64()?),
             terrains: {

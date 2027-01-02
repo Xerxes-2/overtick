@@ -3242,6 +3242,9 @@ fn raw_memory_set_reparses_lazily_and_oversized_memory_is_dropped_silently() {
     );
     assert_eq!(lazy.output.raw_memory.as_deref(), Some(br#"{"a":1,"b":2}"#.as_slice()));
 
+    let boxed = "module.exports.loop = () => RawMemory.set(new String('{}'));";
+    assert_eq!(run_js(&world, user, boxed).output.raw_memory.as_deref(), Some(b"{}".as_slice()));
+
     let pinned = run_js(
         &world,
         user,

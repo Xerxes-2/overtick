@@ -609,9 +609,7 @@ impl ServerState {
         let mut passwords = BTreeMap::new();
         let mut emails = BTreeMap::new();
         let mut steam_ids = BTreeMap::new();
-        let mut bots = BTreeMap::new();
-        let mut seated_wasm = BTreeMap::new();
-        let mut user_branches = BTreeMap::new();
+        let mut reloaded = Reloaded::default();
         let mut user_memories = BTreeMap::new();
         let mut segments = Segments::default();
 
@@ -642,16 +640,9 @@ impl ServerState {
                 user_memories.insert(uid, mem);
             }
             segments = Segments::new(db.list_user_segments()?);
-            reload_persisted_bots(
-                db,
-                &wasm_engine,
-                &config,
-                &world,
-                &mut bots,
-                &mut seated_wasm,
-                &mut user_branches,
-            )?;
-            seed_all_v8_segments(&bots, &segments);
+            let times = std::mem::take(&mut extras.branch_timestamps);
+            reloaded = reload_persisted_bots(db, &wasm_engine, &config, &world, times)?;
+            seed_all_v8_segments(&reloaded.bots, &segments);
         }
         config.release_memory();
 
@@ -676,9 +667,9 @@ impl ServerState {
                 passwords_waiting: AtomicUsize::new(0),
                 respawned_at: Mutex::new(BTreeMap::new()),
                 world: SharedWorld::new(world),
-                bots: Mutex::new(bots),
-                seated_wasm: RwLock::new(seated_wasm),
-                user_branches: RwLock::new(user_branches),
+                bots: Mutex::new(reloaded.bots),
+                seated_wasm: RwLock::new(reloaded.seated_wasm),
+                user_branches: RwLock::new(reloaded.user_branches),
                 user_memories: RwLock::new(user_memories),
                 segments: RwLock::new(segments),
                 room_visuals: RwLock::new(BTreeMap::new()),
@@ -690,9 +681,7 @@ impl ServerState {
                 steam_ids: RwLock::new(steam_ids),
                 user_badges: RwLock::new(decode_json_entries(extras.badges)),
                 user_notify_prefs: RwLock::new(decode_json_entries(extras.notify_prefs)),
-                branch_timestamps: RwLock::new(
-                    extras.branch_timestamps.into_iter().map(|(u, b, t)| ((u, b), t)).collect(),
-                ),
+                branch_timestamps: RwLock::new(reloaded.branch_timestamps),
                 messages: Mutex::new(extras.messages),
                 next_message_seq: AtomicU64::new(extras.next_message_seq.max(1)),
                 extras_dirty: AtomicBool::new(false),
@@ -879,8 +868,9 @@ impl ServerState {
         }
         branches.branches.insert(bname.to_owned(), merged.clone());
         let is_active = branches.active_branch == bname;
-        self.commit_branches(user, branches, is_active.then_some(&merged))?;
-        let ts_ms = self.stamp_branch(user, bname);
+        let ts_ms = now_epoch_ms();
+        self.commit_branches(user, branches, is_active.then_some((&merged, ts_ms)))?;
+        self.stamp_branch(user, bname, ts_ms);
         self.publish_code_update(user, bname, &merged, ts_ms, hash);
         Ok(ts_ms)
     }
@@ -891,25 +881,24 @@ impl ServerState {
         Ok(map.get(&user).cloned())
     }
 
-    fn stamp_branch(&self, user: UserId, branch: &str) -> u64 {
-        let ts_ms = now_epoch_ms();
+    fn stamp_branch(&self, user: UserId, branch: &str, ts_ms: u64) {
         if let Ok(mut ts) = self.inner.branch_timestamps.write() {
             ts.insert((user, branch.to_owned()), ts_ms);
         }
         self.mark_unsaved();
-        ts_ms
     }
 
     fn require_js(&self) -> Result<(), ServerError> {
         if self.inner.config.wasm_only { Err(ServerError::WasmOnly) } else { Ok(()) }
     }
 
-    /// Shows and runs what is saved only: on an error everything stays as it was.
+    /// Shows and runs what is saved only: on an error everything stays as it was. `run` comes with the
+    /// time of its upload.
     fn commit_branches(
         &self,
         user: UserId,
         branches: UserCodeBranches,
-        run: Option<&BTreeMap<String, JsModule>>,
+        run: Option<(&BTreeMap<String, JsModule>, u64)>,
     ) -> Result<(), ServerError> {
         let before =
             self.inner.user_branches.read().map_or(0, |all| all.get(&user).map_or(0, code_size));
@@ -918,16 +907,19 @@ impl ServerState {
             return Err(ServerError::Rejected("all branches together exceed 64 MB"));
         }
         let worker = match run {
-            Some(modules) if matches!(modules.get("main"), Some(JsModule::Text(_))) => {
+            Some((modules, code_timestamp))
+                if matches!(modules.get("main"), Some(JsModule::Text(_))) =>
+            {
                 Some(V8BotWorker::spawn_bundle(
                     modules.clone(),
-                    self.inner.config.v8_sandbox,
+                    V8SandboxConfig { code_timestamp, ..self.inner.config.v8_sandbox },
                     self.inner.config.js_process.clone(),
                 )?)
             }
             _ => None,
         };
-        self.with_store(|db| db.save_user_branches(user, &branches, run.is_some()))?;
+        let code_time = run.map(|(_, time)| time);
+        self.with_store(|db| db.save_user_branches(user, &branches, code_time))?;
         self.inner
             .user_branches
             .write()
@@ -1079,7 +1071,8 @@ impl ServerState {
             .unwrap_or_else(empty_main_module);
         branches.branches.insert(dst.clone(), mods.clone());
         self.commit_branches(user, branches, None)?;
-        let ts_ms = self.stamp_branch(user, &dst);
+        let ts_ms = now_epoch_ms();
+        self.stamp_branch(user, &dst, ts_ms);
         self.publish_code_update(user, &dst, &mods, ts_ms, None);
         Ok(ts_ms)
     }
@@ -1122,7 +1115,8 @@ impl ServerState {
         } else {
             branches.active_branch = branch.to_owned();
         }
-        self.commit_branches(user, branches, (!sim).then_some(&modules))?;
+        let run = (&modules, self.branch_timestamp(user, branch));
+        self.commit_branches(user, branches, (!sim).then_some(run))?;
         for mut hub in self.inner.hubs.each() {
             hub.publish_active_branch(user, branch, if sim { "activeSim" } else { "activeWorld" });
         }
@@ -2440,7 +2434,14 @@ impl ServerState {
         seated: &mut SeatedBot,
     ) -> (usize, BotRunOutcome) {
         let mem = self.raw_memory(user);
-        let foreign = self.resolve_foreign_segment(world, user);
+        // As `bridge.js` on the official server, which passes on only one that was written.
+        let foreign = self.resolve_foreign_segment(world, user).and_then(|segment| {
+            Some(overtick_types::ForeignSegment {
+                username: segment.username.into(),
+                id: segment.id,
+                data: segment.data?,
+            })
+        });
         let segments = self.inner.segments.read().map_or_default(|s| s.active_of(user));
         let bucket = world.users.get(&user).map_or(CPU_BUCKET_SIZE, UserState::cpu_bucket);
         let limit = self.inner.config.sandbox.cpu_limit;
@@ -2502,9 +2503,10 @@ impl ServerState {
         let bucket = world.users.get(&user).map_or(CPU_BUCKET_SIZE, UserState::cpu_bucket);
         drop(world);
         let idle = JsModule::Text("module.exports.loop = function() {};".to_owned());
+        let code_timestamp = self.branch_timestamp(user, &self.active_branch_name(user));
         let Ok(mut inst) = V8BotInstance::launch(
             &BTreeMap::from([("main".to_owned(), idle)]),
-            self.inner.config.v8_sandbox,
+            V8SandboxConfig { code_timestamp, ..self.inner.config.v8_sandbox },
             self.inner.config.js_process.clone(),
         ) else {
             return;
@@ -3285,20 +3287,53 @@ fn compile_persisted_wasms(
     on_passing_threads(cpus(), || players_of.into_iter().flat_map(compile).collect())
 }
 
+#[derive(Default)]
+struct Reloaded {
+    bots: BTreeMap<UserId, SeatedBot>,
+    seated_wasm: BTreeMap<UserId, WasmDigest>,
+    user_branches: BTreeMap<UserId, UserCodeBranches>,
+    branch_timestamps: BranchTimes,
+}
+
+type BranchTimes = BTreeMap<(UserId, String), u64>;
+
+/// The later one counts: after a crash `saved` can be the older one, and a clone onto the active
+/// branch is only in `saved`.
+fn branch_times(
+    saved: Vec<(UserId, String, u64)>,
+    of_active: BTreeMap<UserId, u64>,
+    branches: &[(UserId, UserCodeBranches)],
+) -> BranchTimes {
+    let active = branches.iter().filter_map(|(user, branches)| {
+        Some((*user, branches.active_branch.clone(), *of_active.get(user)?))
+    });
+    let mut times = BranchTimes::new();
+    for (user, branch, time) in saved.into_iter().chain(active) {
+        let known = times.entry((user, branch)).or_default();
+        *known = time.max(*known);
+    }
+    times
+}
+
 fn reload_persisted_bots(
     db: &WorldStore,
     wasm_engine: &WasmEngine,
     config: &ServerConfig,
     world: &World,
-    bots: &mut BTreeMap<UserId, SeatedBot>,
-    seated_wasm: &mut BTreeMap<UserId, WasmDigest>,
-    user_branches: &mut BTreeMap<UserId, UserCodeBranches>,
-) -> Result<(), ServerError> {
-    let seat_js = |uid: UserId, modules: BTreeMap<String, JsModule>, bots: &mut BTreeMap<_, _>| {
+    saved_times: Vec<(UserId, String, u64)>,
+) -> Result<Reloaded, ServerError> {
+    let user_branches = db.list_user_branches()?;
+    let branch_timestamps = branch_times(saved_times, db.list_code_times()?, &user_branches);
+    let mut reloaded = Reloaded::default();
+    let seat_js = |uid: UserId, branches: &UserCodeBranches, bots: &mut BTreeMap<_, _>| {
+        let Some(modules) = branches.branches.get(&branches.active_branch) else { return };
         if config.wasm_only {
             return;
         }
-        match V8BotWorker::spawn_bundle(modules, config.v8_sandbox, config.js_process.clone()) {
+        let uploaded = branch_timestamps.get(&(uid, branches.active_branch.clone()));
+        let code_timestamp = uploaded.copied().unwrap_or(0);
+        let sandbox = V8SandboxConfig { code_timestamp, ..config.v8_sandbox };
+        match V8BotWorker::spawn_bundle(modules.clone(), sandbox, config.js_process.clone()) {
             Ok(inst) => {
                 if let Some(u) = world.users.get(&uid) {
                     inst.set_cpu_bucket(u.cpu_bucket());
@@ -3313,31 +3348,29 @@ fn reload_persisted_bots(
         wasm_players.insert(uid);
         match module.and_then(|m| m.instantiate(config.sandbox)) {
             Ok(inst) => {
-                seated_wasm.insert(uid, digest);
-                bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
+                reloaded.seated_wasm.insert(uid, digest);
+                reloaded.bots.insert(uid, SeatedBot::Wasm(Box::new(inst)));
             }
             Err(e) => warn_unseated(world, uid, &e),
         }
     }
-    for (uid, branch_state) in db.list_user_branches()? {
+    for (uid, branch_state) in user_branches {
         // A wasm player has branches once the client made one; their active one is empty.
-        if !wasm_players.contains(&uid)
-            && let Some(active_mods) = branch_state.branches.get(&branch_state.active_branch)
-        {
-            seat_js(uid, active_mods.clone(), bots);
+        if !wasm_players.contains(&uid) {
+            seat_js(uid, &branch_state, &mut reloaded.bots);
         }
-        user_branches.insert(uid, branch_state);
+        reloaded.user_branches.insert(uid, branch_state);
     }
     for (uid, modules) in db.list_user_js()? {
-        if user_branches.contains_key(&uid) {
+        if reloaded.user_branches.contains_key(&uid) {
             continue;
         }
         let mut branches = new_user_branches(DEFAULT_BRANCH);
-        branches.branches.insert(DEFAULT_BRANCH.to_owned(), modules.clone());
-        user_branches.insert(uid, branches);
-        seat_js(uid, modules, bots);
+        branches.branches.insert(DEFAULT_BRANCH.to_owned(), modules);
+        seat_js(uid, &branches, &mut reloaded.bots);
+        reloaded.user_branches.insert(uid, branches);
     }
-    Ok(())
+    Ok(Reloaded { branch_timestamps, ..reloaded })
 }
 
 #[derive(Default)]

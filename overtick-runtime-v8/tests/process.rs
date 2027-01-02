@@ -10,7 +10,8 @@ use std::{
 
 use overtick_engine::{RoomState, World, WorldSnapshot};
 use overtick_runtime_v8::{
-    JsModule, V8BotInstance, V8SandboxConfig, V8TickOutcome, V8TickResult, WorkerCommand, serve_bot,
+    ForeignSegment, JsModule, V8BotInstance, V8SandboxConfig, V8TickOutcome, V8TickResult,
+    WorkerCommand, serve_bot,
 };
 use overtick_types::{BodyPartType, Creep, ObjId, Pos, RoomName, Terrain, UserId};
 
@@ -99,6 +100,7 @@ const BUSY_BOT: &str = r#"
     module.exports.loop = function() {
       const seen = [Memory.ticks, RawMemory.segments[3], InterShardMemory.getLocal()];
       console.log(Game.time, ++global.age, JSON.stringify(seen), Game.cpu.bucket > 9000);
+      console.log(require.timestamp, JSON.stringify(RawMemory.foreignSegment));
       console.logUnsafe(Object.getOwnPropertyNames(globalThis).length);
       Memory.ticks = (Memory.ticks || 0) + 1;
       RawMemory.setActiveSegments([3]);
@@ -122,8 +124,10 @@ const BUSY_BOT: &str = r#"
 #[test]
 fn a_bot_does_the_same_in_its_own_process() {
     let mut world = world();
-    let mut here = bot(BUSY_BOT, V8SandboxConfig::default(), None);
-    let mut apart = bot(BUSY_BOT, V8SandboxConfig::default(), Some(command()));
+    let config =
+        V8SandboxConfig { code_timestamp: 1_767_225_600_000, ..V8SandboxConfig::default() };
+    let mut here = bot(BUSY_BOT, config, None);
+    let mut apart = bot(BUSY_BOT, config, Some(command()));
     let terrains = std::sync::Arc::new(WorldSnapshot::for_user(&world, USER).all_terrains());
     let mut memory = Vec::new();
     for time in 100..106 {
@@ -132,11 +136,16 @@ fn a_bot_does_the_same_in_its_own_process() {
             let snapshot = WorldSnapshot::for_user(&world, USER).to_tick_snapshot();
             let console = [format!("'typed ' + ({time} + 1)"), "nope()".to_owned()];
             let terrains = Arc::clone(&terrains);
-            bot.run_owned_snapshot_full(snapshot, terrains, memory.clone(), &console, None).unwrap()
+            let data = (time > 100).then(|| "news".to_owned());
+            let foreign = Some(ForeignSegment { username: "bob".to_owned(), id: 5, data });
+            bot.run_owned_snapshot_full(snapshot, terrains, memory.clone(), &console, foreign)
+                .unwrap()
         };
         let expected = run(&mut here);
         assert_eq!(text_of(run(&mut apart)), text_of(expected.clone()), "tick {time}");
-        assert!(!expected.output.logs.is_empty());
+        let data = if time > 100 { r#","data":"news""# } else { "" };
+        let seen = format!(r#"1767225600000 {{"username":"bob","id":5{data}}}"#);
+        assert!(expected.output.logs.contains(&seen), "{:?}", expected.output.logs);
         memory = expected.output.raw_memory.unwrap_or(memory);
     }
 }

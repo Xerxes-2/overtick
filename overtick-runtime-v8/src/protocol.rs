@@ -1,10 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use overtick_types::{
-    BotOutput, ForeignSegment, GlobalIntent, Intent, RoomName, Terrain, TickSnapshot, UserId,
-};
+use overtick_types::{BotOutput, GlobalIntent, Intent, RoomName, Terrain, TickSnapshot, UserId};
 
-use crate::config::V8TickOutcome;
+use crate::config::{ForeignSegment, V8TickOutcome};
 
 pub(crate) struct TickInput {
     pub snapshot: TickSnapshot,

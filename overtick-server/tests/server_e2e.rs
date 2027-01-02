@@ -3159,11 +3159,14 @@ fn user_extras_persist_across_restart() {
     state.set_user_notify_prefs(alice, json!({ "disabled": true }));
     let msg_id = state.send_user_message(bob, alice, "hello");
     let mut mods = std::collections::BTreeMap::new();
-    mods.insert("main".to_owned(), "module.exports.loop = function() {};".to_owned());
+    let main = "const at = module.timestamp; module.exports.loop = () => console.log(at, require.timestamp);";
+    mods.insert("main".to_owned(), main.to_owned());
     state.upload_user_js(alice, &mods).unwrap();
     let branch = state.active_branch_name(alice);
     let ts = state.branch_timestamp(alice, &branch);
     assert!(ts > 0);
+    state.step_once();
+    assert_eq!(state.recent_logs(alice), [format!("{ts} {ts}")]);
     state.flush_snapshot().unwrap();
     drop(state);
 
@@ -3178,7 +3181,22 @@ fn user_extras_persist_across_restart() {
     assert_eq!(state.unread_message_count(alice), 1);
     assert_eq!(state.list_user_messages(alice, bob)[0].id, msg_id);
     assert_eq!(state.branch_timestamp(alice, &branch), ts);
+    state.step_once();
+    assert_eq!(state.recent_logs(alice), [format!("{ts} {ts}")]);
+    let cloned =
+        state.clone_user_branch(&turn(&state, alice), Some(&branch), "prod", None).unwrap();
+    state.set_active_branch(&turn(&state, alice), "prod", false).unwrap();
+    state.step_once();
+    assert_eq!(state.recent_logs(alice).last(), Some(&format!("{cloned} {cloned}")));
     assert_ne!(state.send_user_message(bob, alice, "again"), msg_id, "message ids keep counting");
+    drop(state);
+
+    // Nothing saved the world after the switch, as in a crash.
+    let store = Some(WorldStore::open(&db_path).unwrap());
+    let state = ServerState::new(World::new(1), store, ServerConfig::default()).unwrap();
+    state.step_once();
+    assert_eq!(state.recent_logs(alice), [format!("{cloned} {cloned}")]);
+    assert_eq!(state.branch_timestamp(alice, &branch), ts);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
@@ -3791,6 +3809,40 @@ impl overtick_engine::Bot for Napping {
         std::thread::sleep(Duration::from_millis(300));
         *self.0.lock().unwrap() = [start, now()];
     }
+}
+
+struct Reader(std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>);
+
+impl overtick_engine::Bot for Reader {
+    fn tick(
+        &mut self,
+        world: &overtick_engine::WorldSnapshot<'_>,
+        sink: &mut overtick_engine::IntentSink<'_>,
+    ) {
+        let mut seen = self.0.lock().unwrap();
+        seen.push(world.foreign_segment().map(|segment| segment.data.clone()));
+        let id = if seen.len() == 1 { 5 } else { 6 };
+        sink.set_active_foreign_segment(Some("alice".to_owned()), Some(id)).unwrap();
+    }
+}
+
+#[test]
+fn only_js_bots_see_a_public_segment_that_was_never_written() {
+    let alice = UserId(1);
+    let (world, ..) = make_server_world(alice);
+    let state = ServerState::new(world, None, ServerConfig::default()).unwrap();
+    let source = "module.exports.loop = () => {
+        RawMemory.setPublicSegments([5, 6]); RawMemory.segments[6] = 'news';
+        RawMemory.setActiveForeignSegment('alice', 5);
+        console.log(JSON.stringify(RawMemory.foreignSegment)); };";
+    state.upload_user_js(alice, &[("main".to_owned(), source.to_owned())].into()).unwrap();
+    let seen = std::sync::Arc::default();
+    state.seat_native_bot(UserId(11), "bob", Box::new(Reader(std::sync::Arc::clone(&seen))));
+    for _ in 0..3 {
+        state.step_once();
+    }
+    assert_eq!(*seen.lock().unwrap(), [None, None, Some("news".to_owned())]);
+    assert_eq!(state.recent_logs(alice)[1], r#"{"username":"alice","id":5}"#);
 }
 
 struct Idle;

@@ -89,7 +89,7 @@ impl BotIsolate {
         isolate.add_near_heap_limit_callback(near_heap_limit, std::ptr::null_mut());
 
         let heap = HeapGuard::enter(&isolate);
-        let loaded = load_context(&mut isolate, modules);
+        let loaded = load_context(&mut isolate, modules, config.code_timestamp);
         if heap.exhausted() {
             return Err(V8Error::HeapExhausted);
         }
@@ -216,6 +216,7 @@ struct LoadedShim {
 fn load_context(
     isolate: &mut v8::OwnedIsolate,
     modules: &BTreeMap<String, JsModule>,
+    code_timestamp: u64,
 ) -> Result<LoadedShim, V8Error> {
     v8::scope!(let handle_scope, isolate);
     let ctx = v8::Context::new(handle_scope, v8::ContextOptions::default());
@@ -233,7 +234,8 @@ fn load_context(
     let init = eval_script(tc, SHIM_SOURCE, CompileOptions::EagerCompile)?;
     let init = v8::Local::<v8::Function>::try_from(init)
         .map_err(|_| V8Error::Init("the shim is not a function".to_owned()))?;
-    let shim = call(tc, init, &[host.into()])?
+    let code_timestamp = v8::Number::new(tc, code_timestamp as f64).into();
+    let shim = call(tc, init, &[host.into(), code_timestamp])?
         .to_object(tc)
         .ok_or_else(|| V8Error::Init("the shim returned no functions".to_owned()))?;
     let register_text = shim_fn(tc, shim, "registerModule")?;

@@ -1,5 +1,5 @@
 // `host` holds the Rust callbacks. Bots never see it: `host.tick_start` would hide their CPU use.
-(function (host) {
+(function (host, codeTimestamp) {
 'use strict';
 
 const _JSON_parse = JSON.parse;
@@ -2174,7 +2174,7 @@ globalThis.RawMemory = {
     return host.get_raw_memory();
   },
   set(value) {
-    if (typeof value !== 'string') throw new Error('Raw memory value is not a string');
+    if (!lodash.isString(value)) throw new Error('Raw memory value is not a string');
     if (host.set_raw_memory(value, false) !== 0) {
       throw new Error('Raw memory length exceeded 2 MB limit');
     }
@@ -2253,7 +2253,7 @@ globalThis.require = function (name) {
   }
   const src = __modules[clean];
   if (typeof src !== 'string') throw new Error(`Unknown module: ${name}`);
-  const mod = { exports: {} };
+  const mod = { exports: {}, timestamp: codeTimestamp };
   __loadingModules.add(clean);
   try {
     const fn = host.compile(clean, src);
@@ -2265,6 +2265,7 @@ globalThis.require = function (name) {
   return mod.exports;
 };
 globalThis.require.cache = __moduleCache;
+globalThis.require.timestamp = codeTimestamp;
 
 const COLOR_TO_ENUM = {
   1: 'Red', 2: 'Purple', 3: 'Blue', 4: 'Cyan', 5: 'Green',

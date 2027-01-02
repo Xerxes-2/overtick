@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_engine::World;
-use overtick_types::{BotOutput, ForeignSegment, UserId};
+use overtick_runtime_v8::ForeignSegment;
+use overtick_types::{BotOutput, UserId};
 
 use crate::persistence::PersistedUserSegments;
 
@@ -62,8 +63,8 @@ impl Segments {
             owner.default_public_segment,
             is_public,
         )?;
-        let data = owner.segments.get(&id)?.clone();
-        Some(ForeignSegment { username: username.as_str().into(), id, data })
+        let data = owner.segments.get(&id).cloned();
+        Some(ForeignSegment { username: username.clone(), id, data })
     }
 
     pub(super) fn write_from_http(&mut self, user: UserId, id: u8, data: Option<String>) {
@@ -187,7 +188,11 @@ mod tests {
         let share =
             SegmentCalls { public: Some(vec![3]), default_public: Some(Some(3)), ..written(4, "") };
         tick(&mut segments, ALICE, share);
-        assert_eq!(segments.foreign_for(&world, BOB).unwrap().data, "news");
+        assert_eq!(segments.foreign_for(&world, BOB).unwrap().data.unwrap(), "news");
+        tick(&mut segments, ALICE, SegmentCalls { public: Some(vec![5]), ..written(4, "") });
+        let unwritten = SegmentCalls { foreign: Some(("alice".to_owned(), Some(5))), ..ask("") };
+        tick(&mut segments, BOB, unwritten);
+        assert_eq!(segments.foreign_for(&world, BOB).unwrap().data, None);
         tick(&mut segments, BOB, ask(""));
         assert_eq!(segments.of(BOB).unwrap().foreign_request, None);
     }
