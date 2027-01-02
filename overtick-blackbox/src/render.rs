@@ -213,8 +213,10 @@ ticks: the shortest path from exit to exit by the moves of PathFinder, as built,
 other part (a road or plain takes 1, a swamp 5): the least between their nearest tiles, and the most \
 from any tile of one to the nearest of the other; the step into the next room is free, so the shortest \
 path of a route lies between the sums over its rooms, unless one of them has only some tiles of an \
-exit; PathFinder may settle for some ticks more; add the walk from the start to the first exit and \
-from the last exit to the target
+exit; PathFinder may settle for some ticks more; a controller, spawn or invader core stands for the \
+tiles next to it, so a route may start or end there; without a leg from an exit to it there is no way \
+between them inside the room, and none to it means from no exit: walls or buildings cut it off; to or \
+from anything else add the walk
 ";
 
 struct MapRoom<'a> {
@@ -259,7 +261,11 @@ impl<'a> MapRoom<'a> {
         roads.filter_map(at).for_each(|at| ground.pave(at));
         let closed = objects().filter(|o| kind_of(o) == "portal" || players.are_blocked_by(o));
         closed.filter_map(at).for_each(|at| ground.close(at));
-        let (as_built, ticks) = (ground.ways(), ground.ticks());
+        let targets =
+            objects().filter(|o| matches!(kind_of(o), "controller" | "spawn" | "invaderCore"));
+        let name = |object, at: Pos| format!("{} {},{}", kind_of(object), at.x(), at.y());
+        let targets: Vec<_> = targets.filter_map(|o| at(o).map(|at| (name(o, at), at))).collect();
+        let (as_built, ticks) = (ground.ways(), ground.ticks(&targets));
         let mut text = format!("ways {by_terrain}");
         if as_built != by_terrain {
             let _ = write!(text, ", as built {as_built}");
@@ -1430,7 +1436,8 @@ mod tests {
         ]});
         let opts = RenderOptions { me: Some("u1".into()), ..options("W1N1", None) };
         let text = with_file(test, &world, |file| render_map(file, &opts, opts.room)).unwrap().text;
-        text.lines().find_map(|l| Some(l.split_once(": ways ")?.1.to_owned())).unwrap()
+        let room = text.lines().find(|l| l.starts_with("W1N1: ")).unwrap();
+        room.split_once(" ways ").unwrap().1.to_owned()
     }
 
     fn without_ticks(ways: &str) -> &str {
@@ -1504,6 +1511,16 @@ mod tests {
         let road = json!([{ "type": "road", "x": 20, "y": 25 }]);
         let legs = "W1N2 to W0N1 67-67; W1N2 to W2N1 34-34; W0N1 to W2N1 53-53";
         assert_eq!(ticks(&corridors, &road), legs);
+
+        // In a niche of swamp under the corridor, then walled up.
+        tiles[26 * 50 + 30] = 2;
+        let niche = Terrain::from_tiles(&tiles);
+        let spawn = json!({ "type": "spawn", "user": "u9", "x": 30, "y": 27 });
+        let legs = ticks(&niche, &json!([spawn]));
+        assert!(legs.contains("W0N1 to spawn 30,27 19-23; "), "{legs}");
+        let wall = json!({ "type": "constructedWall", "x": 30, "y": 26 });
+        let legs = ticks(&niche, &json!([spawn, wall]));
+        assert!(legs.ends_with("; none to spawn 30,27"), "{legs}");
 
         let text = ticks(&Terrain::plain(), &json!([]));
         assert!(text.contains("W1N2 to W0N1 1-48; W1N2 to W1N0 49-49;"), "{text}");

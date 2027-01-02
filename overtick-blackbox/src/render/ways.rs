@@ -21,8 +21,9 @@ const SIDES: [Side; 4] = [
     Side { name: "left", axis: 'y', corner: (0, 0), step: (0, 1) },
 ];
 
-struct Exit {
-    /// The neighbour, with the tiles if these are not the whole exit.
+/// An exit, or what one walks up to.
+struct Place {
+    /// Of an exit the neighbour, with the tiles if these are not the whole exit.
     name: String,
     tiles: Vec<Pos>,
 }
@@ -75,8 +76,9 @@ impl Ground {
         format!("exits:{}\n", exits.collect::<String>())
     }
 
-    /// On foot one gets from each exit of a group to all others of it.
-    fn groups(&self) -> Vec<Vec<Exit>> {
+    /// On foot one gets from each exit of a group to all others of it, and to its `targets`: to a
+    /// tile next to them.
+    fn groups(&self, targets: &[(String, Pos)]) -> Vec<(Vec<Place>, Vec<Place>)> {
         let (areas, count) = self.areas();
         let groups = (1..=count).map(|area| {
             let exits = SIDES.iter().filter_map(|side| {
@@ -89,40 +91,49 @@ impl Ground {
                 } else {
                     format!("{next}({} {})", side.axis, runs(&here))
                 };
-                Some(Exit { name, tiles: here.into_iter().map(|(_, at)| at).collect() })
+                Some(Place { name, tiles: here.into_iter().map(|(_, at)| at).collect() })
             });
-            exits.collect::<Vec<_>>()
+            let targets = targets.iter().filter_map(|(name, at)| {
+                let tiles = self.inside(*at).filter(|next| areas[next.index()] == area);
+                let tiles: Vec<_> = tiles.collect();
+                (!tiles.is_empty()).then(|| Place { name: name.clone(), tiles })
+            });
+            (exits.collect::<Vec<_>>(), targets.collect::<Vec<_>>())
         });
-        groups.filter(|group| !group.is_empty()).collect()
+        groups.filter(|(exits, _)| !exits.is_empty()).collect()
     }
 
     pub(super) fn ways(&self) -> String {
-        let name = |group: &Vec<Exit>| {
-            group.iter().map(|exit| exit.name.as_str()).collect::<Vec<_>>().join(" ")
+        let name = |(exits, _): &(Vec<Place>, _)| {
+            exits.iter().map(|exit| exit.name.as_str()).collect::<Vec<_>>().join(" ")
         };
-        let groups: Vec<_> = self.groups().iter().map(name).collect();
+        let groups: Vec<_> = self.groups(&[]).iter().map(name).collect();
         if groups.is_empty() { "none".to_owned() } else { groups.join(" | ") }
     }
 
-    /// Empty if no two exits are joined.
-    pub(super) fn ticks(&self) -> String {
-        let mut legs = Vec::new();
-        for group in self.groups() {
-            let fields: Vec<_> = group.iter().map(|exit| self.ticks_to(&exit.tiles)).collect();
-            let ticks = |from: &Exit, to: usize| {
+    /// Empty if no two places are joined and there are no `targets`.
+    pub(super) fn ticks(&self, targets: &[(String, Pos)]) -> String {
+        let (mut legs, mut cut_off) = (Vec::new(), targets.to_vec());
+        for (exits, targets) in self.groups(targets) {
+            cut_off.retain(|(name, _)| targets.iter().all(|target| target.name != *name));
+            let count = exits.len();
+            let places: Vec<_> = exits.into_iter().chain(targets).collect();
+            let fields: Vec<_> = places.iter().map(|place| self.ticks_to(&place.tiles)).collect();
+            let ticks = |from: &Place, to: usize| {
                 let from = from.tiles.iter().map(|at| WorldPos { room: self.room, pos: *at });
                 from.filter_map(|at| fields[to].cost(at)).collect::<Vec<_>>()
             };
-            for (i, from) in group.iter().enumerate() {
-                for (j, to) in group.iter().enumerate().skip(i + 1) {
-                    let (there, back) = (ticks(from, j), ticks(to, i));
-                    let most = there.iter().chain(&back).max();
-                    if let Some((least, most)) = there.iter().min().zip(most) {
+            for (i, from) in places[..count].iter().enumerate() {
+                for (j, to) in places.iter().enumerate().skip(i + 1) {
+                    let mut both = ticks(from, j);
+                    both.extend(ticks(to, i));
+                    if let Some((least, most)) = both.iter().min().zip(both.iter().max()) {
                         legs.push(format!("{} to {} {least}-{most}", from.name, to.name));
                     }
                 }
             }
         }
+        legs.extend(cut_off.iter().map(|(name, _)| format!("none to {name}")));
         legs.join("; ")
     }
 
