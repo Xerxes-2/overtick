@@ -18,6 +18,8 @@ use overtick_blackbox::{
     screeps::{CollectorConfig, run_collector},
     store::{Store, StoreConfig},
 };
+#[cfg(feature = "render")]
+use overtick_types::Pos;
 use overtick_types::RoomName;
 
 /// As `println!`, which panics when `head` has read enough.
@@ -148,6 +150,47 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Draws a room as .png or .svg, and prints what is in the picture.
+    #[cfg(feature = "render")]
+    Render {
+        /// A recording (.parquet), a world file, a room history chunk or the answer of
+        /// `/api/game/room-objects`.
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        room: RoomName,
+        /// Draws a map instead, of every room from --room to this one.
+        #[arg(long, conflicts_with = "at")]
+        to: Option<RoomName>,
+        /// Needed for a recording and for a history chunk. Tick T of a chunk is the room as T left it,
+        /// without what T made, such as a tombstone, and still with what was gone after it.
+        #[arg(long)]
+        tick: Option<u32>,
+        /// The middle of the picture, as x,y. Default: the whole room.
+        #[arg(long, value_parser = parse_tile)]
+        at: Option<Pos>,
+        /// Tiles to show on each side of --at.
+        #[arg(long, requires = "at", default_value_t = 7, value_parser = clap::value_parser!(u8).range(..50))]
+        radius: u8,
+        /// One file per room, named after it, with 2500 digits.
+        #[arg(long)]
+        terrain_dir: Option<PathBuf>,
+        /// The user to draw as ours: an id, or a name where the input has names, which a history chunk
+        /// has not. A recording and a world file say it themselves.
+        #[arg(long)]
+        me: Option<String>,
+        /// JSON: {"title", "cells": [{"x", "y", "color", "text"}],
+        /// "arrows": [{"from": [x, y], "to": [x, y], "color", "text"}],
+        /// "rooms": [{"room", "color", "text"}]}; a map draws only the rooms, a room none of them,
+        /// and the title goes into the text
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        #[arg(long, default_value_t = 1200, value_parser = clap::value_parser!(u32).range(100..=4000))]
+        size: u32,
+        /// A .png or .svg file.
+        #[arg(long)]
+        out: PathBuf,
+    },
     #[cfg(feature = "replay")]
     Replay {
         #[arg(long)]
@@ -186,6 +229,12 @@ enum Cmd {
         #[arg(long)]
         fail_on_diff: bool,
     },
+}
+
+#[cfg(feature = "render")]
+fn parse_tile(text: &str) -> Result<Pos, String> {
+    let tile = text.split_once(',').and_then(|(x, y)| Pos::new(x.parse().ok()?, y.parse().ok()?));
+    tile.ok_or_else(|| "expected x,y, each from 0 to 49".to_owned())
 }
 
 #[compio::main]
@@ -295,6 +344,21 @@ async fn run() -> Result<(), BlackboxError> {
         Cmd::Export { input, tick, terrain_dir, rooms, out } => {
             run_export(&input, &ExportOptions { tick, rooms, terrain_dir }, &out)
         }
+        #[cfg(feature = "render")]
+        Cmd::Render { input, room, to, tick, at, radius, terrain_dir, me, overlay, size, out } => {
+            let overlay = overlay.as_deref().map(read_overlay).transpose()?.unwrap_or_default();
+            let crop = at.map(|middle| overtick_blackbox::render::Crop { middle, radius });
+            let opts = overtick_blackbox::render::RenderOptions {
+                room,
+                tick,
+                crop,
+                terrain_dir,
+                me,
+                overlay,
+                size,
+            };
+            run_render(&input, &opts, to, &out)
+        }
         #[cfg(feature = "replay")]
         Cmd::Replay {
             wasm,
@@ -351,9 +415,38 @@ fn run_export(input: &Path, opts: &ExportOptions, out: &Path) -> Result<(), Blac
     for (key, n) in &export.left_out {
         say!("not recorded: {key} of {n} objects");
     }
-    for (room, n) in &export.unknown_obstacles {
-        say!("left out: {n} obstacles of an unknown type in {room}");
+    for (room, tiles) in &export.unknown_obstacles {
+        say!("left out: {} obstacles of an unknown type in {room}", tiles.len());
     }
+    Ok(())
+}
+
+#[cfg(feature = "render")]
+fn read_overlay(path: &Path) -> Result<overtick_blackbox::render::Overlay, BlackboxError> {
+    Ok(serde_json::from_value(overtick_blackbox::render::read_json(path)?)?)
+}
+
+#[cfg(feature = "render")]
+fn run_render(
+    input: &Path,
+    opts: &overtick_blackbox::render::RenderOptions,
+    to: Option<RoomName>,
+    out: &Path,
+) -> Result<(), BlackboxError> {
+    let extension = out.extension().unwrap_or_default().to_ascii_lowercase();
+    if extension != "svg" && extension != "png" {
+        return Err(BlackboxError::Msg("--out needs a name that ends in .png or .svg".into()));
+    }
+    let picture = match to {
+        Some(to) => overtick_blackbox::render::render_map(input, opts, to)?,
+        None => overtick_blackbox::render::render(input, opts)?,
+    };
+    if extension == "svg" {
+        std::fs::write(out, &picture.svg)?;
+    } else {
+        std::fs::write(out, overtick_blackbox::render::to_png(&picture.svg)?)?;
+    }
+    say!("{}", picture.text.trim_end());
     Ok(())
 }
 

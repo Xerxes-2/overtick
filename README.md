@@ -243,6 +243,12 @@ cargo run --release -p overtick-blackbox -- inspect --input blackbox-data/ticks/
 cargo run --release -p overtick-blackbox -- export --input blackbox-data/ticks/shard3 \
     --tick 110 --rooms E13N26 --terrain-dir blackbox-data/terrain/shard3 --out world.json
 
+# Draw that tick (.png or .svg) and print what is in the picture; --at 17,21 zooms in, --to E20N11
+# draws the map from --room to there, --overlay adds your own marks. It also takes a world file, a
+# room history chunk and the answer of /api/game/room-objects
+cargo run --release -p overtick-blackbox --features render -- render --input blackbox-data/ticks/shard3 \
+    --tick 110 --room E13N26 --terrain-dir blackbox-data/terrain/shard3 --out room.png
+
 # What would the new build have done differently?
 cargo run --release -p overtick-blackbox --features replay -- diff \
     --base old.wasm --head new.wasm --input blackbox-data/ticks/shard3 \

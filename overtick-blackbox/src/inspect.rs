@@ -925,7 +925,7 @@ pub fn render_inspection(insp: &TickInspection) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use overtick_types::{
         AttackType, CpuInfo, DestroyedObjectType, HealType, Pos, Structure, Terrain,
         constants::BODYPART_HITS,
@@ -966,11 +966,67 @@ mod tests {
         assert_eq!(format_body(&body), "T2(GHO2) W1(ZH) M2");
     }
 
+    pub(crate) const ME: UserId = UserId(1);
+    pub(crate) const FOE: UserId = UserId(10);
+
+    pub(crate) fn recorded_row(tick: u32, room: &RoomState, kf: bool, elided: bool) -> TickRow {
+        let header = TickHeader {
+            time: tick,
+            user: ME,
+            user_state: None,
+            cpu: CpuInfo { limit: 20.0, tick_limit: 500.0, bucket: 10_000.0 },
+            season12_score: 0,
+            user_site_count: 0,
+            channel_revs: [0; overtick_wire::CHANNEL_COUNT],
+        };
+        let mut tf_bytes = Vec::new();
+        encode_tick_frame(&mut Writer::new(&mut tf_bytes), &header, &[], None, [(room, false)], 1);
+        let mut channels = Vec::new();
+        if kf {
+            let mut user_bytes = Vec::new();
+            let mut uw = Writer::new(&mut user_bytes);
+            uw.u32(1);
+            uw.user_id(FOE);
+            uw.str("Shibdib");
+            channels.push((ChannelId::Usernames, user_bytes));
+            channels.push((ChannelId::RawMemory, br#"{"v":1}"#.to_vec()));
+        }
+        let pkt = RecordPacket {
+            tick,
+            flags: KeyframeFlags { keyframe: kf, cold_start: false }.to_flags_byte(elided),
+            tick_frame: tf_bytes,
+            channels,
+            host_exts: vec![],
+            extra_segments: vec![],
+            out_hash: 0x1234,
+            mem_hash: 0x5678,
+            refusals: vec![],
+            obs_json: r#"{"cpu":1.2}"#.into(),
+        };
+        let mut pkt_bytes = Vec::new();
+        encode_record_packet(&pkt, &mut pkt_bytes);
+        TickRow {
+            meta: TickSummary {
+                tick,
+                ts_ms: 0,
+                is_keyframe: kf,
+                is_cold_start: false,
+                cpu: Some(1.2),
+                bucket: Some(10_000),
+                fault_count: 0,
+                refusal_count: 0,
+                out_hash: 0x1234,
+                mem_hash: 0x5678,
+                obs_json: Some(r#"{"cpu":1.2}"#.into()),
+            },
+            packet: pkt_bytes,
+        }
+    }
+
     #[test]
     fn inspect_parquet_decodes_creeps_destroyed_labels_and_elided_memory() {
         let room_name: RoomName = "E13N26".parse().unwrap();
-        let me = UserId(1);
-        let foe = UserId(10);
+        let (me, foe) = (ME, FOE);
         let sapper_id = ObjId::from_u64(10);
         let tower_id = ObjId::from_u64(20);
 
@@ -1019,70 +1075,9 @@ mod tests {
             kind: EventKind::Heal { target_id: tower_id, amount: 100, heal_type: HealType::Ranged },
         });
 
-        let mk_row = |tick: u32, room: &RoomState, kf: bool, elided: bool| {
-            let header = TickHeader {
-                time: tick,
-                user: me,
-                user_state: None,
-                cpu: CpuInfo { limit: 20.0, tick_limit: 500.0, bucket: 10_000.0 },
-                season12_score: 0,
-                user_site_count: 0,
-                channel_revs: [0; overtick_wire::CHANNEL_COUNT],
-            };
-            let mut tf_bytes = Vec::new();
-            encode_tick_frame(
-                &mut Writer::new(&mut tf_bytes),
-                &header,
-                &[],
-                None,
-                [(room, false)],
-                1,
-            );
-            let mut channels = Vec::new();
-            if kf {
-                let mut user_bytes = Vec::new();
-                let mut uw = Writer::new(&mut user_bytes);
-                uw.u32(1);
-                uw.user_id(foe);
-                uw.str("Shibdib");
-                channels.push((ChannelId::Usernames, user_bytes));
-                channels.push((ChannelId::RawMemory, br#"{"v":1}"#.to_vec()));
-            }
-            let pkt = RecordPacket {
-                tick,
-                flags: KeyframeFlags { keyframe: kf, cold_start: false }.to_flags_byte(elided),
-                tick_frame: tf_bytes,
-                channels,
-                host_exts: vec![],
-                extra_segments: vec![],
-                out_hash: 0x1234,
-                mem_hash: 0x5678,
-                refusals: vec![],
-                obs_json: r#"{"cpu":1.2}"#.into(),
-            };
-            let mut pkt_bytes = Vec::new();
-            encode_record_packet(&pkt, &mut pkt_bytes);
-            TickRow {
-                meta: TickSummary {
-                    tick,
-                    ts_ms: 0,
-                    is_keyframe: kf,
-                    is_cold_start: false,
-                    cpu: Some(1.2),
-                    bucket: Some(10_000),
-                    fault_count: 0,
-                    refusal_count: 0,
-                    out_hash: 0x1234,
-                    mem_hash: 0x5678,
-                    obs_json: Some(r#"{"cpu":1.2}"#.into()),
-                },
-                packet: pkt_bytes,
-            }
-        };
-
         let pq = encode_ticks_parquet(&[
-            mk_row(469_418, &room1, true, false).into(),
-            mk_row(469_419, &room2, false, true).into(),
+            recorded_row(469_418, &room1, true, false).into(),
+            recorded_row(469_419, &room2, false, true).into(),
         ])
         .unwrap();
         let tmp = std::env::temp_dir().join("overtick_blackbox_inspect_test.parquet");

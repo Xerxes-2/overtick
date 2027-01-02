@@ -38,8 +38,8 @@ Screeps server via `overtick-sdk/bridge.js` (zero `wasm-bindgen`).
   diffs for observed rooms only, ACID `redb` per-room snapshots (dirty rooms only).
 - `overtick-blackbox` — `compio`/`compio-ws`/`cyper` 24/7 Screeps WebSocket
   blackbox collector, WAL + ZSTD Parquet archive, timeline inspector,
-  one-tick world `export`, and Wasmtime single/two-wasm wire replayer
-  (`replay` / `diff`).
+  one-tick world `export`, room and map pictures (`render`), and Wasmtime
+  single/two-wasm wire replayer (`replay` / `diff`).
 - `overtick` — Top-level CLI (`sim` / `bench` / `serve` / `admin`).
 - `template/` — What `cargo generate` makes a bot project from: a one-room bot, its
   test, and `cargo deploy`. Not in the workspace; `scripts/template-check.sh` checks it.

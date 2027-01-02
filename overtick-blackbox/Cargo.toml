@@ -7,6 +7,7 @@ publish = false
 
 [features]
 default = []
+render = ["dep:resvg"]
 replay = ["dep:wasmtime"]
 
 [dependencies]
@@ -27,6 +28,7 @@ overtick-engine.workspace = true
 overtick-types.workspace = true
 overtick-wire.workspace = true
 parquet.workspace = true
+resvg = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -3,6 +3,10 @@
 What changes for Rust bots and `overtick-blackbox`, newest first. Before 1.0 the second number of a version
 rises when you have to act. Simulators also have [that of the engine](/overtick-engine/CHANGELOG.md).
 
+## Unreleased
+
+- `overtick-blackbox render` (feature `render`) draws a room or a map of rooms, with what it shows as text.
+
 ## 0.2.35 — 2027-01-02
 
 - `overtick-blackbox --version` tells the version.

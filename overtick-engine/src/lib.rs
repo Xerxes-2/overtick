@@ -25,8 +25,8 @@ pub use room::{LoggedAction, LoggedActionKind, NpcMoveMemory, NpcPath, NpcRoute,
 pub use room_objects::{format_user_id, parse_user_id, room_objects, ruin_hits_max};
 pub use runtime::{Bot, IntentSink, SimRunner, SinkOutput, WorldSnapshot, add_bot_output};
 pub use screeps_json::{
-    LoadedScreepsWorld, WorldLoadError, action_log_entry, load_screeps_world_json,
-    load_screeps_world_str,
+    LoadedScreepsWorld, WorldLoadError, action_log_entry, event_action_log_key,
+    load_screeps_world_json, load_screeps_world_str,
 };
 pub use season12::{
     SEASON12_TRADER_CATALOG, Season12Config, Season12Mod, highway_keeper_boosts,

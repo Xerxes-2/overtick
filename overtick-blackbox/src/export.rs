@@ -4,7 +4,7 @@ use std::{
 };
 
 use overtick_engine::{format_user_id, room_objects};
-use overtick_types::{RoomName, RoomState, Terrain, UserId};
+use overtick_types::{Pos, RoomEvent, RoomName, RoomState, Terrain, UserId};
 use overtick_wire::{TickFrame, record::decode_record_packet};
 use serde_json::{Map, Value, json};
 
@@ -54,7 +54,9 @@ pub struct Export {
     /// How many objects lack a field the recording left out, by `type.key`.
     pub left_out: BTreeMap<String, usize>,
     /// Obstacles of a type overtick does not know: the recording has only their positions.
-    pub unknown_obstacles: Vec<(RoomName, usize)>,
+    pub unknown_obstacles: Vec<(RoomName, Vec<Pos>)>,
+    /// What happened on the tick before. A world file has no place for it.
+    pub events: Vec<(RoomName, Vec<RoomEvent>)>,
 }
 
 /// The world as the bot saw it at `opts.tick`. Memory and segments never go in.
@@ -100,6 +102,7 @@ fn build_export(
         terrain_only: Vec::new(),
         left_out: BTreeMap::new(),
         unknown_obstacles: Vec::new(),
+        events: Vec::new(),
     };
     let (mut rooms, mut ring) = (Vec::new(), Vec::new());
     for name in names {
@@ -113,8 +116,9 @@ fn build_export(
                 }
                 doc.insert("objects".to_owned(), objects(room, &mut out.left_out)?);
                 if !room.unknown_obstacles.is_empty() {
-                    out.unknown_obstacles.push((name, room.unknown_obstacles.len()));
+                    out.unknown_obstacles.push((name, room.unknown_obstacles.clone()));
                 }
+                out.events.push((name, room.events.clone()));
                 rooms.push(doc);
             }
             (None, Some(t)) => {
@@ -173,7 +177,7 @@ fn objects(
 #[cfg(test)]
 mod tests {
     use overtick_types::{
-        BodyPartType, CpuInfo, Creep, ObjId, Pos, ResourceType, Store, Structure, StructureData,
+        BodyPartType, CpuInfo, Creep, ObjId, ResourceType, Store, Structure, StructureData,
         StructureType, Tombstone,
     };
     use overtick_wire::TickHeader;

@@ -4,6 +4,8 @@ pub mod export;
 pub mod http;
 pub mod inspect;
 pub mod reassemble;
+#[cfg(feature = "render")]
+pub mod render;
 #[cfg(feature = "replay")]
 pub mod replay;
 pub mod schema;

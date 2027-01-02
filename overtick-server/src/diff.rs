@@ -431,42 +431,26 @@ fn event_action_log_entry(
     kind: &overtick_types::EventKind,
     controller: Option<Pos>,
 ) -> Option<(&'static str, Value)> {
-    use overtick_types::{AttackType, EventKind, HealType};
-    let is_tower = index.type_of(actor) == "tower";
-    match *kind {
-        EventKind::Attack { target_id, attack_type, .. } => match attack_type {
-            AttackType::Ranged => {
-                let field = if is_tower { "attack" } else { "rangedAttack" };
-                index.xy(target_id).map(|p| (field, p))
-            }
-            AttackType::RangedMass => Some(("rangedMassAttack", Value::object())),
-            AttackType::Melee | AttackType::Dismantle => index.xy(target_id).map(|p| ("attack", p)),
-            AttackType::HitBack | AttackType::Nuke => None,
-        },
-        EventKind::Heal { target_id, heal_type, .. } => {
-            let field = match heal_type {
-                HealType::Ranged if !is_tower => "rangedHeal",
-                _ => "heal",
-            };
-            index.xy(target_id).map(|p| (field, p))
-        }
-        EventKind::Repair { target_id, .. } => index.xy(target_id).map(|p| ("repair", p)),
-        EventKind::Build { pos, .. } => Some(("build", xy(pos))),
-        EventKind::Harvest { target_id, .. } => index.xy(target_id).map(|p| ("harvest", p)),
-        EventKind::UpgradeController { .. } => controller.map(|p| ("upgradeController", xy(p))),
-        EventKind::ReserveController { .. } => controller.map(|p| ("reserveController", xy(p))),
-        EventKind::AttackController => {
-            let is_core = index.type_of(actor) == "invaderCore";
-            let field = if is_core { "reserveController" } else { "attack" };
-            controller.map(|p| (field, xy(p)))
-        }
+    use overtick_types::{AttackType, EventKind};
+    let key = overtick_engine::event_action_log_key(kind, index.type_of(actor))?;
+    let value = match *kind {
+        EventKind::Attack { attack_type: AttackType::RangedMass, .. } => Value::object(),
+        EventKind::Attack { target_id, .. }
+        | EventKind::Heal { target_id, .. }
+        | EventKind::Repair { target_id, .. }
+        | EventKind::Harvest { target_id, .. } => index.xy(target_id)?,
+        EventKind::Build { pos, .. } => xy(pos),
+        EventKind::UpgradeController { .. }
+        | EventKind::ReserveController { .. }
+        | EventKind::AttackController => xy(controller?),
         EventKind::Power { power, target_id } => {
             let mut entry = target_id.and_then(|id| index.xy(id)).or_else(|| index.xy(actor))?;
             let _ = entry.insert("id", power as u16);
-            Some(("power", entry))
+            entry
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some((key, value))
 }
 
 type ActionLogUpdate = (ObjId, &'static str, Value);

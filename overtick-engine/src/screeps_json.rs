@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use overtick_types::{
-    BodyPart, BodyPartType, Color, ConstructionSite, ControllerSign, Creep, Deposit,
-    DroppedResource, Effect, EffectId, Flag, MarketOrder, Mineral, Nuke, ObjId, OrderType, Pos,
-    PowerClass, PowerCreep, PowerCreepAccount, PowerCreepTombstone, PowerId, PowerState,
-    Reservation, ResourceType, RoomName, RoomStatusKind, Ruin, Say, Source, SpawningCreep, Store,
-    StoreCapacity, Structure, StructureData, StructureType, Terrain, Tombstone, UserId,
+    AttackType, BodyPart, BodyPartType, Color, ConstructionSite, ControllerSign, Creep, Deposit,
+    DroppedResource, Effect, EffectId, EventKind, Flag, HealType, MarketOrder, Mineral, Nuke,
+    ObjId, OrderType, Pos, PowerClass, PowerCreep, PowerCreepAccount, PowerCreepTombstone, PowerId,
+    PowerState, Reservation, ResourceType, RoomName, RoomStatusKind, Ruin, Say, Source,
+    SpawningCreep, Store, StoreCapacity, Structure, StructureData, StructureType, Terrain,
+    Tombstone, UserId,
     constants::{
         BODYPART_HITS, CARRY_CAPACITY, CONTAINER_CAPACITY, CONTAINER_HITS, DEPOSIT_DECAY_TIME,
         EXTENSION_ENERGY_CAPACITY, EXTENSION_HITS, EXTRACTOR_HITS, FACTORY_CAPACITY, FACTORY_HITS,
@@ -60,6 +61,30 @@ pub fn action_log_entry(kind: &LoggedActionKind) -> (&'static str, Value) {
         LoggedActionKind::Healed { by } => ("healed", Value::from(xy(by))),
         LoggedActionKind::Attack { target } => ("attack", Value::from(xy(target))),
     }
+}
+
+/// The official `actionLog` key that an event sets on its actor, an object of type `actor`.
+#[must_use]
+pub fn event_action_log_key(kind: &EventKind, actor: &str) -> Option<&'static str> {
+    Some(match kind {
+        EventKind::Attack { attack_type, .. } => match attack_type {
+            AttackType::Ranged if actor != "tower" => "rangedAttack",
+            AttackType::RangedMass => "rangedMassAttack",
+            AttackType::Melee | AttackType::Ranged | AttackType::Dismantle => "attack",
+            AttackType::HitBack | AttackType::Nuke => return None,
+        },
+        EventKind::Heal { heal_type: HealType::Ranged, .. } if actor != "tower" => "rangedHeal",
+        EventKind::Heal { .. } => "heal",
+        EventKind::Repair { .. } => "repair",
+        EventKind::Build { .. } => "build",
+        EventKind::Harvest { .. } => "harvest",
+        EventKind::UpgradeController { .. } => "upgradeController",
+        EventKind::ReserveController { .. } => "reserveController",
+        EventKind::AttackController if actor == "invaderCore" => "reserveController",
+        EventKind::AttackController => "attack",
+        EventKind::Power { .. } => "power",
+        _ => return None,
+    })
 }
 
 /// Result of importing a Screeps scenario/database JSON snapshot into a strongly-typed `World`.

@@ -3,6 +3,10 @@
 What changes for simulators, newest first. Before 1.0 the second number of a version rises when you have to
 act. Bots have [a changelog of their own](/overtick-sdk/CHANGELOG.md).
 
+## Unreleased
+
+- New: `event_action_log_key`, the official `actionLog` key of an event.
+
 ## 0.2.35 — 2027-01-02
 
 - Two creeps move to one tile, and one of them dies in that tick: it competes with the load it died with, as

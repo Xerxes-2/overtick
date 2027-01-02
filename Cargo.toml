@@ -69,6 +69,7 @@ parquet = { version = "60", default-features = false, features = ["arrow", "zstd
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 rayon = "1"
 redb = "5"
+resvg = { version = "0.51", default-features = false, features = ["system-fonts"] }
 rustc-hash = "2"
 rustix = { version = "1", features = ["time"] }
 screeps-game-api = "0.25"
