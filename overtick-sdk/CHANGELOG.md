@@ -6,6 +6,7 @@ rises when you have to act. Simulators also have [that of the engine](/overtick-
 ## Unreleased
 
 - `overtick-blackbox --version` tells the version.
+- `bridge.js` takes about a tenth less CPU to read the world, and makes less garbage.
 
 ## 0.2.34 — 2027-01-02
 

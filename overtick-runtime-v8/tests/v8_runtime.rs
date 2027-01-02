@@ -3790,8 +3790,8 @@ const BRIDGE_BY_ID_PROBE: &str = r"function() {
   const describe = Object.getOwnPropertyDescriptor;
   let calls = {};
   // Lab getters that answer 0, not an error, for whatever is no structure.
-  const structuresOnly = (v, k, n, id) =>
-    (k === 'energy' || k === 'mineralAmount') && !(Game.getObjectById(id) instanceof Structure) ? 0 : v;
+  const structuresOnly = (v, k, n, own) =>
+    (k === 'energy' || k === 'mineralAmount') && !(Game.getObjectById(own.id) instanceof Structure) ? 0 : v;
   const pack = (change) => {
     frames.length = 0;
     calls = {};
@@ -3806,7 +3806,7 @@ const BRIDGE_BY_ID_PROBE: &str = r"function() {
         } catch (e) {
           if (change !== structuresOnly) throw e;
         }
-        return change(value, k, calls[k], this.id);
+        return change(value, k, calls[k], this);
       } };
     };
     const module = { exports: {} };
@@ -3829,6 +3829,7 @@ const BRIDGE_BY_ID_PROBE: &str = r"function() {
     ageless: (v, k) => (k === 'ticksToLive' ? undefined : v),
     mineralBlind: (v, k) => (k === 'mineralAmount' ? 0 : v),
     energyBlind: (v, k) => (k === 'energy' ? 0 : v),
+    hoarding: (v, k, n, own) => (own[`kept ${k}`] ??= v),
     structuresOnly,
   };
   const alike = {};
@@ -4064,6 +4065,101 @@ fn bridge_js_survives_driver_limits_and_rereads_what_changes() {
         seen,
         [(0, Some(1_000_000), true), (0, claimed, true), (300_000_000, claimed, true)]
     );
+}
+
+/// Runs the bridge around a guest that flushes `__BATCH__` each tick. From the second on, the first
+/// structure is gone.
+const BRIDGE_IDS_PROBE: &str = r"function() {
+  Object.assign(globalThis, { Game, CONTROLLER_STRUCTURES, RawMemory: { get: () => '', segments: {} } });
+  const batch = Uint8Array.from(__BATCH__);
+  const frames = [], moves = [];
+  Creep.prototype.move = function (direction) {
+    moves.push([this.id, direction]);
+    return 0;
+  };
+  const { find } = Room.prototype;
+  Room.prototype.find = function (type) {
+    const all = find.call(this, type);
+    return type === FIND_STRUCTURES && frames.length > 0 ? all.slice(1) : all;
+  };
+  WebAssembly.Instance = function (_, { overtick }) {
+    const memory = new WebAssembly.Memory({ initial: 4 });
+    const overtick_tick = (ptr, len) => {
+      frames.push(Array.from(new Uint8Array(memory.buffer, ptr, len)));
+      new Uint8Array(memory.buffer).set(batch, 1 << 16);
+      overtick.flush_batch(1 << 16, batch.length, 0, 1024);
+      return 0;
+    };
+    return { exports: { memory, overtick_alloc: () => 0, overtick_tick } };
+  };
+  const module = { exports: {} };
+  new Function('module', __BRIDGE__)(module);
+  const loop = module.exports.createBridge(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), { eventMask: 0 });
+  for (let i = 0; i < 3; i++, Game.time++) loop();
+  return { frames, moves };
+}";
+
+#[test]
+fn bridge_js_tells_objects_apart() {
+    use simd_json::{json, prelude::*};
+
+    // The low 32 bits of the first three agree, and private servers have shorter ids.
+    let creeps = [
+        "5a0000010000000000000001",
+        "5a0000020000000000000001",
+        "100000000000001",
+        "0b0000000000002",
+        "5a0000010000000000000003",
+    ];
+    let walls =
+        ["5a00000100000000000000a1", "5a00000100000000000000a2", "5a00000100000000000000a3"];
+    let mut objects: Vec<_> = (1u8..)
+        .zip(creeps)
+        .map(|(x, id)| {
+            json!({ "_id": id, "type": "creep", "user": "u1", "name": id, "x": x, "y": 5, "hits": 100,
+                    "hitsMax": 100, "body": [{ "type": "move", "hits": 100 }], "store": {}, "ageTime": 900 })
+        })
+        .collect();
+    objects.extend((1u8..).zip(walls).map(
+        |(x, id)| json!({ "_id": id, "type": "constructedWall", "x": x, "y": 9, "hits": 10 * u32::from(x), "hitsMax": 100 }),
+    ));
+    let scenario = json!({
+        "time": 100, "flags": [],
+        "users": [{ "_id": "u1", "username": "alice" }],
+        "rooms": [{ "name": "W0N0", "terrain": "0".repeat(2500), "objects": objects }]
+    });
+    let home: RoomName = "W0N0".parse().unwrap();
+    let step = |id: &str, dir| Intent::Creep {
+        actor: id.parse().unwrap(),
+        action: overtick_types::CreepAction::Move(overtick_types::Direction::from_u8(dir).unwrap()),
+    };
+    let batch = TickBatch {
+        intents: (1u8..).zip(creeps).map(|(dir, id)| (home, step(id, dir))).collect(),
+        ..TickBatch::default()
+    };
+    let mut bytes = Vec::new();
+    encode_tick_batch(&mut Writer::new(&mut bytes), &batch);
+    let source = json!(include_str!("../../overtick-sdk/bridge.js")).encode();
+    let probe =
+        BRIDGE_IDS_PROBE.replace("__BRIDGE__", &source).replace("__BATCH__", &format!("{bytes:?}"));
+    let report = oracle_report(&scenario, "u1", &probe);
+
+    let want = (1u8..).zip(creeps).map(|(dir, id)| json!([id, dir])).cycle().take(3 * creeps.len());
+    assert_eq!(report["moves"], json!(want.collect::<Vec<_>>()));
+    let mut cache = FrameCache::default();
+    for (tick, frame) in report["frames"].as_array().unwrap().iter().enumerate() {
+        let frame: Vec<u8> = frame.as_array().unwrap().iter().map(|b| b.as_u8().unwrap()).collect();
+        let (frame, _) =
+            decode_tick_frame_cached(&frame, &mut Vec::new(), Some(&mut cache)).unwrap();
+        let seen: Vec<_> =
+            frame.rooms[&home].structures.iter().map(|s| (s.id, s.pos.x(), s.hits)).collect();
+        let want: Vec<_> = (1u8..)
+            .zip(walls)
+            .skip(usize::from(tick > 0))
+            .map(|(x, id)| (id.parse().unwrap(), x, 10 * u32::from(x)))
+            .collect();
+        assert_eq!(seen, want, "tick {tick}");
+    }
 }
 
 #[test]
