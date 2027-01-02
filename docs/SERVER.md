@@ -1,42 +1,53 @@
 # Running and joining a server
 
-- [Run a server](#run-a-server): for the person hosting
-- [Play on a server](#play-on-a-server): for everyone, the host included
+- [Run a server](#run-a-server): install, run, configure, operate, troubleshoot
+- [Play on a server](#play-on-a-server): connect, upload code, watch, compare ranks
 
 ## Run a server
 
-### 1. Get a Steam key
+### 1. Install
 
-Players sign in through Steam, which the server checks with a
-[Steam Web API key](https://steamcommunity.com/dev/apikey). One key serves
-everybody. Treat it like a password: the server reads it from the environment
-variable `STEAM_KEY`, so keep it out of command lines and Git.
-
-### 2. Start it
-
-**With Cargo**, from a clone of this repository, once `STEAM_KEY` is exported:
+**With Cargo**:
 
 ```bash
-cargo run --release -p overtick -- serve --sector --director \
-    --tick-ms 1000 --db world.redb --bind 0.0.0.0:21025
+cargo install overtick --locked
 ```
 
-**With Nix**, without a clone: replace `cargo run --release -p overtick --` by
-`nix run github:Xerxes-2/overtick#overtick --`, here and below. The first run
-compiles the server.
+Or run from a clone of this repository by replacing `overtick` below with
+`cargo run --release -p overtick --`.
 
-On Linux with glibc, Nix takes a V8 with newer security fixes than the `v8` crate
-brings, from [our build of it](https://github.com/Xerxes-2/rusty_v8/tree/overtick/v158.1.0).
-If strangers upload JavaScript, take it with Cargo too: set this for every
-`cargo run`, here and below, as one without it goes back to the V8 of the crate.
-On arm64, add `--features pointer-compression` after each `--release`. Leave
-`RUSTY_V8_ARCHIVE` unset.
+On Linux with glibc, if untrusted players upload JavaScript, build against
+[our patched V8](https://github.com/Xerxes-2/rusty_v8/tree/overtick/v158.1.0) (newer
+security fixes than the upstream `v8` crate). Export `RUSTY_V8_MIRROR`, leave
+`RUSTY_V8_ARCHIVE` unset, and on `arm64` pass `--features pointer-compression` to
+`cargo install` or `cargo run`. `cargo run` needs the variable every time, or Cargo goes
+back to the crate's V8:
 
 ```bash
 export RUSTY_V8_MIRROR='https://github.com/Xerxes-2/rusty_v8/releases/download/v{version}-overtick.2/{file}'
 ```
 
-**On NixOS**, as a service that starts at boot:
+**With Nix** (already uses the patched V8 on glibc Linux; first run compiles the
+server): replace `overtick` below with `nix run github:Xerxes-2/overtick#overtick --`.
+
+### 2. Start it
+
+Players in the official client sign in through Steam, verified with a
+[Steam Web API key](https://steamcommunity.com/dev/apikey) in `STEAM_KEY` (one key
+serves all players; keep it out of command lines and Git). With `STEAM_KEY` set, nobody
+can sign in or register with a password, and the server refuses to start with
+`--load-password`. Without it, password accounts are the only ones.
+
+**From a shell**, with `STEAM_KEY` exported:
+
+```bash
+overtick serve --sector --director \
+    --tick-ms 1000 --db world.redb --bind 0.0.0.0:21025
+```
+
+Check that the startup banner prints `steam=true`.
+
+**On NixOS**:
 
 ```nix
 {
@@ -52,7 +63,7 @@ export RUSTY_V8_MIRROR='https://github.com/Xerxes-2/rusty_v8/releases/download/v
             address = "0.0.0.0";
             environmentFile = "/etc/overtick.env"; # STEAM_KEY=...
           };
-          # Only over Tailscale; `openFirewall = true` opens every interface.
+          # Restrict to Tailscale; `openFirewall = true` opens every interface.
           networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 21025 ];
         }
       ];
@@ -61,211 +72,216 @@ export RUSTY_V8_MIRROR='https://github.com/Xerxes-2/rusty_v8/releases/download/v
 }
 ```
 
-Create `/etc/overtick.env` yourself, readable by root only. The world is saved
-in `/var/lib/overtick/world.redb`, and `journalctl -u overtick` shows the log.
+Create `/etc/overtick.env` readable by root only. The database lives at
+`/var/lib/overtick/world.redb`; logs are in `journalctl -u overtick`.
 
-**In your own systemd unit**, set `Restart=on-failure`, `OOMPolicy=continue` and
-`FileDescriptorStoreMax=1`. With the last, the port stays open during
-`systemctl restart`. Without it the official client signs out whoever opens
-another page meanwhile, and says to restart Steam; opening the map again once
-the server is back signs in.
+**In a custom systemd unit**, set `Restart=on-failure`, `OOMPolicy=continue`, and
+`FileDescriptorStoreMax=1`. Holding the listening socket across `systemctl restart`
+keeps connected clients signed in. Without it, a player who opens another page during a
+restart is signed out and told to restart Steam; opening the map again is enough.
 
-The first line the server prints must say `steam=true`. If it says
-`steam=false`, it did not get the key.
+### 3. Configure
 
-### 3. Choose the world
-
-These flags matter most; `overtick serve --help` lists the rest. On NixOS they
-go in `services.overtick.settings`, as in `settings.sectors = "2x2"`. Setting
-any replaces the module's defaults, `sector`, `director` and `tick-ms = 1000`.
+Common `overtick serve` flags (`overtick serve --help` lists all). On NixOS, put them in
+`services.overtick.settings` (for example `settings.sectors = "2x2"`); setting any key
+replaces all module defaults (`sector = true`, `director = true`, `tick-ms = 1000`).
 
 | Flag | Effect |
 | :--- | :--- |
-| `--db FILE` | Saves the world. Without it, stopping the server loses everything |
-| `--sector`, `--sectors WxH` | One 10×10 sector, or a grid of them around the middle of the map |
-| `--seed N` | Another number gives another map |
-| `--director` | Adds invaders, power banks and deposits |
-| `--tick-ms N` | Milliseconds per tick; the default is 200 |
-| `--season12` | Season 12 rules. A world made without it gets the keeper lairs on its highways; they stay if you leave the flag out again |
-| `--closed-registration` | Nobody new can make an account; see step 4 |
-| `--wasm-only` | Runs only bots uploaded as a raw `.wasm`. JavaScript uploads and console commands are refused, but for the keyframe request of the blackbox; saved scripts stay, but do not run |
-| `--start-at TIME` | Holds a new world still until then; see below |
-| `--paused` | Holds the world still until `overtick admin resume` |
-| `--history-dir DIR`, `--history-ticks N` | Keeps room replays on disk, all of them or the last `N` ticks; see below |
+| `--db FILE` | Persist the world to `FILE` (without it, stopping loses all state) |
+| `--sector`, `--sectors WxH` | Generate one 10×10 sector, or a `W×H` grid centered around `(0, 0)` |
+| `--seed N` | Map generation seed |
+| `--director` | Spawn invaders, strongholds, power banks, and deposits |
+| `--tick-ms N` | Milliseconds per tick (default `200`) |
+| `--season12` | Enable Season 12 rules; adds highway keeper lairs (including when loading a world created without `--season12`, where they stay if the flag is later removed) |
+| `--load FILE` | Initialize a new `--db` from an official `db.json` or scenario JSON (pair with `--load-user`, `--load-password`, `--load-code`) |
+| `--closed-registration` | Block new account creation |
+| `--wasm-only` | Run only raw `.wasm` bots; reject JS uploads and console commands (except blackbox keyframe requests) while keeping saved JS inert |
+| `--start-at TIME` | Hold a new world at tick 1 until `TIME` (UTC offset required, e.g. `2026-12-31T20:00+11:00`) |
+| `--paused` | Hold the world until `overtick admin resume` (requires `--db`) |
+| `--history-dir DIR`, `--history-ticks N` | Save room replays to `DIR`, keeping all ticks or the latest `N` |
+| `--cpu-limit N`, `--heap-mb N` | Per-player `Game.cpu.limit` (default `20`) and bot memory cap in MiB (default `256`, min `16`) |
 
-**JavaScript bots** each run in a process of their own, of about 120 MB for a
-mid-size bot. On Linux it can open no file or connection, so a player who breaks
-out of V8 does not reach your tokens. That needs `/proc` and seccomp, which
-Docker and systemd allow by default. On macOS the process is not locked, and on
-Windows there is none: let only people you trust upload JavaScript there, or use
-`--wasm-only`.
+Map flags and `--start-at` apply only when creating a new world; once `--db` holds a
+world, that world continues. Leave `--load` out after the first start: the server refuses
+to start with it once `--db` holds a world.
 
-The map flags and `--start-at` only apply to a new world: once the `--db` file
-holds one, that one continues.
+**Scheduled start (`--start-at`).** Before `TIME`, the world stays at tick 1 so nobody
+gets a head start. Players can sign in, place or respawn-move a spawn, upload code, and
+edit `Memory`. Construction sites, flags, and console commands wait for the first tick and are
+lost if the server restarts first. Restarting preserves the start time, or runs
+immediately once `TIME` has passed. To postpone, run `admin pause` (and pass `--paused`
+across restarts), then `admin resume`.
 
-**A common start.** With `--start-at 2026-12-31T20:00+11:00` (the offset from UTC
-is required) a new world stays at tick 1 until that moment, so nobody gets a
-head start. Until then players can sign in, place a spawn, move it by
-respawning, upload code and edit Memory. Construction sites, flags and console
-commands wait for the first tick, and are lost if the server restarts before
-it. Restarting is otherwise safe: the server waits again, or runs at once if
-the time has passed. To put the start off, `pause`, and `resume` at the new time;
-`--paused` in the flags keeps it so if the server restarts.
+**Replays.** Without `--history-dir`, the server keeps the latest 64 MiB of room replays
+in memory and drops them on exit. `--history-dir` writes them to disk (roughly 1 GB/day
+for a 4×4 map with 20 player rooms at 1 tick/s); `--history-ticks` prunes older chunks
+(86,400 ticks/day at 1 tick/s). Replay writes pause with a log warning whenever free
+disk space falls below 1 GiB. Use a dedicated directory per world (for example
+`/var/lib/overtick/history` on NixOS); `admin backup` does not copy replays.
 
-**Replays.** The server remembers the last 64 MiB of room replays and forgets
-them when it stops. With `--history-dir` it keeps them all: expect about 1 GB a
-day on a 4x4 map with 20 player rooms at a tick a second, or limit them with
-`--history-ticks`: a day is 86400 ticks at that speed. It stops writing them
-while less than 1 GiB of the disk is free, and says so in the log. Give each
-world its own directory, as `new-world` does; `backup` does not copy it. On
-NixOS use one under `/var/lib/overtick`, such as
-`settings.history-dir = "/var/lib/overtick/history"`.
+**JavaScript bots** each run in a worker process of their own (~120 MB for a mid-size
+bot). On Linux that process can open no file or connection, so a player who breaks out of
+V8 does not reach your tokens. This needs `/proc` and seccomp, which systemd and Docker
+allow by default. On macOS the process is not locked, and on Windows there is none: let
+only people you trust upload JavaScript there, or pass `--wasm-only`.
 
 ### 4. Let your friends in
 
-The connection is not encrypted, so do not open the port to the internet. It is best
-to share a local network, or a private one such as
-[Tailscale](https://tailscale.com), and give your friends your address there and
-the port, 21025.
+The connection is not encrypted, so never open port `21025` to the internet. It is best to
+share a LAN or a private network such as [Tailscale](https://tailscale.com), and give your
+friends your address there and the port.
 
-For strangers you need a proxy, such as a Cloudflare Tunnel. It has to accept
-plain HTTP: the official client speaks nothing else. Whoever can read a player's
-connection then sees the token of the game and controls the account while it is
-valid; `revoke NAME` ends it. The server gives such a player no token that lasts,
-if the proxy sets `X-Forwarded-Proto`; `admin token` makes one. To encrypt it all,
-the player runs [Caddy](https://caddyserver.com) and joins `localhost`, port 21025:
+For strangers, put a proxy such as a Cloudflare Tunnel in front. It must also accept plain
+HTTP, as the official client speaks nothing else. Whoever can read such a connection gets
+the player's token and controls the account while it is valid (`admin revoke NAME` ends
+it). If the proxy sets `X-Forwarded-Proto`, the server creates no lasting token over plain
+HTTP; issue one with `admin token NAME`.
+
+To encrypt the way to the proxy, the player runs [Caddy](https://caddyserver.com) and
+connects the game to `localhost:21025`:
 
 ```bash
 caddy reverse-proxy --from http://localhost:21025 --to https://HOST \
     --change-host-header --header-up "X-Forwarded-Proto: https"
 ```
 
-Anyone who can reach the port can register. Once everybody has signed in, run
-`registration closed` as in step 5, and add `--closed-registration` so that it
-stays closed after a restart.
+Anyone who can reach the port can register while registration is open. Once all players
+have joined, close registration via `overtick admin` and add `--closed-registration`.
 
 ### 5. Manage it while it runs
 
-`overtick admin` talks to the running server, so nothing has to stop. Run it on
-the same machine, as the user who runs the server, with the same `--db`:
+Run `overtick admin` on the server host as the OS user running `overtick serve`, pointing
+at the same `--db`:
 
 ```bash
-cargo run --release -p overtick -- admin --db world.redb status
-```
-
-On NixOS:
-
-```bash
+overtick admin --db world.redb status
+# On NixOS:
 sudo overtick admin --db /var/lib/overtick/world.redb status
 ```
 
 | Command | Effect |
 | :--- | :--- |
-| `status` | Whether all is well, and what the last ticks and each bot cost; see below |
-| `players` | Each player's rooms, code, and how their tokens start |
-| `token NAME` | Prints a new token |
-| `revoke NAME` | Ends all of a player's tokens and their password |
-| `revoke NAME PREFIX` | Ends only the token that starts with `PREFIX` |
-| `say "TEXT"` | Opens a dialog in the game of every player who is connected |
-| `pause`, `resume` | Holds the world still, and lets it go on |
-| `tick-ms N` | Another speed |
-| `registration closed`, `registration open` | Whether anyone new can make an account |
-| `respawn NAME` | Takes everything a player has out of the world |
-| `new-world` | Ends this world and starts another; see below |
-| `backup FILE` | Copies the world to a new file |
+| `status` | Health, tick and phase timings, resource usage, and per-bot costs |
+| `players` | Players, GCL, bot kind, owned rooms, and token prefixes |
+| `token NAME` | Issue a persistent full-access token for `NAME` |
+| `revoke NAME [PREFIX]` | Revoke all tokens and any password of `NAME`, or one token matching `PREFIX` |
+| `say "TEXT"` | Pop up a message dialog for all connected game clients |
+| `pause`, `resume` | Pause or resume ticks |
+| `tick-ms N` | Change tick interval in milliseconds |
+| `registration <open\|closed>` | Open or close account creation |
+| `respawn NAME` | Remove all world objects of `NAME` (account and code remain) |
+| `new-world [--seed N] [--sectors WxH] [--start-at TIME]` | Archive this world and generate a fresh map |
+| `backup FILE` | Write a consistent database snapshot to a new `FILE` |
 
-A pause, a speed and the registration setting last until the server restarts;
-the flags of `serve` decide what it starts with.
+`pause`, `tick-ms`, and `registration` last until restart, when `serve` flags apply again.
 
-**Is it fast enough?** In `status`, the time from tick to tick stays near the
-wanted one while the work in a tick is shorter than that; `fastest possible` is
-the rate at which there would be no pause between ticks. That can be higher than
-the work in a tick suggests, as the game and the web page get at most five
-frames a second. The work is split: `bots` runs the code, `world` applies the
-rules, `replays`, `sending` and `saving` are for the history, the connections
-and the database, whose disk works beside the ticks. The bots are in the order
-of their CPU per tick that they ran. As in the game, most intents add 0.2 ms to
-that, and bots run side by side, so `bots` can be shorter. They are `skipped`
-with an empty bucket, or if they do not start. A player has a connection for
-each window of the game and each tool; who only watches the web page is not
-signed in. The memory of the server is without the processes of JavaScript bots,
-which the table has. `watch -n 2` before the command keeps it on the screen.
+#### A new world
 
-**A new world.** `new-world` generates another map with the map flags the server
-runs with, or the size in `--sectors WxH`, which a server without `--sector` or
-`--sectors` needs; `--seed N` picks one again. Accounts, tokens, badges, messages
-and code stay. Everything else starts afresh at tick 1: rooms, GCL, power,
-credits, Memory and segments. Players are disconnected for a few seconds and
-then have to place a spawn. For a common start give a
-`--start-at TIME`, which also ends a pause, or `pause` first and `resume` once
-everybody has. Without one, a `--start-at` among the flags still counts.
+`new-world` generates a fresh map using `serve`'s map flags, or `--sectors WxH`
+(required when `serve` started without `--sector` or `--sectors`); `--seed N` and
+`--start-at TIME` override seed and start time (`--start-at` clears an active pause;
+otherwise `serve`'s `--start-at` or current pause stays in effect). For a fair start
+without a fixed time, `pause`, then `new-world`, then `resume` once everybody has a spawn.
 
-The old world goes to `world-1.redb` beside `world.redb`, the next to
-`world-2.redb`, and its replays to `world-1` in the `--history-dir`, where
-`--history-ticks` does not delete them. Both stay until you delete them. To look
-at an old world, serve it on another port, held still:
+Accounts, tokens, badges, messages, and code carry over. Rooms, GCL, power, credits,
+`Memory`, and segments reset to tick 1; clients reconnect after a few seconds to place a
+new spawn.
+
+The previous database is archived beside `--db` as `world-1.redb` (`world-2.redb`, ...),
+and its replays move to `HISTORY_DIR/world-1`, exempt from `--history-ticks`. Both stay
+until you delete them. To look at an old world, serve it on another port, held still:
 
 ```bash
 overtick serve --db world-1.redb --history-dir history/world-1 \
     --paused --bind 0.0.0.0:21026
 ```
 
-**Tokens.** A player who uploads code from outside the game needs one. They must
-have signed in once and picked a name. Send it privately: it controls the
-account and does not expire. Those that the game gets for itself do, after a day
-without use. Players can also make and remove their own, see "Upload your code"
-below. A token can make others, so if one leaks, `revoke NAME`
-ends them all. They stop working at once, and so do the connections that use
-them. The player's bot keeps running, and they can still sign in through Steam,
-which gives the game a new token.
+#### Tokens
 
-### Back up and update
+External upload scripts require a token; the player must sign in once and pick a
+username first. Admin- and player-created tokens never expire and can create further
+tokens, so transmit them privately. Game-client session tokens expire after 24 hours
+idle. On a leak, `revoke NAME` immediately invalidates every token and password and
+drops token connections; the bot keeps ticking and Steam sign-in remains valid.
 
-`backup` works while the server runs. Do not copy the `--db` file of a running
-server yourself. The backup holds every token, so keep it private. To go back
-to one, stop the server and put it in place of the `--db` file.
+#### Back up and update
 
-Before an update, take a backup. Stopping the server saves the world, so an
-update only needs a restart. Bots uploaded as a raw `.wasm` may need a rebuild
-from the same overtick commit.
+Use `overtick admin --db world.redb backup FILE` while live—never copy a running
+`--db` file directly. Backups contain all auth tokens; keep them `0600`. To restore,
+stop the server and replace `--db` with the backup.
+
+Back up before updating. Stopping flushes the world cleanly, so upgrading only requires
+restarting the binary. Raw `.wasm` bots need a rebuild only when a major server release
+changes the wire format.
+
+### 6. Troubleshoot
+
+**Steam sign-in errors**:
+
+| Client message / log | Cause and fix |
+| :--- | :--- |
+| `steam=false` in startup banner, or `authentication method is not supported` | `STEAM_KEY` is missing or empty in the server environment |
+| `could not reach Steam` | Steam Web API failed or rejected `STEAM_KEY`; check server stderr |
+| `could not authenticate` | Invalid or reused Steam ticket; restart Steam and Screeps |
+
+**Reading `admin status`** (`watch -n 2` monitors live):
+
+- `from tick to tick` stays near `--tick-ms` while `work in a tick` is below it.
+  `fastest possible` can exceed `1000 / work` because game and web frames throttle to 5
+  frames/s.
+- Phases: `bots` (parallel bot execution), `world` (simulation), `replays`, `sending`,
+  and `saving` (background database writes). Bots run side by side, so `bots` can be
+  shorter than their CPU added up.
+- Bots are sorted by `CPU avg` (code CPU alone on non-skipped ticks). `billed` adds
+  `0.2 ms` for most intents. `skipped` counts ticks missed due to an empty bucket or
+  failed startup; a JS bot whose worker repeatedly stalls the server rests for 5
+  minutes.
+- `server` memory excludes JS worker processes, listed per bot under `process MiB`.
+  Each open game window or external tool counts as one connection; web viewers appear as
+  `not signed in`.
+- `SAVING FAILS` in `status` or `REPLAYS ARE NOT SAVED` in stderr means too little disk
+  space (replays stop below 1 GiB free) or a write error.
 
 ## Play on a server
 
 ### 1. Connect
 
-1. Start Screeps from Steam and add a private server with the address and port
-   the host gave you. Leave the server password empty.
-2. The first time, pick a user name.
-3. Choose a room and place your spawn.
+1. Launch Screeps from Steam and add the private server host and port (leave the server
+   password blank).
+2. Pick a username on first login.
+3. Select a room and place your spawn.
 
-### 2. Upload your code
+If you cannot sign in, look the message up under [Troubleshoot](#6-troubleshoot).
 
-The in-game editor works as usual. To upload from your own tools, make a token:
-open a room, enter `overtick` in the console, click "auth tokens" in the answer,
-and generate one with full access. It is shown once. Nothing happens if you ask
-for less than full access, or have 20 already. The commands below expect the
-token in `SCREEPS_TOKEN`; replace `HOST` by the server's address, and
-`http://HOST:21025` by `https://HOST` if the server is on the internet.
+### 2. Upload code
 
-The same page removes tokens. If one leaks, remove it and all you do not know,
-since it could make others. "Other sign-ins" are those of the game itself, which
-gets a token each time it connects, and all tokens from before overtick 0.2.14.
-They expire after a day without use; then restart the game.
-Removing them keeps the one you use.
+The in-game editor works as usual. Your own tools need a token:
 
-**An overtick SDK bot**, as a raw `.wasm`:
+1. Open a room, enter `overtick` in the console, and click `auth tokens` in the answer.
+2. Generate a token with full access. It is shown once. Nothing happens if you ask for
+   less than full access, or have 20 already.
+
+If a token leaks, remove it on the same page, and all you do not know, since it could make
+others. "Other sign-ins" there are those of the game itself, and all tokens from before
+0.2.14. They expire after a day without use; then restart the game. Removing them keeps
+the one you use.
+
+The commands below read the token from `SCREEPS_TOKEN`. Replace `HOST` by the server's
+address, and `http://HOST:21025` by `https://HOST` if the server is on the internet.
+
+**Raw `.wasm` bot (`overtick-sdk`)**:
 
 ```bash
 curl -H "X-Token: $SCREEPS_TOKEN" --data-binary @bot.wasm \
     http://HOST:21025/api/user/code
 ```
 
-This runs in Wasmtime and replaces your JavaScript branches on the server. The
-console shows its log but cannot run commands.
+Runs directly in Wasmtime, replacing your JS branches. Console logs work; console
+expressions are not evaluated.
 
-**A JavaScript bot**, or a `.wasm` loaded by JavaScript, as on the official
-server, unless the host allows only raw `.wasm`: point your upload script at `http://HOST:21025` with the token. Or, for
-a single file:
+**JavaScript bot** (or JS + `.wasm`, unless the host runs `--wasm-only`): point your
+uploader at `http://HOST:21025`, or upload a single `main.js`:
 
 ```bash
 jq -n --rawfile main main.js '{branch: "default", modules: {main: $main}}' |
@@ -273,27 +289,16 @@ jq -n --rawfile main main.js '{branch: "default", modules: {main: $main}}' |
         -d @- http://HOST:21025/api/user/code
 ```
 
-Both answer `{"ok":1,…}` on success, and `{"error":…}` with the reason
-otherwise.
+Uploads return `{"ok":1,…}` or `{"error":…}`.
 
-### 3. Watch, and compare yourselves
+### 3. Compare yourselves
 
-`http://HOST:21025/` in a browser shows the world live, to anyone who can open it:
-the land and creeps of each player, and who is fighting. Zoom in for sources and the
-like. Click a room to watch it, and drag its slider to see what happened before; the
-address then leads others to the same room. **Tour** goes from room to room by
-itself.
+Open `http://HOST:21025/` in a browser (no login required) for the live world map:
+territory, creeps, active fights, and zoomed room objects. Click a room to watch live or
+scrub its replay slider (the URL links directly to that room); **Tour** cycles across
+active rooms automatically.
 
-Beside the map are the ranks by control points and by power. The game has these too:
-enter `overtick` in the console of a room and click one in the answer.
-
-With `--season12` there is also the season score, the credits you got for
-commodities sold to NPC orders. In the game it is in the menu on the left.
-
-### If you cannot sign in
-
-| Message | Cause |
-| :--- | :--- |
-| `authentication method is not supported` | The server has no `STEAM_KEY` |
-| `could not reach Steam` | The server got no usable answer from Steam; its log has the reason, such as a refused key |
-| `could not authenticate` | Steam rejected your ticket; restart Steam and the game |
+Leaderboards rank control points and power beside the map. The game has them too: enter
+`overtick` in the console of a room and click one in the answer. With `--season12`, the
+Season 12 score (credits earned from NPC commodity buy orders) also appears on the web
+page and in the client's left menu.

@@ -1,63 +1,55 @@
 # overtick
 
-Write your Screeps bot in Rust, test it in milliseconds, and ship the same
-`.wasm` to Official Screeps.
+Write your Screeps bot in Rust, test it in milliseconds, and ship the same `.wasm` to
+Official Screeps.
 
-- **5,000 ticks in 23 ms.** That is a one-room starter colony as native code, or
-  111 ms as `.wasm` (Ryzen 9 9950X3D). Bot tests become ordinary `cargo test`s.
-- **The real rules.** The engine is a Rust port checked against the official
-  `@screeps/engine` 4.4.4 by differential tests and fuzzing. The same world and
-  bot always give the same result, and every intentional difference is
+- **Fast**: 5,000 ticks of a one-room colony take 23 ms as native code, or 111 ms as
+  `.wasm` (Ryzen 9 9950X3D). Bot tests become ordinary `cargo test`s.
+- **The real rules**: a deterministic Rust port of `@screeps/engine` 4.4.4, checked against
+  it by differential tests and fuzzing. Every intentional difference is
   [documented](/docs/DIVERGENCES.md).
-- **One bot, three places.** The same code runs in the simulator, on your own
-  server and on Official Screeps, without `wasm-bindgen`.
-- **Replay what happened live.** Record your bot on the official server, re-run
-  those ticks offline, and see which intents a new build would change.
-- **A private server in one binary.** It speaks the official client protocol,
-  runs JavaScript and Rust bots side by side, and loads an official `db.json`.
+- **One bot, three places**: the simulator, your own server, and Official Screeps, without
+  `wasm-bindgen`.
 
-**Already have a `screeps-game-api` bot?** You can take just the pathfinder:
-[`overtick-screeps`](/overtick-screeps/README.md) replaces `screeps::pathfinder`
-with the same results, 2.7–3.8× as fast.
+| You want to | Start at |
+| :--- | :--- |
+| Write a bot in Rust | [Quick start](#quick-start) |
+| Speed up a `screeps-game-api` bot | [`overtick-screeps`](/overtick-screeps/README.md): the same paths, 2.7–3.8× as fast |
+| Host a private server for JavaScript and Rust bots | [Run a server](#run-a-server) |
+| Join a server | [Play on a server](/docs/SERVER.md#play-on-a-server) |
+| Step worlds in your own program | [Test in the simulator](#test-in-the-simulator) |
+| Find out what your live bot did | [Record and replay live games](#record-and-replay-live-games) |
 
-## Start from a bot that plays
+## Quick start
 
 ```bash
 cargo install cargo-generate
 cargo generate Xerxes-2/overtick template --name my-bot
 ```
 
-This gives you [a small bot](/template) that runs a room, a test that plays it, and `cargo deploy`,
-which uploads it to your own server or the official one. Its README goes through all three.
+This generates [a one-room bot](/template), an integration test that plays it, and
+`cargo deploy` for uploading to a local or official server.
 
-## Write a bot
+## Write a Rust bot
 
-In Screeps, `creep.harvest(source)` does not harvest. It writes down an order, an *intent*, and the
-server carries out everybody's together once all bots are done. Until then nothing in your world
-changes. So a tick is a function: a world goes in, a list of intents comes out.
+In Screeps, actions do not mutate the world mid-tick: bots submit *intents*, and the
+server resolves everyone's intents together at tick end. `overtick-sdk` matches that
+dataflow: `WorldView` is read-only world state, and `TickOut` collects intents.
 
-The API has that shape. `WorldView` is the world, which you only read, and `TickOut` takes the
-intents. In between are plain values and functions of your own. Coming from a bot made of objects:
-
-| You may be used to | Here |
+| Official JS | `overtick-sdk` |
 | :--- | :--- |
-| `creep.harvest(source)` | return `Intent::Creep { actor, action: CreepAction::Harvest(source.id) }` |
-| `creep.moveTo(target)` | `out.creep(creep).move_towards(world, room, pos, range)`, or [one plan for all steps](/template/src/movement.rs) |
-| `class Hauler { run() { … } }`, each creep deciding for itself | a function that gives all haulers their jobs, so that no two take the same |
-| a `Game` object kept for later | its `ObjId`, looked up again next tick |
-| `creep.memory.working` | a field of your bot, and [raw memory](https://docs.rs/overtick-sdk/latest/overtick_sdk/struct.WorldView.html#method.raw_memory) for what must survive a restart of it |
+| `creep.harvest(source)` | `Intent::Creep { actor, action: CreepAction::Harvest(source.id) }`, or `out.creep(creep).harvest(source.id)` |
+| `creep.moveTo(target)` | `out.creep(creep).move_towards(world, room, pos, range)`, or [a room-wide step plan](/template/src/movement.rs) |
+| `class Hauler { run() { … } }` per creep | one function that gives all haulers their jobs, so that no two take the same |
+| keeping a `Game` object across ticks | keeping its `ObjId` and looking it up next tick |
+| `creep.memory.working` | fields on your bot struct, plus [`WorldView::raw_memory`](https://docs.rs/overtick-sdk/latest/overtick_sdk/struct.WorldView.html#method.raw_memory) across restarts |
 
-What you get for it:
+Why split `WorldView` and `TickOut`:
 
-- **The compiler stays out of your way.** In Rust, `for hauler in &self.haulers { self.assign(hauler) }`
-  does not compile if `assign` changes `self`, which the loop still reads. Here you read through `&`
-  and need `&mut` once, to send.
-- **You can look before you send.** An `Intent` is data: compare it, drop it, replace it, or let a
-  test check the plan without playing a tick.
-- **It is fast as `.wasm`.** All visible rooms come in at once and the intents leave at once, without
-  a call to JavaScript for every property.
-- **It can be run again.** The same world and bot give the same intents, so a recorded tick shows
-  what a new build would do differently.
+- **No borrow conflicts**: plan with `&WorldView` and `&self`, then submit through `&mut TickOut`.
+- **Inspectable plans**: `Intent` is plain data—test, filter, or replace plans without stepping a world.
+- **One boundary crossing**: `.wasm` bots receive visible rooms in one frame and flush intents in one batch, with no per-property JS calls.
+- **Deterministic replay**: identical world state and bot state produce identical intents.
 
 ```toml
 [lib]
@@ -101,18 +93,14 @@ fn plan(world: &WorldView<'_>) -> Vec<(RoomName, Intent)> {
 overtick_sdk::export_bot!(MyBot);
 ```
 
-`try_submit` answers as the official call would, such as `NotInRange`. For one call at a time there
-is also `out.creep(creep).harvest(source.id)`, and the like. The [template](/template) shows a whole
-bot built from such steps.
+`try_submit` validates locally and returns official `ErrorCode`s such as `NotInRange`.
+`overtick-sdk` is the only dependency a bot needs: game types live at its root and in
+`types`, pathfinding in `pathfinder`. A panic is logged and costs
+the tick and the heap; override `ScreepsBot::on_panic` to save something first.
 
-`overtick-sdk` is the only crate a bot needs: game types are in its root and in
-`types`, path search in `pathfinder`. A panic is logged and costs the tick and
-the heap; override `ScreepsBot::on_panic` to save something first.
+## Test in the simulator
 
-## Test it
-
-Start from a world in JSON: an official `db.json`, or a small scenario of your
-own with the same object fields.
+Load an official `db.json` or a minimal JSON scenario using the same object fields:
 
 ```rust
 use my_bot::MyBot;
@@ -133,7 +121,7 @@ fn miner_fills_up() {
 }
 ```
 
-`tests/colony.json` (a room without `terrain` is all plain):
+`tests/colony.json` (omitting `terrain` makes every tile plain):
 
 ```json
 {
@@ -152,52 +140,53 @@ fn miner_fills_up() {
 }
 ```
 
-## Ship it to Official Screeps
+## Ship to Official Screeps
 
-`cargo deploy` of the [template](/template) does this. By hand:
+`cargo deploy` in [`template/`](/template) handles this automatically. Manually:
 
 ```bash
 cargo build --release --target wasm32-unknown-unknown
 ```
 
-Upload the `.wasm` as a binary module (here `my_bot`) next to
-[`bridge.js`](/overtick-sdk/bridge.js), with this as `main`:
+Upload the `.wasm` as a binary module (here `my_bot`) alongside
+[`bridge.js`](/overtick-sdk/bridge.js), with `main.js`:
 
 ```js
 const { createBridge } = require("bridge");
 module.exports.loop = createBridge(require("my_bot"));
 ```
 
-The bot and `bridge.js` must be of the same version of `overtick-sdk`: they share a
-binary format. The one that fits comes with the crate, next to its `Cargo.toml`:
+`my_bot.wasm` and `bridge.js` must come from the same `overtick-sdk` version because
+they share a binary wire format. Copy the matching `bridge.js` from the crate
+(or read `overtick_sdk::BRIDGE_JS` in Rust):
 
 ```bash
 cp "$(cargo metadata --format-version 1 | jq -r '.packages[]
   | select(.name == "overtick-sdk").manifest_path | rtrimstr("Cargo.toml")')bridge.js" .
 ```
 
-## Run your own server
+## Run a server
 
 ```bash
 cargo install overtick --locked
 
-# A fresh 10×10 sector, saved to disk, with invaders, power banks and deposits
+# Fresh 10×10 sector saved to disk, with invaders, power banks, and deposits
 overtick serve --sector --director --db world.redb
 
-# Continue from an official private server's save, with your code already loaded
+# Resume from an official private-server db.json with code preloaded (no STEAM_KEY)
 overtick serve --load db.json \
     --load-user me --load-password secret --load-code ./dist
 ```
 
-[Running and joining a server](/docs/SERVER.md) covers Steam sign-in, uploading
-code, backups and the NixOS module.
+[`docs/SERVER.md`](/docs/SERVER.md) covers Steam sign-in, code uploads, administration,
+backups, and NixOS.
 
-### What it can take
+### Throughput
 
-40 bots on 8 cores (16 threads) of a Ryzen 9 9950X3D ran 200,000 ticks at full
-speed (0.2.32, `--sectors 6x6 --cpu-limit 100`, no `--director`, no client
-connected, other work on the machine). At the end they had **67 rooms and 1,880
-creeps**, 484 of 3,844 rooms were active, and no player had lost their last room:
+On 8 cores (16 threads) of a Ryzen 9 9950X3D, 40 bots ran 200,000 ticks uncapped
+(0.2.32, `--sectors 6x6 --cpu-limit 100`, no `--director`, no connected clients, other
+load on the machine). At the end they had **67 rooms and 1,880 creeps**, 484 of 3,844 rooms
+were active, and no player had lost their last room:
 
 | RCL | 4 | 5 | 6 | 7 |
 |---|---|---|---|---|
@@ -205,51 +194,52 @@ creeps**, 484 of 3,844 rooms were active, and no player had lost their last room
 
 39 of the 40 were at GCL 3, one at GCL 2.
 
-The last 20,000 ticks took **39 ms each, or 26 a second**: 34 ms for the bots,
-3.4 ms for the world and 0.9 ms for replays. Of 3,900 sampled ticks the slowest
-took 168 ms. The server held 1.6 GiB. Rooms and creeps are totals, the rest averages
-for each player:
+The final 20,000 ticks averaged **39 ms/tick (26 ticks/s)**: 34 ms in bots, 3.4 ms in
+world rules, 0.9 ms in replays; the slowest of 3,900 sampled ticks took 168 ms. Server
+RSS was 1.6 GiB. Rooms and creeps below are totals; CPU and memory are per-player
+averages:
 
-| Bot | Players | Rooms | Creeps | CPU a tick | Billed | Memory |
+| Bot | Players | Rooms | Creeps | CPU/tick | Billed | Memory |
 |---|---|---|---|---|---|---|
-| [hivemind](https://github.com/Mirroar/hivemind), JavaScript | 14 | 41 | 850 | 8.1 ms | 19.0 ms | 122 MiB |
+| [hivemind](https://github.com/Mirroar/hivemind) (JS) | 14 | 41 | 850 | 8.1 ms | 19.0 ms | 122 MiB |
 | A Rust bot, called from JavaScript | 13 | 13 | 511 | 3.1 ms | 10.1 ms | 128 MiB |
-| The same bot as a raw `.wasm` | 13 | 13 | 519 | 2.4 ms | 9.5 ms | in the server |
+| The same bot as raw `.wasm` | 13 | 13 | 519 | 2.4 ms | 9.5 ms | in server |
 
-Billed is what `Game.cpu` counts: also 0.2 ms for most intents. The default limit is
-20 ms, and the busiest hivemind averaged 22.8.
+Billed matches `Game.cpu` (including 0.2 ms for most intents; default limit is 20 ms,
+and the busiest hivemind averaged 22.8 ms).
 
 ## Record and replay live games
 
-Turn on the SDK's `blackbox` feature and call `out.set_blackbox(..)` each tick,
-naming a `sink_room` whose visuals carry the recording. Call it first: a tick that
-panics after it is recorded too, one that runs out of CPU or memory is not. Then
-collect it and work offline:
+Enable the `blackbox` feature on `overtick-sdk` and call `out.set_blackbox(..)` each tick,
+naming a `sink_room` whose room visuals carry the recording. Call it first: a tick that
+panics after it is recorded too, one that runs out of CPU or memory is not. From a clone
+of this repository:
 
 ```bash
-# Record the live bot (token in SCREEPS_TOKEN)
+# Collect live ticks (reads SCREEPS_TOKEN)
 cargo run --release -p overtick-blackbox -- collect --sink-room E13N26 \
     --api-url https://screeps.com --shard shard3
 
-# On an overtick server (not on the official private server, which has no shards)
+# Collect from an overtick server (official private servers have no shards)
 cargo run --release -p overtick-blackbox -- collect --sink-room E1N1 \
     --api-url http://HOST:21025 --shard shard0
 
-# What happened in this room? The input is one file from there, or all of them
+# Inspect a single Parquet file or a whole shard directory
 cargo run --release -p overtick-blackbox -- inspect --input blackbox-data/ticks/shard3 \
     --from 100 --to 120 --room E13N26
 
-# Take one tick as a world a simulator can start from (no Memory, no segments)
+# Export one tick as a simulator world JSON (without Memory or segments)
 cargo run --release -p overtick-blackbox -- export --input blackbox-data/ticks/shard3 \
     --tick 110 --rooms E13N26 --terrain-dir blackbox-data/terrain/shard3 --out world.json
 
-# Draw that tick (.png or .svg) and print what is in the picture; --at 17,21 zooms in, --to E20N11
-# draws the map from --room to there, --overlay adds your own marks. It also takes a world file, a
-# room history chunk and the answer of /api/game/room-objects
-cargo run --release -p overtick-blackbox --features render -- render --input blackbox-data/ticks/shard3 \
-    --tick 110 --room E13N26 --terrain-dir blackbox-data/terrain/shard3 --out room.png
+# Render a room or map (.png or .svg) and print a text summary; --at 17,21 zooms in,
+# --to E20N11 draws a map range, --overlay adds markers. Accepts Parquet, world JSON,
+# room-history chunks, or /api/game/room-objects output
+cargo run --release -p overtick-blackbox --features render -- render \
+    --input blackbox-data/ticks/shard3 --tick 110 --room E13N26 \
+    --terrain-dir blackbox-data/terrain/shard3 --out room.png
 
-# What would the new build have done differently?
+# Compare intents and memory hashes of two .wasm builds across recorded ticks
 cargo run --release -p overtick-blackbox --features replay -- diff \
     --base old.wasm --head new.wasm --input blackbox-data/ticks/shard3 \
     --terrain-dir blackbox-data/terrain/shard3
@@ -257,9 +247,9 @@ cargo run --release -p overtick-blackbox --features replay -- diff \
 
 ---
 
-What to change when you upgrade: [for servers and JavaScript bots](/CHANGELOG.md),
-[for Rust bots](/overtick-sdk/CHANGELOG.md), [for simulators](/overtick-engine/CHANGELOG.md).
+Upgrade notes: [servers and JavaScript bots](/CHANGELOG.md),
+[Rust bots and blackbox](/overtick-sdk/CHANGELOG.md),
+[simulators](/overtick-engine/CHANGELOG.md).
 
-Contributing: [ARCHITECTURE.md](/ARCHITECTURE.md) has the design, and
-[AGENTS.md](/AGENTS.md#shipping-a-change) how a change is reviewed, checked and
-sent, with git or jj. MIT licensed.
+Contributing: [`ARCHITECTURE.md`](/ARCHITECTURE.md) and
+[`AGENTS.md`](/AGENTS.md#shipping-a-change). MIT licensed.

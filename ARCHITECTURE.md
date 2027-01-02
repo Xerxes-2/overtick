@@ -1,139 +1,148 @@
 # Architecture
 
-`overtick` is a Rust development environment for Screeps bots, built on a
-deterministic, strongly-typed engine.
-It serves three targets from one `ScreepsBot` trait and one `.wasm` artifact:
-a microsecond-level headless simulator for Native Rust bots, a multi-user
-private server (Wasmtime for Rust bots, V8 for JS bots), and the official live
-Screeps server via `overtick-sdk/bridge.js` (zero `wasm-bindgen`).
+`overtick` is a deterministic, strongly-typed Rust engine, SDK, and server for Screeps.
+One `ScreepsBot` implementation and one `.wasm` artifact run on three targets:
 
-## 1. Crate Layout (flat workspace root)
+1. **Native simulator**: zero-copy in-memory stepping for fast Rust tests and rigs.
+2. **Private server**: Wasmtime for raw `.wasm` bots and V8 for JavaScript bots.
+3. **Official Screeps**: `overtick-sdk/bridge.js` hosting the `.wasm` on V8 without
+   `wasm-bindgen`.
 
-- `overtick-types` — Shared strongly-typed primitives, constants, views,
-  intents, `ErrorCode`, memory/segment validation, and pure rule arithmetic.
-  `wasm32`-compatible.
-- `overtick-pathfinder` — Pure Rust `PathFinder` matching official semantics.
-  `wasm32`-compatible.
-- `overtick-screeps` — `overtick-pathfinder` behind the `screeps::pathfinder`
-  API, for existing `screeps-game-api` bots. `wasm32`-compatible.
-- `overtick-rules` — Shared `wasm32`-clean synchronous intent validation rules
-  used by both `overtick-engine` and `overtick-sdk` (`local-validate` feature).
-- `overtick-wire` — Compact linear-memory binary ABI (`TickFrame`, lazy
-  revision-cached channels, batched `TickBatch` / `IntentRefusal`, `host_ext`).
-  `wasm32`-compatible.
-- `overtick-engine` — Pure in-memory deterministic kernel: parallel Room Phase,
-  sorted-`Outbox` Global Phase, pluggable `RuleMod` and `CpuMeter`.
-- `overtick-sdk` — Split-borrow Rust Bot SDK (`WorldView` / `TickOut`)
-  compiling the same bot code to Native (zero-copy `&WorldSnapshot` +
-  `IntentSink`) and `wasm32` (`overtick-wire` guest ABI).
-- `overtick-runtime-wasm` — Wasmtime sandbox (thread CPU time + epoch timeout,
-  vision-isolated `overtick-wire` snapshots and channels).
-- `overtick-runtime-v8` — `rusty_v8` isolate for JS bots: `shim.js` is our own
-  build of the official game objects over the shared validation. `serve` runs
-  each bot in a process of its own, locked with seccomp on Linux, and checks what
-  it sends as it does the calls of a `.wasm` bot.
-- `overtick-sdk/bridge.js` — Zero-`wasm-bindgen` Official Screeps JS runtime
-  hosting unified `overtick-wire` `.wasm` bots directly on V8.
-- `overtick-server` — Official HTTP/SockJS client protocol, on-demand JSON room
-  diffs for observed rooms only, ACID `redb` per-room snapshots (dirty rooms only).
-- `overtick-blackbox` — `compio`/`compio-ws`/`cyper` 24/7 Screeps WebSocket
-  blackbox collector, WAL + ZSTD Parquet archive, timeline inspector,
-  one-tick world `export`, room and map pictures (`render`), and Wasmtime
-  single/two-wasm wire replayer (`replay` / `diff`).
-- `overtick` — Top-level CLI (`sim` / `bench` / `serve` / `admin`).
-- `template/` — What `cargo generate` makes a bot project from: a one-room bot, its
-  test, and `cargo deploy`. Not in the workspace; `scripts/template-check.sh` checks it.
-- `oracle/` — Node `@screeps/engine` differential testing harness.
+## 1. Workspace, Boundaries, and Versioning
 
-Dependency direction flows strictly downward: `overtick-types` sits at the root
-with zero engine or runtime dependencies; `overtick-rules`, `overtick-wire`,
-and `overtick-pathfinder` depend only on `overtick-types`; `overtick-screeps`
-adds only `screeps-game-api` and its JS glue to `overtick-pathfinder`; `overtick-engine`
-depends only on those core crates; `overtick-sdk`, runtimes, and server depend
-downward, never the reverse.
+### Layout (flat workspace root)
 
-What outside code may lean on, by reader:
+- `overtick-types` (`wasm32`): shared primitives, constants, views, intents, `ErrorCode`,
+  memory/segment limits, and pure rule math.
+- `overtick-pathfinder` (`wasm32`): pure Rust `PathFinder` matching official semantics,
+  plus our own `DistanceField` and `distance_transform`.
+- `overtick-screeps` (`wasm32`): `overtick-pathfinder` behind the `screeps::pathfinder`
+  API for `screeps-game-api` bots.
+- `overtick-rules` (`wasm32`): synchronous intent validation and intent CPU accounting
+  shared by engine, runtimes, and `overtick-sdk` (`local-validate`).
+- `overtick-wire` (`wasm32`): linear-memory binary ABI (`TickFrame`, revision-cached lazy
+  channels, batched `TickBatch` / `IntentRefusal`, `host_ext`).
+- `overtick-engine`: in-memory deterministic simulation kernel (parallel Room Phase,
+  sorted-`Outbox` Global Phase, `RuleMod`, `CpuMeter`).
+- `overtick-sdk` (`wasm32` + native): split-borrow bot SDK (`WorldView` / `TickOut`) over
+  Native `&WorldSnapshot` + `IntentSink` or `overtick-wire`.
+- `overtick-sdk/bridge.js`: zero-`wasm-bindgen` JS bridge hosting `overtick-wire` `.wasm`
+  bots on Official Screeps.
+- `overtick-runtime-wasm`: Wasmtime sandbox (thread CPU metering, epoch interruption,
+  vision-isolated wire frames and channels).
+- `overtick-runtime-v8`: `rusty_v8` isolate with `shim.js` over shared validation. On
+  Unix, `serve` runs each bot in an isolated worker process (locked with seccomp on Linux)
+  and re-validates outputs as it does for `.wasm` bots.
+- `overtick-server`: official HTTP/SockJS protocol, on-demand JSON diffs for observed
+  rooms only, ACID `redb` persistence writing dirty rooms only.
+- `overtick-blackbox`: `compio`/`compio-ws`/`cyper` live WebSocket collector, WAL + ZSTD
+  Parquet store, `inspect`, single-tick world `export`, room/map `render`, and Wasmtime
+  `replay` / `diff`.
+- `overtick`: CLI binary (`sim`, `bench`, `serve`, `admin`).
+- `template/`: standalone `cargo generate` starter bot, integration test, and `cargo
+  deploy` (outside workspace; verified by `scripts/template-check.sh`).
+- `oracle/`: Node `@screeps/engine` differential test harness.
 
-- **Bots** use `overtick-sdk` alone. Its root names and `types`, `pathfinder`,
-  `rules` and `host` are the whole promise; `types` lists each game type by
-  name, so an addition to `overtick-types` is not published by accident.
-- **Simulators and rigs** add `overtick-engine` and the SDK's `native` feature.
-  These may change, with the replacement named in the changelog.
-- Every other crate, and the SDK's hidden `wire` and `wasm_abi`, is internal.
+### Dependency direction
 
-Three lines of versions, so that each reader sees only releases that matter:
+Dependencies flow strictly downward:
 
-- **SDK**: `overtick-sdk`, `-types`, `-rules`, `-wire` and `-pathfinder`, tagged
-  `overtick-sdk-v*`. Before 1.0 a break raises the minor version;
-  `scripts/api-check.sh` compares with the last tag.
-- **Engine**: `overtick-engine`, tagged `overtick-engine-v*`, by the same rule. Both
-  need the same `overtick-types`, so a release of the SDK releases the engine too. The
-  engine goes alone if nothing below it changed; if it broke, the SDK follows, whose
-  requirement is the only one without `=`.
-- **Server**: `overtick`, `overtick-server` and the two runtimes, tagged `v*`. The
-  major version says that an owner or the players have to act, the minor one that
-  something is new. The Rust API of these crates follows no such rule.
+- `overtick-types` has zero engine or runtime dependencies.
+- `overtick-rules`, `overtick-wire`, and `overtick-pathfinder` depend only on
+  `overtick-types`.
+- `overtick-screeps` adds only `screeps-game-api` and `wasm-bindgen` over
+  `overtick-pathfinder` and `overtick-types`.
+- `overtick-engine` depends only on `overtick-types`, `overtick-rules`, and
+  `overtick-pathfinder`.
+- `overtick-sdk`, runtimes, blackbox, and server depend downward only.
 
-What breaks raises the version, and its `=` requirements, in the commit that
-breaks. A server takes bots of any SDK with its `WIRE_MAGIC`: a change that an
-older bot or server cannot read needs a new one, and a major version of the server.
+### Public API promises
+
+- **Bots** depend on `overtick-sdk` alone. Its root exports plus `types`, `pathfinder`,
+  `rules`, and `host` form the entire public contract (`types` lists each game type
+  explicitly so additions to `overtick-types` are never exported by accident).
+- **Simulators and test rigs** add `overtick-engine` and `overtick-sdk`'s `native`
+  feature; breaking changes document their replacement in `overtick-engine/CHANGELOG.md`.
+- All other crates—and `overtick-sdk`'s hidden `wire` and `wasm_abi` modules—are internal.
+
+### Version lines
+
+Three release lines keep unrelated releases out of downstream consumers:
+
+- **SDK (`overtick-sdk-v*`)**: `overtick-sdk`, `-types`, `-rules`, `-wire`, and
+  `-pathfinder`. Pre-1.0 breaking changes bump minor; `scripts/api-check.sh` checks
+  against the latest tag.
+- **Engine (`overtick-engine-v*`)**: `overtick-engine`, under the same pre-1.0 rule.
+  Because SDK and engine share `overtick-types`, every SDK release also releases the
+  engine. The engine can release alone when crates below it do not change; if the engine
+  breaks, the SDK follows. `overtick-sdk`'s optional `overtick-engine` edge is the only
+  internal dependency without `=`.
+- **Server (`v*`)**: `overtick`, `overtick-server`, `overtick-runtime-wasm`, and
+  `overtick-runtime-v8`. Major bumps mean server owners or players must act; minor bumps
+  mark new features. Rust APIs of server crates carry no semver promise.
+
+Breaking commits bump their version and `=` requirements in the same commit. A server runs
+`.wasm` bots from any SDK matching its `WIRE_MAGIC`; incompatible wire changes require a
+new `WIRE_MAGIC` and a major server version.
 
 ## 2. Core Data Model
 
-- **Typed SoA/table layout per room**: `RoomState` stores entities in typed
-  tables (`creeps`, `power_creeps`, `structures`, `sites`, `sources`,
-  `minerals`, `deposits`, `resources`, `tombstones`, `ruins`, `nukes`).
-- **`Room` wraps `RoomState`** in the engine: `World.rooms` holds `Room`, which
-  adds the action log and NPC path memory. A field no bot may see goes there;
-  snapshots, the SDK and `RuleMod` get the inner `RoomState`.
-- **Compact primitives**:
+- **Typed per-room tables**: `RoomState` stores entities in typed `Vec`s (`creeps`,
+  `power_creeps`, `structures`, `sites`, `sources`, `minerals`, `deposits`, `resources`,
+  `tombstones`, `ruins`, `nukes`).
+- **Engine-private `Room` wrapper**: `World.rooms` holds `Room`, which adds the action log
+  and NPC path memory to `RoomState`. A field no bot may see goes there; snapshots,
+  `overtick-sdk`, and the room hooks of `RuleMod` get the inner `RoomState`.
+- **Compact representations**:
   - `Pos(u16)` packs `x: 0..50`, `y: 0..50`.
-  - `RoomName { wx: i16, wy: i16 }` holds signed world coordinates.
-  - `Terrain([u8; 625])` packs 2 bits/tile (plain / wall / swamp).
-  - `Store` uses a compact sparse sorted representation (`SmallVec`) with
-    explicit capacity mode (general vs per-resource).
-  - `Effects` live in a sparse side-table (`BTreeMap<ObjId, SmallVec<[Effect; 2]>>`),
-    zero bytes per unaffected object.
-- **Single source of truth for validation**:
-  `validate_intent(&RoomState, time, user, &Intent, &ctx)` is shared
-  by Native, Wasmtime guest/host, and V8 bridges.
-- **Extension points**: `trait RuleMod` hooks into tick phases; custom Season
-  resources/objects stay isolated behind mod-only variants.
+  - `RoomName { wx: i16, wy: i16 }` stores signed world coordinates.
+  - `Terrain([u8; 625])` packs 2 bits per tile (plain, wall, swamp).
+  - `Store` uses a sparse sorted `SmallVec` with explicit general vs per-resource capacity
+    mode.
+  - `Effects` live in a sparse `BTreeMap<ObjId, SmallVec<[Effect; 2]>>` side-table (zero
+    overhead on unaffected objects).
+- **Single validation layer**: `validate_visible_intent` / `validate_intent` and
+  `validate_global_intent_view` in `overtick-rules` are shared across Native, Wasmtime
+  guest/host, and V8.
+- **Rule extensions**: `trait RuleMod` hooks into tick phases; seasonal resources and
+  objects stay isolated behind mod-only variants.
 
 ## 3. Deterministic Parallel Tick Pipeline
 
 1. **Room Phase** (parallel across active rooms via `rayon`):
-   - Gather user intents + NPC (SK / Invader / Core) intents.
-   - Prune per-creep conflicting intents by official priority rules.
-   - Accumulate combat damage and healing against start-of-tick state (creeps
-     execute their current-tick intents before dying at end-of-tick).
-   - Resolve economy, construction, spawning, towers, links, labs, factories,
-     and power.
-   - Resolve movement and pull graphs (swaps, cycles, fatigue, exit tiles into
-     `Outbox`).
-   - Finalize deaths into tombstones/ruins, decay, effect countdowns, and
-     `RoomEvent` logs.
-2. **Global Phase** (single-threaded sync point):
-   - Drain per-room `Outbox`es sorted by `RoomName` for bit-exact determinism
-     independent of thread scheduling.
-   - Process inter-room transfers, terminal/market, nukes, GCL/GPL, room
-     activation/sleep, and seeded-PRNG cron jobs.
+   - Collect player and NPC (Source Keeper, Invader, Invader Core) intents.
+   - Prune conflicting per-creep intents by official priority rules.
+   - Accumulate combat damage and healing against start-of-tick state (creeps execute
+     current-tick actions before dying at tick end).
+   - Resolve harvesting, construction, spawning, towers, links, labs, factories, and
+     power.
+   - Resolve movement and pull graphs (swaps, cycles, fatigue, border exits queued into
+     the room `Outbox`).
+   - Finalize deaths into tombstones and ruins, decay, effect timers, and `RoomEvent`
+     logs.
+2. **Global Phase** (single-threaded barrier):
+   - Drain per-room `Outbox`es sorted by `RoomName` for bit-exact determinism across
+     thread schedules.
+   - Resolve inter-room transfers, terminal network and market, nukes, GCL/GPL, room
+     activation and sleep, and seeded-PRNG director tasks.
 
 ## 4. CPU Metering
 
-- **Intent cost**: deterministic `0.2 CPU` per accepted intent in the shared
-  validation layer.
-- **Compute cost** via pluggable `CpuMeter`:
-  - Native sim: `UnlimitedMeter` (passive timing only).
-  - Wasmtime and V8: thread CPU time (wall clock on Windows), stopped by an
-    epoch / `TerminateExecution` at the official loop timeout.
+- **Intent cost**: deterministic `0.2 CPU` per accepted intent in `overtick-rules` (`say`
+  and `pull` are free; an object's intent that replaces its earlier one of the same kind
+  is not billed twice).
+- **Compute cost** (`trait CpuMeter`):
+  - Native simulator: `UnlimitedMeter` (passive timing only).
+  - Wasmtime and V8: thread CPU time (wall clock on Windows), interrupted via Wasmtime
+    epoch or V8 `TerminateExecution` at the official loop timeout (backed by a hard
+    wall-clock cap).
 
 ## 5. Verification
 
-Official `@screeps/engine` running under `oracle/` is the behavioral oracle.
-Every engine rule is verified with differential tests feeding identical initial
-states and intents to both `overtick-engine` and `@screeps/engine`, asserting
-exact parity on synchronous `ErrorCode`, post-tick state, and `EventLog`.
+Official `@screeps/engine` running under `oracle/` is the reference implementation.
+Every engine rule is verified with differential tests that feed identical initial states
+and intents to both `overtick-engine` and `@screeps/engine`, asserting exact parity on
+synchronous `ErrorCode`, post-tick state, and `EventLog`.
 
-Intentional divergences retained for determinism, integer typing, or fixes to
-confirmed official JS bugs are documented in [docs/DIVERGENCES.md](docs/DIVERGENCES.md).
+Intentional differences for determinism, integer state, and confirmed official JS bug
+fixes are cataloged in [`docs/DIVERGENCES.md`](docs/DIVERGENCES.md).
