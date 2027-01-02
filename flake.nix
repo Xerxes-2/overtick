@@ -136,7 +136,7 @@
           version = (pkgs.lib.findFirst (p: p.name == "v8") null lock.package).version;
           release =
             if pkgs.stdenv.hostPlatform.isLinux then
-              "Xerxes-2/rusty_v8/releases/download/v${version}-overtick.2"
+              "Xerxes-2/rusty_v8/releases/download/v${version}-overtick.3"
             else
               "denoland/rusty_v8/releases/download/v${version}";
           fetch =
@@ -153,11 +153,11 @@
         in
         {
           x86_64-unknown-linux-gnu = {
-            RUSTY_V8_ARCHIVE = archive "sha256-6WqgMOMIvkmToxNr2OzM4qtQSQV+4BBrIS9mgAI5VOM=";
+            RUSTY_V8_ARCHIVE = archive "sha256-C7NJO/QcpGH1PkrBQaW0S/Z0af102ds0xrGCtNSEw9I=";
             RUSTY_V8_SRC_BINDING_PATH = binding;
           };
           aarch64-unknown-linux-gnu = {
-            RUSTY_V8_ARCHIVE = archive "sha256-1aaNLfj1rk+nSN8BkmFny/KZm5oaLCE9036Eq7LruRI=";
+            RUSTY_V8_ARCHIVE = archive "sha256-kWChTH/q7p7oXScj/Bh92LjRQMdX+12J7azWBVVAb7c=";
             RUSTY_V8_SRC_BINDING_PATH = binding;
           };
           x86_64-apple-darwin.RUSTY_V8_ARCHIVE = archive "sha256-J+6JO12ilvlbEVJlYhBaGDYkdqn2/yMweH5ldoEsEVk=";

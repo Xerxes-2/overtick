@@ -24,7 +24,7 @@ security fixes than the upstream `v8` crate). Export `RUSTY_V8_MIRROR`, leave
 back to the crate's V8:
 
 ```bash
-export RUSTY_V8_MIRROR='https://github.com/Xerxes-2/rusty_v8/releases/download/v{version}-overtick.2/{file}'
+export RUSTY_V8_MIRROR='https://github.com/Xerxes-2/rusty_v8/releases/download/v{version}-overtick.3/{file}'
 ```
 
 **With Nix** (already uses the patched V8 on glibc Linux; first run compiles the
