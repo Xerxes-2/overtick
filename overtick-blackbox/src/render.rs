@@ -37,6 +37,7 @@ const PLAIN: &str = "#333";
 const SWAMP: &str = "#2f3a1a";
 const WALL: &str = "#0a0a0a";
 const DEAD: &str = "#3a0d0d";
+const SOURCE: &str = "#ffe56d";
 /// A smaller room on a map shows nothing.
 const MIN_ROOM_PIXELS: u32 = 10;
 
@@ -199,7 +200,8 @@ pub fn render_map(
 
 const MAP_KEY: &str = "\
 terrain: black wall, green swamp, grey plain; a darker room was out of sight, so nobody knows what is there
-square: spawn, tower or invader core; dot: creep; nothing else is drawn
+square: spawn, tower or invader core; dot: creep; diamond: yellow source, white mineral; nothing else \
+is drawn
 under the name of a room: its holder and controller level, or who reserved it in brackets, then the overlay
 a room has the tint of its holder's colour, or one that the overlay gives it
 ways: the neighbours in reach of each other on foot inside the room; | parts those that are not; (x 3-9) \
@@ -235,6 +237,11 @@ impl<'a> MapRoom<'a> {
     fn shown_objects(&self) -> impl Iterator<Item = &'a Value> + use<'a> {
         let objects = self.objects.into_iter().flatten().filter(|o| !is_spawning(o));
         objects.filter(|o| is_creep(o) || matches!(kind_of(o), "spawn" | "tower" | "invaderCore"))
+    }
+
+    fn resources(&self) -> impl Iterator<Item = &'a Value> + use<'a> {
+        let objects = self.objects.into_iter().flatten();
+        objects.filter(|o| matches!(kind_of(o), "source" | "mineral"))
     }
 
     /// Who holds it, and the text of the overlay.
@@ -283,7 +290,13 @@ impl<'a> MapRoom<'a> {
             *counts.entry((players.owner(object), kind_of(object))).or_default() += 1;
         }
         let counts = counts.iter().map(|((owner, kind), n)| format!("{owner} {n} {kind}"));
-        let facts: Vec<_> = self.notes(players).chain(counts).chain(self.ways(players)).collect();
+        let resources = self.resources().filter_map(|object| {
+            let (x, y) = place(object)?;
+            let mineral = object["mineralType"].as_str().map(|kind| format!(" {kind}"));
+            Some(format!("{}{} {x},{y}", kind_of(object), mineral.unwrap_or_default()))
+        });
+        let facts = self.notes(players).chain(counts).chain(resources).chain(self.ways(players));
+        let facts: Vec<_> = facts.collect();
         if !facts.is_empty() {
             let _ = writeln!(text, "{}: {}", self.name, facts.join(", "));
         }
@@ -315,7 +328,8 @@ impl MapPen<'_> {
             self.fill(r##"fill="#000" fill-opacity="0.35""##);
         }
         self.draw_labels(room);
-        // Last, or a name hides who stands behind it.
+        // Last, or a name hides what is behind it.
+        self.draw_resources(room);
         self.draw_objects(room);
     }
 
@@ -354,6 +368,24 @@ impl MapPen<'_> {
             let color = self.players.color(object);
             let style = format!(r##"rx="{round:.1}" fill="{color}" stroke="#000""##);
             self.rect([at(x), at(y), size, size], &style);
+        }
+    }
+
+    fn draw_resources(&mut self, room: &MapRoom<'_>) {
+        for object in room.resources() {
+            let color = if kind_of(object) == "source" { SOURCE } else { "#fff" };
+            let Some((x, y)) = place(object) else { continue };
+            let [x, y] = [(x, self.corner[0]), (y, self.corner[1])]
+                .map(|(tile, corner)| corner + (f64::from(tile) + 0.5) * self.scale);
+            let r = 2.0 * self.scale;
+            let _ = writeln!(
+                self.svg,
+                r##"<path d="M{x:.1} {:.1}L{:.1} {y:.1}L{x:.1} {:.1}L{:.1} {y:.1}Z" fill="{color}" stroke="#000"/>"##,
+                y - r,
+                x + r,
+                y + r,
+                x - r
+            );
         }
     }
 
@@ -691,7 +723,10 @@ impl<'a> Canvas<'a> {
         let color = self.scene.players.color(object);
         match kind_of(object) {
             "creep" | "powerCreep" => {}
-            "source" => self.circle(at, 0.3, r##"fill="#ffe56d" stroke="#fff" stroke-width="2""##),
+            "source" => {
+                let style = format!(r##"fill="{SOURCE}" stroke="#fff" stroke-width="2""##);
+                self.circle(at, 0.3, &style);
+            }
             "mineral" => {
                 self.circle(at, 0.36, r##"fill="#616161" stroke="#fff" stroke-width="2""##);
                 self.text(at, 0.0, 0.4, "#fff", object["mineralType"].as_str().unwrap_or("?"));
@@ -1403,7 +1438,11 @@ mod tests {
             "users": { "u1": "near", "u9": "far" },
             "rooms": [
                 { "name": "W1N1", "terrain": Terrain::plain().to_screeps_str(),
-                    "objects": [{ "type": "creep", "user": "u1", "x": 2, "y": 2 }] },
+                    "objects": [
+                        { "type": "creep", "user": "u1", "x": 2, "y": 2 },
+                        { "type": "source", "x": 9, "y": 8 },
+                        { "type": "mineral", "mineralType": "K", "x": 7, "y": 6 },
+                    ] },
                 { "name": "W5N5", "objects": [{ "type": "creep", "user": "u9", "x": 2, "y": 2 }] },
             ],
         });
@@ -1414,7 +1453,8 @@ mod tests {
             })
         };
         let Picture { svg, text } = map("W2N1").unwrap();
-        assert!(text.contains("near") && !text.contains("far"), "{text}");
+        assert!(text.contains("near 1 creep, source 9,8, mineral K 7,6, ways"), "{text}");
+        assert!(!text.contains("far"), "{text}");
         let unknown = "terrain not known, drawn as plain: W2N1\nout of sight: W2N1\n";
         assert!(text.ends_with(unknown), "{text}");
         assert!(svg.rfind("rx=") > svg.find(">W1N1<"), "the name hides the creep");
