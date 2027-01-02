@@ -17,6 +17,7 @@ members = [
 exclude = [
   "oracle",
   ".scratch",
+  "overtick-runtime-wasm/fixtures/boss-mod",
   "overtick-runtime-wasm/fixtures/colony-bot",
   "overtick-runtime-wasm/fixtures/panic-bot",
   "overtick-screeps/fixtures/pathfinder-bot",

@@ -11,6 +11,7 @@ overtick-engine.workspace = true
 overtick-rules.workspace = true
 overtick-types.workspace = true
 overtick-wire.workspace = true
+postcard.workspace = true
 thiserror.workspace = true
 wasmtime.workspace = true
 

@@ -18,10 +18,10 @@ use base64::Engine as _;
 use clap::{Args, Parser, Subcommand};
 use listenfd::ListenFd;
 use overtick_engine::{
-    LoadedScreepsWorld, SectorConfig, SimRunner, World, WorldLoadError, WorldRules,
+    CodeMod, LoadedScreepsWorld, SectorConfig, SimRunner, World, WorldLoadError, WorldRules,
     generate_sector_world, load_screeps_world_json,
 };
-use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError};
+use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError, WasmMod};
 use overtick_sdk::NativeBotAdapter;
 use overtick_server::{
     HistoryConfig, JsModule, MemoryEdit, NextWorld, ServerConfig, ServerError, ServerState,
@@ -68,6 +68,12 @@ enum CliError {
         path: PathBuf,
         #[source]
         source: overtick_engine::WorldLoadError,
+    },
+    #[error("bad mod in {path}: {source}")]
+    BadMod {
+        path: PathBuf,
+        #[source]
+        source: WasmError,
     },
     #[error("bad rules in {path}: {source}")]
     BadRules {
@@ -162,6 +168,9 @@ struct ServeArgs {
     /// What a new world does differently from the official server, as TOML.
     #[arg(long, value_name = "FILE")]
     rules: Option<PathBuf>,
+    /// Code that changes the world after each tick: a `.wasm` made with `overtick_sdk::export_mod!`.
+    #[arg(long = "mod", value_name = "FILE")]
+    world_mod: Option<PathBuf>,
     /// Start from a saved world: an official `db.json` or an overtick scenario JSON.
     #[arg(long, value_name = "FILE")]
     load: Option<PathBuf>,
@@ -291,12 +300,13 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
         return Err(CliError::LoadOverSavedWorld);
     }
     let rules = cfg.rules.as_deref().map(read_rules).transpose()?;
+    let world_mod = cfg.world_mod.as_deref().map(read_mod).transpose()?;
     let mut world = match &loaded {
         Some(l) => l.world.clone(),
         None => generate_serve_world(&cfg, cfg.seed, cfg.sectors),
     };
     world.rules = rules.unwrap_or_default();
-    let mut state = ServerState::new(world, store, server_config(&cfg))?;
+    let mut state = ServerState::new(world, store, server_config(&cfg, world_mod.clone()))?;
     if let Some(l) = &loaded {
         seed_loaded_players(&state, l)?;
     }
@@ -312,7 +322,7 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
             return Ok(());
         };
         tick = state.tick_interval();
-        state = start_over(&cfg, rules, next, state)?;
+        state = start_over(&cfg, rules, world_mod.clone(), next, state)?;
     }
 }
 
@@ -362,6 +372,7 @@ fn run_world(
 fn start_over(
     cfg: &ServeArgs,
     rules: Option<WorldRules>,
+    world_mod: Option<WasmMod>,
     next: NextWorld,
     old: ServerState,
 ) -> Result<ServerState, CliError> {
@@ -379,7 +390,7 @@ fn start_over(
     }
     drop(old);
     let store = cfg.db_path.as_deref().map(open_store).transpose()?;
-    let state = ServerState::new(World::new(1), store, server_config(cfg))?;
+    let state = ServerState::new(World::new(1), store, server_config(cfg, world_mod))?;
     state.set_paused(paused);
     state.set_registration_open(open);
     print_standstill(&state);
@@ -387,10 +398,11 @@ fn start_over(
     Ok(state)
 }
 
-fn server_config(cfg: &ServeArgs) -> ServerConfig {
+fn server_config(cfg: &ServeArgs, world_mod: Option<WasmMod>) -> ServerConfig {
     let mut server_cfg = ServerConfig {
         enable_director: cfg.director,
         enable_season12: cfg.season12,
+        world_mod: world_mod.map(CodeMod),
         closed_registration: cfg.closed_registration,
         wasm_only: cfg.wasm_only,
         start: cfg.start_at.clone(),
@@ -494,6 +506,11 @@ fn open_store(path: &Path) -> Result<WorldStore, CliError> {
 fn read_rules(path: &Path) -> Result<WorldRules, CliError> {
     toml::from_slice(&read_file(path)?)
         .map_err(|e| CliError::BadRules { path: path.to_owned(), source: Box::new(e) })
+}
+
+fn read_mod(path: &Path) -> Result<WasmMod, CliError> {
+    WasmMod::new(&read_file(path)?)
+        .map_err(|source| CliError::BadMod { path: path.to_owned(), source })
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, CliError> {
@@ -648,7 +665,9 @@ mod tests {
         rules.tower.capacity = 300;
         assert_eq!(read("[tower]\ncapacity = 300").unwrap(), rules);
         assert!(read("[tower]\ncapacty = 300").is_err());
-        assert!(read("[start]\ngcl = 0").is_err());
+        for bad in ["gcl = 0", "level = 0", "level = 9"] {
+            assert!(read(&format!("[start]\n{bad}")).is_err());
+        }
         fs::remove_file(&path).unwrap();
     }
 }

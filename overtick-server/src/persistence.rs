@@ -48,6 +48,7 @@ const START_KEY: &str = "start";
 /// JSON, and beside `WorldMeta`, whose `postcard` takes no new field. An official world has none, so
 /// that an older server which knows fewer rules still opens it.
 const RULES_KEY: &str = "rules";
+const MOD_STATE_KEY: &str = "mod_state";
 
 pub type JsModuleBundle = BTreeMap<String, JsModule>;
 
@@ -118,6 +119,7 @@ pub(crate) struct EncodedSave {
     meta: Vec<u8>,
     start: Vec<u8>,
     rules: Option<Vec<u8>>,
+    mod_state: Vec<u8>,
     rooms: Vec<(i32, Vec<u8>)>,
     gone_rooms: Vec<i32>,
     is_whole: bool,
@@ -147,6 +149,7 @@ impl WorldSave<'_> {
             rules: (world.rules != WorldRules::default())
                 .then(|| simd_json::serde::to_vec(&world.rules))
                 .transpose()?,
+            mod_state: world.mod_state.clone(),
             rooms: rooms.collect::<Result<_, _>>()?,
             gone_rooms,
             is_whole: self.dirty_rooms.is_none(),
@@ -286,6 +289,7 @@ impl WorldStore {
                 Some(rules) => meta_tbl.insert(RULES_KEY, rules.as_slice())?,
                 None => meta_tbl.remove(RULES_KEY)?,
             };
+            meta_tbl.insert(MOD_STATE_KEY, save.mod_state.as_slice())?;
             let mut rtbl = tx.open_table(ROOMS_TABLE)?;
             if save.is_whole {
                 rtbl.retain(|_, _| false)?;
@@ -349,6 +353,9 @@ impl WorldStore {
         world.invader_goal = meta.invader_goal;
         if let Some(rules) = mtbl.get(RULES_KEY)? {
             world.rules = simd_json::serde::from_slice(&mut rules.value().to_vec())?;
+        }
+        if let Some(state) = mtbl.get(MOD_STATE_KEY)? {
+            world.mod_state = state.value().to_vec();
         }
         world.set_next_global_seq(meta.next_global_seq);
         // Older versions made them with hits.

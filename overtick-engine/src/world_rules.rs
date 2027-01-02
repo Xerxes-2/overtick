@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 
 use overtick_types::constants::{SAFE_MODE_DURATION, TOWER_CAPACITY, needed_gcl};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 /// What a world may do differently from the official server, which is the default.
 ///
@@ -21,6 +21,9 @@ pub struct WorldRules {
 pub struct StartRules {
     /// The global control level of a new player.
     pub gcl: NonZeroU32,
+    /// The level, 1 to 8, of the controller in the room of a spawn that a player places.
+    #[serde(deserialize_with = "controller_level")]
+    pub level: u8,
     /// Ticks of safe mode in the room of a spawn that a player places.
     pub safe_mode: u32,
 }
@@ -35,8 +38,13 @@ pub struct TowerRules {
 
 impl Default for StartRules {
     fn default() -> Self {
-        Self { gcl: NonZeroU32::MIN, safe_mode: SAFE_MODE_DURATION }
+        Self { gcl: NonZeroU32::MIN, level: 1, safe_mode: SAFE_MODE_DURATION }
     }
+}
+
+fn controller_level<'de, D: Deserializer<'de>>(from: D) -> Result<u8, D::Error> {
+    let level = u8::deserialize(from)?;
+    if (1..=8).contains(&level) { Ok(level) } else { Err(D::Error::custom("a level is 1 to 8")) }
 }
 
 impl StartRules {

@@ -9,6 +9,7 @@ pub mod entities;
 pub mod ids;
 pub mod intent;
 pub mod market;
+mod mods;
 pub mod power;
 pub mod snapshot;
 pub mod store;
@@ -43,6 +44,7 @@ pub use market::{
     FlagAction, GlobalIntent, MarketAction, MarketHistoryEntry, MarketOrder, MarketTransaction,
     OrderType,
 };
+pub use mods::{ModCommand, ModInput, ModOutput};
 pub use power::{
     POWER_CREEP_DELETE_COOLDOWN_TICKS, POWER_CREEP_SPAWN_COOLDOWN_TICKS, POWER_INFO, PowerClass,
     PowerCreep, PowerCreepAccount, PowerCreepAction, PowerCreepGlobalAction, PowerId, PowerInfo,

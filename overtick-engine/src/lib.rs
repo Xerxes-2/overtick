@@ -3,6 +3,7 @@
 pub mod cpu_time;
 pub mod director;
 pub mod meter;
+mod mods;
 pub mod processor;
 mod room;
 mod room_objects;
@@ -21,6 +22,7 @@ pub use director::{
     restock_npc_market_orders, spawn_invader_wave,
 };
 pub use meter::{ChainedMod, CpuMeter, NoopMod, RuleMod, UnlimitedMeter};
+pub use mods::{CodeMod, ModCode};
 pub use overtick_types::BotOutput;
 pub use room::{LoggedAction, LoggedActionKind, NpcMoveMemory, NpcPath, NpcRoute, Room};
 pub use room_objects::{format_user_id, parse_user_id, room_objects, ruin_hits_max};

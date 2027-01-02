@@ -5,6 +5,7 @@ rises when you have to act. Simulators also have [that of the engine](/overtick-
 
 ## Unreleased
 
+- New: `export_mod!` and `mods`, to write a mod for `overtick serve --mod`.
 - `overtick-blackbox render` (feature `render`) draws a room or a map of rooms, with what it shows as text. Of a
   map it also tells which exits of each room one can walk between, by its terrain and as it is built up, and
   how many ticks that takes, also to its controller, spawns and invader core, and where its sources and mineral

@@ -7,6 +7,7 @@
 mod blackbox;
 #[cfg(target_arch = "wasm32")]
 pub mod host;
+pub mod mods;
 #[cfg(feature = "native")]
 mod native;
 mod out;

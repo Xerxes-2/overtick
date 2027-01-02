@@ -178,6 +178,9 @@ pub struct World {
     pub invader_goal: BTreeMap<RoomName, u32>,
     #[serde(default)]
     pub rules: WorldRules,
+    /// [`overtick_types::ModOutput::state`] of the last turn.
+    #[serde(default)]
+    pub mod_state: Vec<u8>,
     #[serde(default)]
     next_global_seq: u32,
 }
@@ -202,6 +205,7 @@ impl World {
             season12_scores: BTreeMap::new(),
             invader_goal: BTreeMap::new(),
             rules: WorldRules::default(),
+            mod_state: Vec::new(),
             next_global_seq: 1,
         }
     }

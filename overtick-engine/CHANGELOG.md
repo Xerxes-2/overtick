@@ -7,7 +7,10 @@ act. Bots have [a changelog of their own](/overtick-sdk/CHANGELOG.md).
 
 - New: `event_action_log_key`, the official `actionLog` key of an event.
 - New: `World::rules`, what a world does differently from the official server: the GCL of a new player, the
-  safe mode of a spawn that a player places, and the energy of a tower that a player builds.
+  controller level and the safe mode of a spawn that a player places, and the energy of a tower that a player
+  builds.
+- New: `CodeMod` runs a function that sees the whole world after each tick and answers with `ModCommand`s, as
+  `overtick serve --mod` does.
 
 ## 0.2.35 — 2027-01-02
 

@@ -2856,6 +2856,8 @@ fn the_rules_of_a_world_are_saved_with_it() {
     let (alice, name): (_, RoomName) = (UserId(1), "W1N1".parse().unwrap());
     let mut world = World::new(100);
     world.rules.start.safe_mode = 50;
+    world.rules.start.level = 6;
+    world.mod_state = vec![7];
     let rules = world.rules;
     world.register_user(alice, "alice");
     let mut room = RoomState::empty(name, Terrain::plain());
@@ -2865,10 +2867,17 @@ fn the_rules_of_a_world_are_saved_with_it() {
     state.place_spawn(alice, name, Pos::new(25, 25).unwrap(), None).unwrap();
     assert_eq!(state.world_clone().rooms[&name].safe_mode_owner(149), Some(alice));
     assert_eq!(state.world_clone().rooms[&name].safe_mode_owner(150), None);
+    state.step_once();
+    let controller = state.world_clone().rooms[&name].controller().unwrap().data.clone();
+    assert!(matches!(
+        controller,
+        StructureData::Controller { level: 6, downgrade_time: Some(_), .. }
+    ));
     state.flush_snapshot().unwrap();
     drop(state);
     let state = open(World::new(1));
     assert_eq!(state.world_clone().rules, rules);
+    assert_eq!(state.world_clone().mod_state, [7]);
     state.sync_world_snapshot(World::new(1));
     state.flush_snapshot().unwrap();
     drop(state);

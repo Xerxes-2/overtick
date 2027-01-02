@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "boss-mod"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+overtick-sdk = { path = "../../../overtick-sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true

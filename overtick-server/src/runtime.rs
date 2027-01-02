@@ -27,8 +27,8 @@ pub(crate) use hubs::FRAME_INTERVAL;
 use hubs::Hubs;
 use js_rests::JsRests;
 use overtick_engine::{
-    ChainedMod, DirectorConfig, GlobalValidationCtx, IntentSink, RuleMod, Season12Mod,
-    UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot, add_highway_lairs,
+    ChainedMod, CodeMod, DirectorConfig, GlobalValidationCtx, IntentSink, RuleMod, Season12Mod,
+    StartRules, UnlimitedMeter, World, WorldDirectorMod, WorldSnapshot, add_highway_lairs,
     validate_global_intent, validate_visible_intent, validation_ctx_for_world,
 };
 use overtick_rules::has_open_exit_border;
@@ -36,7 +36,9 @@ use overtick_runtime_v8::{
     ForeignSegment, JsModule, V8BotInstance, V8BotWorker, V8Error, V8SandboxConfig, V8TickResult,
     WorkerCommand,
 };
-use overtick_runtime_wasm::{SandboxConfig, WasmBotInstance, WasmEngine, WasmError, WasmModule};
+use overtick_runtime_wasm::{
+    SandboxConfig, WasmBotInstance, WasmEngine, WasmError, WasmMod, WasmModule,
+};
 use overtick_types::{
     BotOutput, CreepAction, GlobalIntent, Intent, ObjId, Pos, ResourceType, RoomName,
     RoomStatusKind, Store, Structure, StructureData, StructureType, TileTerrain, UserId, UserState,
@@ -181,6 +183,8 @@ pub struct ServerConfig {
     pub enable_director: bool,
     /// Enable optional Season 12 rules (`no_portals`, `npc_market_only`, `own_terminals_only`, `highway_keepers`).
     pub enable_season12: bool,
+    /// Runs after the two above.
+    pub world_mod: Option<CodeMod<WasmMod>>,
     pub welcome_text: String,
     /// Steam sign-in; `None` leaves only passwords.
     pub steam: Option<SteamConfig>,
@@ -214,6 +218,7 @@ impl Default for ServerConfig {
             snapshot_interval: 20,
             enable_director: false,
             enable_season12: false,
+            world_mod: None,
             welcome_text:
                 "Welcome to an overtick server. Enter \"overtick\" in the console of a room \
                            for your auth tokens and the ranks."
@@ -1792,12 +1797,12 @@ impl ServerState {
         validate_room_ready_for_spawn(room, pos)?;
         let ruined = room.structures.iter().filter(|s| leaves_spawn_ruin(s)).count();
         let time = world.time;
-        let safe_mode_end = time.saturating_add(world.rules.start.safe_mode);
+        let start = world.rules.start;
         let spawn_id = world.alloc_global_id(time);
         let ruin_ids: Vec<ObjId> = (0..ruined).map(|_| world.alloc_global_id(time)).collect();
         let room = world.rooms.get_mut(&room_name).ok_or(ServerError::RoomNotFound)?;
         clear_room_for_new_spawn(room, time, ruin_ids);
-        claim_controller(room, user, safe_mode_end)?;
+        claim_controller(room, user, start, time)?;
         let mut store = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
         store.add(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
         room.structures.push(Structure {
@@ -2289,8 +2294,7 @@ impl ServerState {
         );
         step_world_with_configured_mods(
             &mut world,
-            self.inner.config.enable_director,
-            self.inner.config.enable_season12,
+            &self.inner.config,
             room_intents,
             global_intents,
         );
@@ -3147,7 +3151,8 @@ fn clear_room_for_new_spawn(room: &mut overtick_types::RoomState, time: u32, rui
 fn claim_controller(
     room: &mut overtick_types::RoomState,
     user: UserId,
-    safe_mode_end: u32,
+    start: StartRules,
+    time: u32,
 ) -> Result<(), ServerError> {
     let ctrl = room
         .structures
@@ -3158,10 +3163,10 @@ fn claim_controller(
     if let StructureData::Controller { level, progress, downgrade_time, safe_mode, .. } =
         &mut ctrl.data
     {
-        *level = 1;
+        *level = start.level;
         *progress = 0;
         *downgrade_time = None;
-        *safe_mode = Some(safe_mode_end);
+        *safe_mode = Some(time.saturating_add(start.safe_mode));
     }
     Ok(())
 }
@@ -3447,23 +3452,25 @@ fn extend_set<T: Ord>(lock: &Mutex<BTreeSet<T>>, items: BTreeSet<T>) {
 
 fn step_world_with_configured_mods(
     world: &mut World,
-    enable_director: bool,
-    enable_season12: bool,
+    config: &ServerConfig,
     room_intents: &RoomIntentsMap,
     global_intents: &GlobalIntentsVec,
 ) {
     // Season 12 traders have the crossroads terminals to themselves.
     let director = WorldDirectorMod::new(DirectorConfig {
-        npc_market: !enable_season12,
+        npc_market: !config.enable_season12,
         ..DirectorConfig::default()
     });
     let s12 = Season12Mod::default();
     let mut mods: Vec<&dyn RuleMod> = Vec::new();
-    if enable_director {
+    if config.enable_director {
         mods.push(&director);
     }
-    if enable_season12 {
+    if config.enable_season12 {
         mods.push(&s12);
+    }
+    if let Some(world_mod) = &config.world_mod {
+        mods.push(world_mod);
     }
     if mods.is_empty() {
         world.step_with_global(room_intents, global_intents);

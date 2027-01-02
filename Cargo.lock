@@ -2840,6 +2840,7 @@ dependencies = [
  "overtick-sdk",
  "overtick-types",
  "overtick-wire",
+ "postcard",
  "thiserror",
  "wasmtime",
 ]
@@ -2871,6 +2872,7 @@ dependencies = [
  "overtick-rules",
  "overtick-types",
  "overtick-wire",
+ "postcard",
  "smallvec",
  "smol_str",
 ]

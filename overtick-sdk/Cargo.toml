@@ -24,6 +24,7 @@ overtick-pathfinder.workspace = true
 overtick-rules.workspace = true
 overtick-types.workspace = true
 overtick-wire.workspace = true
+postcard.workspace = true
 smallvec.workspace = true
 smol_str.workspace = true
 

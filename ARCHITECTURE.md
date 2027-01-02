@@ -59,7 +59,7 @@ Dependencies flow strictly downward:
 ### Public API promises
 
 - **Bots** depend on `overtick-sdk` alone. Its root exports plus `types`, `pathfinder`,
-  `rules`, and `host` form the entire public contract (`types` lists each game type
+  `rules`, `host`, and `mods` form the entire public contract (`types` lists each game type
   explicitly so additions to `overtick-types` are never exported by accident).
 - **Simulators and test rigs** add `overtick-engine` and `overtick-sdk`'s `native`
   feature; breaking changes document their replacement in `overtick-engine/CHANGELOG.md`.
@@ -107,6 +107,9 @@ new `WIRE_MAGIC` and a major server version.
 - **Rules of a world**: `WorldRules` holds the values that may differ from the official ones, and
   is saved with the world. Only what a bot can see in the world goes there, as the
   constants are compiled into bots.
+- **Mods**: `CodeMod` is a `RuleMod` whose code sees the world after each tick and answers with
+  commands; `WasmMod` is that code from a file. It gets a fresh instance and a count of
+  instructions on each tick, so that a world goes the same way after a restart and on any machine.
 - **Rule extensions**: `trait RuleMod` hooks into tick phases; seasonal resources and
   objects stay isolated behind mod-only variants.
 

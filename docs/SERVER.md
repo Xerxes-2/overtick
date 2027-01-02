@@ -96,6 +96,7 @@ replaces all module defaults (`sector = true`, `director = true`, `tick-ms = 100
 | `--season12` | Enable Season 12 rules; adds highway keeper lairs (including when loading a world created without `--season12`, where they stay if the flag is later removed) |
 | `--load FILE` | Initialize a new `--db` from an official `db.json` or scenario JSON (pair with `--load-user`, `--load-password`, `--load-code`) |
 | `--rules FILE` | Rules of a new world that are not the official ones; see below |
+| `--mod FILE` | A `.wasm` that changes the world after each tick; see below. Give it on every start |
 | `--closed-registration` | Block new account creation |
 | `--wasm-only` | Run only raw `.wasm` bots; reject JS uploads and console commands (except blackbox keyframe requests) while keeping saved JS inert |
 | `--start-at TIME` | Hold a new world at tick 1 until `TIME` (UTC offset required, e.g. `2026-12-31T20:00+11:00`) |
@@ -113,16 +114,38 @@ stays official, and a name it does not know is an error:
 ```toml
 [start]
 gcl = 3            # global control level of a new player
+level = 1          # of the controller in the room where a player places a spawn
 safe_mode = 10_000 # ticks of safe mode in the room where a player places a spawn
 
 [tower]
 capacity = 300     # energy in a tower that a player builds
 ```
 
+Who starts above level 1 has no safe modes in stock for the levels skipped.
+
 The world keeps its rules: later starts need no `--rules`, and `new-world` takes them over
 unless `serve` runs with another file. Players and towers from `--load` stay as that file has
 them. Bots see the effect in the game, as in `tower.store.getCapacity(RESOURCE_ENERGY)`, but
 constants such as `TOWER_CAPACITY` stay official.
+
+**Mods (`--mod`).** For more than numbers, such as a boss with loot or points for holding a
+room, write a function in Rust that runs after each tick:
+
+```rust
+use overtick_sdk::mods::{ModCommand, ModInput, ModOutput};
+
+overtick_sdk::export_mod!(turn);
+
+fn turn(input: &ModInput<'_>) -> ModOutput { /* … */ }
+```
+
+It sees every room and user, and answers with commands: put or change a creep, drop a
+resource, add control points. It remembers only the `state` it returns, which is saved with
+the world. Build it for `wasm32-unknown-unknown` as a `cdylib`, with the version of
+`overtick-sdk` that the server was made with. When it fails, the log says so, and the world
+goes on without that turn; a panic shows its message only in the simulator, where the same
+function runs with `SimRunner::with_rule_mod(Box::new(CodeMod(turn)))`.
+[`boss-mod`](/overtick-runtime-wasm/fixtures/boss-mod/src/lib.rs) is an example.
 
 **Scheduled start (`--start-at`).** Before `TIME`, the world stays at tick 1 so nobody
 gets a head start. Players can sign in, place or respawn-move a spawn, upload code, and
