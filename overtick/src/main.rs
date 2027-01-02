@@ -18,8 +18,8 @@ use base64::Engine as _;
 use clap::{Args, Parser, Subcommand};
 use listenfd::ListenFd;
 use overtick_engine::{
-    LoadedScreepsWorld, SectorConfig, SimRunner, World, WorldLoadError, generate_sector_world,
-    load_screeps_world_json,
+    LoadedScreepsWorld, SectorConfig, SimRunner, World, WorldLoadError, WorldRules,
+    generate_sector_world, load_screeps_world_json,
 };
 use overtick_runtime_wasm::{SandboxConfig, WasmEngine, WasmError};
 use overtick_sdk::NativeBotAdapter;
@@ -69,6 +69,12 @@ enum CliError {
         #[source]
         source: overtick_engine::WorldLoadError,
     },
+    #[error("bad rules in {path}: {source}")]
+    BadRules {
+        path: PathBuf,
+        #[source]
+        source: Box<toml::de::Error>,
+    },
     #[error("--db already holds a world, which would replace the one from --load")]
     LoadOverSavedWorld,
     #[error("`{0}` is not a user of the world")]
@@ -105,7 +111,7 @@ enum Command {
     /// Benchmark native multi-room simulation throughput.
     Bench(BenchArgs),
     /// Run the Screeps-compatible HTTP + WebSocket/SockJS server.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Manage a running server, from the machine it runs on.
     Admin(admin::AdminArgs),
     /// Runs the JavaScript bot that `serve` sends to the standard input.
@@ -153,6 +159,9 @@ struct ServeArgs {
     director: bool,
     #[arg(long)]
     season12: bool,
+    /// What a new world does differently from the official server, as TOML.
+    #[arg(long, value_name = "FILE")]
+    rules: Option<PathBuf>,
     /// Start from a saved world: an official `db.json` or an overtick scenario JSON.
     #[arg(long, value_name = "FILE")]
     load: Option<PathBuf>,
@@ -220,7 +229,7 @@ fn main() -> ExitCode {
             run_bench_command(cfg);
             Ok(())
         }
-        Command::Serve(cfg) => try_run_serve(cfg),
+        Command::Serve(cfg) => try_run_serve(*cfg),
         Command::Admin(cfg) => admin::run(&cfg),
         #[cfg(unix)]
         Command::JsBot => overtick_server::serve_bot().map_err(|e| ServerError::from(e).into()),
@@ -281,10 +290,12 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
     {
         return Err(CliError::LoadOverSavedWorld);
     }
-    let world = match &loaded {
+    let rules = cfg.rules.as_deref().map(read_rules).transpose()?;
+    let mut world = match &loaded {
         Some(l) => l.world.clone(),
         None => generate_serve_world(&cfg, cfg.seed, cfg.sectors),
     };
+    world.rules = rules.unwrap_or_default();
     let mut state = ServerState::new(world, store, server_config(&cfg))?;
     if let Some(l) = &loaded {
         seed_loaded_players(&state, l)?;
@@ -292,6 +303,7 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
     seed_load_user(&state, &cfg)?;
     state.set_paused(cfg.paused);
     print_banner(&cfg, &state);
+    print_rules(&state, rules);
     let mut tick = Duration::from_millis(cfg.tick_ms);
     loop {
         let listener = listener.try_clone().map_err(ServerError::from)?;
@@ -300,7 +312,7 @@ fn try_run_serve(mut cfg: ServeArgs) -> Result<(), CliError> {
             return Ok(());
         };
         tick = state.tick_interval();
-        state = start_over(&cfg, next, state)?;
+        state = start_over(&cfg, rules, next, state)?;
     }
 }
 
@@ -347,10 +359,16 @@ fn run_world(
 }
 
 /// Whatever fails, the server goes on with the world that is in the database then.
-fn start_over(cfg: &ServeArgs, next: NextWorld, old: ServerState) -> Result<ServerState, CliError> {
+fn start_over(
+    cfg: &ServeArgs,
+    rules: Option<WorldRules>,
+    next: NextWorld,
+    old: ServerState,
+) -> Result<ServerState, CliError> {
     let (mut paused, open) = (old.is_paused(), old.is_registration_open());
     let NextWorld { seed, sectors, start } = next;
-    let world = generate_serve_world(cfg, seed, sectors.or(cfg.sectors));
+    let mut world = generate_serve_world(cfg, seed, sectors.or(cfg.sectors));
+    world.rules = rules.or_else(|| old.with_world(|w| w.rules)).unwrap_or_default();
     let has_own_start = start.is_some();
     match old.start_over(world, start.or_else(|| cfg.start_at.clone())) {
         Ok(archive) => {
@@ -365,6 +383,7 @@ fn start_over(cfg: &ServeArgs, next: NextWorld, old: ServerState) -> Result<Serv
     state.set_paused(paused);
     state.set_registration_open(open);
     print_standstill(&state);
+    print_rules(&state, rules);
     Ok(state)
 }
 
@@ -416,6 +435,17 @@ fn print_banner(cfg: &ServeArgs, state: &ServerState) {
     }
 }
 
+/// `asked` are those of `--rules`.
+fn print_rules(state: &ServerState, asked: Option<WorldRules>) {
+    let Some(rules) = state.with_world(|w| w.rules) else { return };
+    if rules != WorldRules::default() {
+        eprintln!("rules of this world: {}", simd_json::to_string(&rules).unwrap_or_default());
+    }
+    if asked.is_some_and(|asked| asked != rules) {
+        eprintln!("--rules is only for a new world: this one keeps its own");
+    }
+}
+
 fn print_standstill(state: &ServerState) {
     if state.is_paused() {
         eprintln!("the world stands still until `overtick admin resume`");
@@ -459,6 +489,11 @@ fn generate_serve_world(cfg: &ServeArgs, seed: u64, sectors: Option<(u8, u8)>) -
 
 fn open_store(path: &Path) -> Result<WorldStore, CliError> {
     WorldStore::open(path).map_err(|source| CliError::OpenDb { path: path.to_owned(), source })
+}
+
+fn read_rules(path: &Path) -> Result<WorldRules, CliError> {
+    toml::from_slice(&read_file(path)?)
+        .map_err(|e| CliError::BadRules { path: path.to_owned(), source: Box::new(e) })
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, CliError> {
@@ -599,5 +634,21 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let ends: Vec<_> = loaded.world.room_status.values().map(|s| s.end_time).collect();
         assert_eq!(ends, [Some(400)]);
+    }
+
+    #[test]
+    fn rules_left_out_are_official_and_a_wrong_name_is_an_error() {
+        let path = std::env::temp_dir().join(format!("overtick-rules-{}.toml", std::process::id()));
+        let read = |text: &str| {
+            fs::write(&path, text).unwrap();
+            read_rules(&path)
+        };
+        assert_eq!(read("").unwrap(), WorldRules::default());
+        let mut rules = WorldRules::default();
+        rules.tower.capacity = 300;
+        assert_eq!(read("[tower]\ncapacity = 300").unwrap(), rules);
+        assert!(read("[tower]\ncapacty = 300").is_err());
+        assert!(read("[start]\ngcl = 0").is_err());
+        fs::remove_file(&path).unwrap();
     }
 }

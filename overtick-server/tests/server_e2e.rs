@@ -2846,6 +2846,36 @@ fn respawn_ruins_only_own_structures_deletes_power_creeps_keeps_orders() {
     assert!(w.orders.contains_key(&order_id));
 }
 
+#[test]
+fn the_rules_of_a_world_are_saved_with_it() {
+    let db = std::env::temp_dir().join(format!("overtick-world-rules-{}.redb", std::process::id()));
+    let open = |world| {
+        let store = overtick_server::WorldStore::open(&db).unwrap();
+        ServerState::new(world, Some(store), ServerConfig::default()).unwrap()
+    };
+    let (alice, name): (_, RoomName) = (UserId(1), "W1N1".parse().unwrap());
+    let mut world = World::new(100);
+    world.rules.start.safe_mode = 50;
+    let rules = world.rules;
+    world.register_user(alice, "alice");
+    let mut room = RoomState::empty(name, Terrain::plain());
+    room.structures.push(owned_structure(1, 5, None, controller_data(0, None)));
+    world.insert_room(room);
+    let state = open(world);
+    state.place_spawn(alice, name, Pos::new(25, 25).unwrap(), None).unwrap();
+    assert_eq!(state.world_clone().rooms[&name].safe_mode_owner(149), Some(alice));
+    assert_eq!(state.world_clone().rooms[&name].safe_mode_owner(150), None);
+    state.flush_snapshot().unwrap();
+    drop(state);
+    let state = open(World::new(1));
+    assert_eq!(state.world_clone().rules, rules);
+    state.sync_world_snapshot(World::new(1));
+    state.flush_snapshot().unwrap();
+    drop(state);
+    assert_eq!(open(World::new(1)).world_clone().rules, World::new(1).rules);
+    std::fs::remove_file(&db).unwrap();
+}
+
 /// Official `game.js` `place-spawn`.
 #[test]
 fn place_spawn_checks_only_controller_and_ruins_owned_structures() {

@@ -29,7 +29,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
 use crate::{
-    Room,
+    Room, WorldRules,
     meter::RuleMod,
     processor::{
         active_structures::{
@@ -114,6 +114,7 @@ pub(crate) fn step_world(
         };
     let mut running_site_counts = world.user_construction_site_counts();
     let room_status_snapshot = world.room_status.clone();
+    let rules = world.rules;
     let (global_codes, accepted_global) = collect_global_intents(world, global_intents);
 
     for &room_name in intents.keys() {
@@ -151,6 +152,7 @@ pub(crate) fn step_world(
                     gcl_capped_users: users_without_gcl_slots(&remaining_gcl_slots),
                     is_novice,
                     is_protected_area,
+                    rules,
                     ..RoomWorldLimits::default()
                 };
                 work.push((name, room, room_intents, limits));
@@ -168,6 +170,7 @@ pub(crate) fn step_world(
                 room_status: room_status_snapshot.clone(),
                 is_novice,
                 is_protected_area,
+                rules,
             };
             advance_global_claim_slots(
                 room,
@@ -825,6 +828,7 @@ struct RoomExecCtx {
     pending_exits: Vec<(ObjId, RoomName, Pos)>,
     pending_pc_exits: Vec<(ObjId, RoomName, Pos)>,
     core_just_deployed: Option<ObjId>,
+    rules: WorldRules,
 }
 
 pub fn process_room(
@@ -848,6 +852,7 @@ struct RoomWorldLimits {
     room_status: BTreeMap<RoomName, RoomStatusInfo>,
     is_novice: bool,
     is_protected_area: bool,
+    rules: WorldRules,
 }
 
 impl RoomWorldLimits {
@@ -896,6 +901,7 @@ fn process_room_with_context(
         pending_exits: Vec::new(),
         pending_pc_exits: Vec::new(),
         core_just_deployed: None,
+        rules: limits.rules,
     };
     let pre_ctrl_owner_level = controller_owner_and_level(room);
     let pre_tick_node_ids: Vec<ObjId> = room
@@ -1571,7 +1577,14 @@ fn exec_creep_work_and_ranged(
     if set.allow_build()
         && let Some(target) = set.build
     {
-        exec.built.extend(exec_build(room, &mut exec.id_gen, time, creep_id, target));
+        exec.built.extend(exec_build(
+            room,
+            &mut exec.id_gen,
+            exec.rules.tower,
+            time,
+            creep_id,
+            target,
+        ));
     }
     if set.allow_ranged_mass_attack() {
         exec_ranged_mass_attack(room, &mut exec.id_gen, &mut exec.ledger, time, creep_id);

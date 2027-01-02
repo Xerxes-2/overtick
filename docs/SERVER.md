@@ -95,6 +95,7 @@ replaces all module defaults (`sector = true`, `director = true`, `tick-ms = 100
 | `--tick-ms N` | Milliseconds per tick (default `200`) |
 | `--season12` | Enable Season 12 rules; adds highway keeper lairs (including when loading a world created without `--season12`, where they stay if the flag is later removed) |
 | `--load FILE` | Initialize a new `--db` from an official `db.json` or scenario JSON (pair with `--load-user`, `--load-password`, `--load-code`) |
+| `--rules FILE` | Rules of a new world that are not the official ones; see below |
 | `--closed-registration` | Block new account creation |
 | `--wasm-only` | Run only raw `.wasm` bots; reject JS uploads and console commands (except blackbox keyframe requests) while keeping saved JS inert |
 | `--start-at TIME` | Hold a new world at tick 1 until `TIME` (UTC offset required, e.g. `2026-12-31T20:00+11:00`) |
@@ -102,9 +103,26 @@ replaces all module defaults (`sector = true`, `director = true`, `tick-ms = 100
 | `--history-dir DIR`, `--history-ticks N` | Save room replays to `DIR`, keeping all ticks or the latest `N` |
 | `--cpu-limit N`, `--heap-mb N` | Per-player `Game.cpu.limit` (default `20`) and bot memory cap in MiB (default `256`, min `16`) |
 
-Map flags and `--start-at` apply only when creating a new world; once `--db` holds a
+Map flags, `--rules`, and `--start-at` apply only when creating a new world; once `--db` holds a
 world, that world continues. Leave `--load` out after the first start: the server refuses
 to start with it once `--db` holds a world.
+
+**Rules (`--rules`).** A TOML file says what the world does differently. What it leaves out
+stays official, and a name it does not know is an error:
+
+```toml
+[start]
+gcl = 3            # global control level of a new player
+safe_mode = 10_000 # ticks of safe mode in the room where a player places a spawn
+
+[tower]
+capacity = 300     # energy in a tower that a player builds
+```
+
+The world keeps its rules: later starts need no `--rules`, and `new-world` takes them over
+unless `serve` runs with another file. Players and towers from `--load` stay as that file has
+them. Bots see the effect in the game, as in `tower.store.getCapacity(RESOURCE_ENERGY)`, but
+constants such as `TOWER_CAPACITY` stay official.
 
 **Scheduled start (`--start-at`).** Before `TIME`, the world stays at tick 1 so nobody
 gets a head start. Players can sign in, place or respawn-move a spawn, upload code, and

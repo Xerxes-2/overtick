@@ -6,6 +6,8 @@ act. Bots have [a changelog of their own](/overtick-sdk/CHANGELOG.md).
 ## Unreleased
 
 - New: `event_action_log_key`, the official `actionLog` key of an event.
+- New: `World::rules`, what a world does differently from the official server: the GCL of a new player, the
+  safe mode of a spawn that a player places, and the energy of a tower that a player builds.
 
 ## 0.2.35 — 2027-01-02
 

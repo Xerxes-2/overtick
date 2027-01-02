@@ -42,8 +42,8 @@ use overtick_types::{
     RoomStatusKind, Store, Structure, StructureData, StructureType, TileTerrain, UserId, UserState,
     constants::{
         CPU_BUCKET_SIZE, FLAGS_LIMIT, NEWBIE_INVADER_GOAL, PLACE_SPAWN_RUIN_DECAY,
-        RAW_MEMORY_MAX_BYTES, RESPAWN_RUIN_DECAY, SAFE_MODE_DURATION, SPAWN_ENERGY_CAPACITY,
-        SPAWN_HITS, validate_raw_memory, validate_segment_write,
+        RAW_MEMORY_MAX_BYTES, RESPAWN_RUIN_DECAY, SPAWN_ENERGY_CAPACITY, SPAWN_HITS,
+        validate_raw_memory, validate_segment_write,
     },
 };
 use overtick_wire::record::KEYFRAME_EXPRESSION;
@@ -1792,11 +1792,12 @@ impl ServerState {
         validate_room_ready_for_spawn(room, pos)?;
         let ruined = room.structures.iter().filter(|s| leaves_spawn_ruin(s)).count();
         let time = world.time;
+        let safe_mode_end = time.saturating_add(world.rules.start.safe_mode);
         let spawn_id = world.alloc_global_id(time);
         let ruin_ids: Vec<ObjId> = (0..ruined).map(|_| world.alloc_global_id(time)).collect();
         let room = world.rooms.get_mut(&room_name).ok_or(ServerError::RoomNotFound)?;
         clear_room_for_new_spawn(room, time, ruin_ids);
-        claim_controller(room, user, time)?;
+        claim_controller(room, user, safe_mode_end)?;
         let mut store = Store::with_resource_capacity(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
         store.add(ResourceType::Energy, SPAWN_ENERGY_CAPACITY);
         room.structures.push(Structure {
@@ -3146,7 +3147,7 @@ fn clear_room_for_new_spawn(room: &mut overtick_types::RoomState, time: u32, rui
 fn claim_controller(
     room: &mut overtick_types::RoomState,
     user: UserId,
-    time: u32,
+    safe_mode_end: u32,
 ) -> Result<(), ServerError> {
     let ctrl = room
         .structures
@@ -3160,7 +3161,7 @@ fn claim_controller(
         *level = 1;
         *progress = 0;
         *downgrade_time = None;
-        *safe_mode = Some(time + SAFE_MODE_DURATION);
+        *safe_mode = Some(safe_mode_end);
     }
     Ok(())
 }

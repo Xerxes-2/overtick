@@ -104,6 +104,9 @@ new `WIRE_MAGIC` and a major server version.
 - **Single validation layer**: `validate_visible_intent` / `validate_intent` and
   `validate_global_intent_view` in `overtick-rules` are shared across Native, Wasmtime
   guest/host, and V8.
+- **Rules of a world**: `WorldRules` holds the values that may differ from the official ones, and
+  is saved with the world. Only what a bot can see in the world goes there, as the
+  constants are compiled into bots.
 - **Rule extensions**: `trait RuleMod` hooks into tick phases; seasonal resources and
   objects stay isolated behind mod-only variants.
 

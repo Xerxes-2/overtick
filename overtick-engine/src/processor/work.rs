@@ -17,6 +17,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
+    TowerRules,
     processor::{combat::is_structure_fortified, harvest::create_dropped_resource},
     state::{RoomIdGen, RoomState},
 };
@@ -25,6 +26,7 @@ use crate::{
 pub(crate) fn exec_build(
     room: &mut RoomState,
     id_gen: &mut RoomIdGen,
+    tower: TowerRules,
     time: u32,
     creep_id: ObjId,
     site_id: ObjId,
@@ -69,7 +71,7 @@ pub(crate) fn exec_build(
         return None;
     }
     let site = room.sites.remove(s_idx);
-    let built = create_built_structure(
+    let mut built = create_built_structure(
         room,
         id_gen,
         site.pos,
@@ -79,6 +81,9 @@ pub(crate) fn exec_build(
         site.name,
         time,
     );
+    if site.structure_type == StructureType::Tower {
+        built.store.set_resource_capacity(ResourceType::Energy, tower.capacity);
+    }
     // Official `creeps/build.js:289` inserts completed structures directly into `roomObjects`.
     let id = built.id;
     room.structures.push(built);

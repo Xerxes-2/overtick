@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use crate::{
-    Room,
+    Room, WorldRules,
     meter::{NoopMod, RuleMod},
 };
 
@@ -177,6 +177,8 @@ pub struct World {
     #[serde(default)]
     pub invader_goal: BTreeMap<RoomName, u32>,
     #[serde(default)]
+    pub rules: WorldRules,
+    #[serde(default)]
     next_global_seq: u32,
 }
 
@@ -199,6 +201,7 @@ impl World {
             room_status: BTreeMap::new(),
             season12_scores: BTreeMap::new(),
             invader_goal: BTreeMap::new(),
+            rules: WorldRules::default(),
             next_global_seq: 1,
         }
     }
@@ -320,10 +323,11 @@ impl World {
     }
 
     pub fn register_user(&mut self, id: UserId, username: impl Into<SmolStr>) {
+        let gcl = self.rules.start.gcl_points();
         self.users.entry(id).or_insert_with(|| UserState {
             id,
             username: username.into(),
-            gcl: 0,
+            gcl,
             power: 0,
             credits_milli: 0,
             resources: BTreeMap::new(),

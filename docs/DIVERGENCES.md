@@ -93,6 +93,7 @@ and `BTreeMap` / sorted `Pos` order:
 ## 5. Opt-In & Private-Server Extensions
 
 - **Season 12 (`Season12Mod`)**: opt-in `RuleMod` (`--season12` / `ServerConfig::enable_season12`); classic rules are unchanged when off.
+- **Rules of a world (`World::rules`)**: opt-in (`--rules FILE`): starting GCL and safe mode, capacity of built towers. The constants that bots see stay official.
 - **CPU metering (`CpuMeter`)**: Native sim uses `UnlimitedMeter`. Wasmtime and V8 meter thread CPU time under official bucket, `tickLimit`, and intent-cost rules (so `--wasm` bots that read CPU or time out are not deterministic across runs). Loop timeout also meters thread CPU time (official: wall clock) with a 5 s wall-clock cap; V8's loop timeout includes building the JS game snapshot.
 - **Invader Core reservation**: official cores top up +2 ticks continuously, keeping the room active forever. Overtick stops at `5,000`, lets reservation decay to `4,900`, and refills at once so the room sleeps in between (`overtick-engine/src/processor/structures.rs`).
 - **Single-shard scope**: `shard0` only. Inter-shard `Portal` destinations (`{ shard, room }`), system `Controller.hardSign`, `Game.cpu.generatePixel()`, and `Game.cpu.unlock()` are omitted.

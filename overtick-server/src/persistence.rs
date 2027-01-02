@@ -6,7 +6,7 @@ use std::{
 };
 
 use overtick_engine::{
-    Room, World,
+    Room, World, WorldRules,
     processor::terminal_nodes::{rebuild_terminal_network, respawn_position},
 };
 use overtick_runtime_v8::JsModule;
@@ -45,6 +45,9 @@ const USER_EXTRAS_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new
 
 const META_KEY: &str = "latest";
 const START_KEY: &str = "start";
+/// JSON, and beside `WorldMeta`, whose `postcard` takes no new field. An official world has none, so
+/// that an older server which knows fewer rules still opens it.
+const RULES_KEY: &str = "rules";
 
 pub type JsModuleBundle = BTreeMap<String, JsModule>;
 
@@ -114,6 +117,7 @@ pub(crate) struct WorldSave<'a> {
 pub(crate) struct EncodedSave {
     meta: Vec<u8>,
     start: Vec<u8>,
+    rules: Option<Vec<u8>>,
     rooms: Vec<(i32, Vec<u8>)>,
     gone_rooms: Vec<i32>,
     is_whole: bool,
@@ -140,6 +144,9 @@ impl WorldSave<'_> {
         Ok(EncodedSave {
             meta: encode_world_meta(world)?,
             start: postcard::to_allocvec(&(world.time, self.start))?,
+            rules: (world.rules != WorldRules::default())
+                .then(|| simd_json::serde::to_vec(&world.rules))
+                .transpose()?,
             rooms: rooms.collect::<Result<_, _>>()?,
             gone_rooms,
             is_whole: self.dirty_rooms.is_none(),
@@ -215,7 +222,7 @@ pub enum StorageError {
     Commit(#[from] redb::CommitError),
     #[error("snapshot codec error: {0}")]
     Codec(#[from] postcard::Error),
-    #[error("user extras codec error: {0}")]
+    #[error("JSON codec error: {0}")]
     Json(#[from] simd_json::Error),
     #[error("store lock poisoned")]
     LockPoisoned,
@@ -275,6 +282,10 @@ impl WorldStore {
             let mut meta_tbl = tx.open_table(META_TABLE)?;
             meta_tbl.insert(META_KEY, save.meta.as_slice())?;
             meta_tbl.insert(START_KEY, save.start.as_slice())?;
+            match &save.rules {
+                Some(rules) => meta_tbl.insert(RULES_KEY, rules.as_slice())?,
+                None => meta_tbl.remove(RULES_KEY)?,
+            };
             let mut rtbl = tx.open_table(ROOMS_TABLE)?;
             if save.is_whole {
                 rtbl.retain(|_, _| false)?;
@@ -336,6 +347,9 @@ impl WorldStore {
         world.room_status = meta.room_status;
         world.season12_scores = meta.season12_scores;
         world.invader_goal = meta.invader_goal;
+        if let Some(rules) = mtbl.get(RULES_KEY)? {
+            world.rules = simd_json::serde::from_slice(&mut rules.value().to_vec())?;
+        }
         world.set_next_global_seq(meta.next_global_seq);
         // Older versions made them with hits.
         for structure in world.rooms.values_mut().flat_map(|room| &mut room.structures) {

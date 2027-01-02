@@ -12,6 +12,7 @@ pub mod season12;
 pub mod state;
 pub mod stronghold;
 pub mod validate;
+mod world_rules;
 pub mod worldgen;
 
 pub use cpu_time::{BOT_WALL_LIMIT_MS, CpuDeadline, ThreadClock};
@@ -44,6 +45,7 @@ pub use validate::{
     validate_global_intent_snapshot, validate_intent, validate_intent_with_network,
     validate_visible_intent, validation_ctx_for_world,
 };
+pub use world_rules::{StartRules, TowerRules, WorldRules};
 pub use worldgen::{
     RoomKind, SectorConfig, add_highway_lairs, classify_room, generate_sector_world,
     is_highway_corridor, is_highway_crossroads,

@@ -15,6 +15,9 @@ Up to 0.2.33 all had one version, and are here.
   that its owner never wrote there is now a `RawMemory.foreignSegment`, whose `data` is `undefined`: check
   `data` before you parse it.
 - The `structure.hitsMax` of a neutral extractor's ruin is `undefined`, as on the official server.
+- `overtick serve --rules FILE` makes a world with rules of its own: the global control level and the
+  safe mode that players start with, and the energy that a tower holds. See
+  [the guide](/docs/SERVER.md#3-configure).
 - On Linux with glibc, bots that replace the global `Memory` on every tick, as hivemind does, take less CPU
   with our V8: on a server with 27 JavaScript bots, their processes took 7% less. Nix has it; with Cargo set
   `RUSTY_V8_MIRROR` to `overtick.3`, as in [the guide](/docs/SERVER.md#1-install).

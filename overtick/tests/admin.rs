@@ -306,6 +306,9 @@ fn a_new_world_keeps_the_players_and_archives_the_old_one() {
         state.upload_user_js_bundle(FRIEND, &BTreeMap::from(code)).expect("code");
         state.queue_memory_edit(FRIEND, MemoryEdit::Raw(b"{\"old\":1}".to_vec())).expect("memory");
         state.set_user_segment(FRIEND, 3, Some("old".to_owned())).expect("a segment");
+        let mut world = state.world_clone();
+        world.rules.start.gcl = 3.try_into().expect("a level");
+        state.sync_world_snapshot(world);
         state.step_once();
     };
     let flags = ["--sector", "--history-dir", "history"];
@@ -319,6 +322,7 @@ fn a_new_world_keeps_the_players_and_archives_the_old_one() {
             + &s.http("GET", "/api/user/memory-segment?segment=3", &header, "")
     };
     assert!(!has_rooms(&server) && memory(&server).contains("old"));
+    assert!(server.ok(&["players"]).contains("friend: GCL 1,"));
     let since = Instant::now();
     while server.tick() < 60 {
         assert!(since.elapsed() < Duration::from_secs(20), "the world stands still");
@@ -339,7 +343,7 @@ fn a_new_world_keeps_the_players_and_archives_the_old_one() {
         }
         assert!(has_rooms(&server) && !memory(&server).contains("old"));
         assert!(server.signs_in(&token) && server.password_works());
-        assert!(server.ok(&["players"]).contains("friend: GCL 1, code js"));
+        assert!(server.ok(&["players"]).contains("friend: GCL 3, code js"));
 
         let name = format!("world-{round}");
         let old = saved_state(&server.dir.join(format!("{name}.redb")), World::new(1));
